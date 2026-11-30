@@ -204,3 +204,7 @@ cd && cd AlyaBot-MD && rm -rf Sessions/Owner && npm start
 
 ### 👒 Propietario
 [![ZyxlJs](https://github.com/DevZyxlJs.png?size=120)](https://stellarwa.xyz/about) 
+
+## Comandos importados de Rikka-TakaradaMD
+
+Los plugins del repositorio `Rikka-TakaradaMD` están organizados en `cmds/imported-rikka/` y sus módulos auxiliares en `src/rikka-support/`. La integración conserva los comandos originales del proyecto.
