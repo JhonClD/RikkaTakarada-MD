@@ -3,12 +3,12 @@ const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
 
   const settings = global.db.data.settings[conn.user.jid] || {};
   const value = args.join(' ').trim();
-  const defaultPrefix = ['#', '/', '!', '.'];
+  const defaultPrefix = ['/'];
 
   if (!value) {
-    const lista = settings.prefix === null
+    const lista = settings.prefijo === null
       ? '`sin prefijos`'
-      : (Array.isArray(settings.prefix) ? settings.prefix : [settings.prefix || '/']).map(p => `\`${p}\``).join(', ');
+      : (Array.isArray(settings.prefijo) ? settings.prefijo : [settings.prefijo || '/']).map(p => `\`${p}\``).join(', ');
     return m.reply(
       `꒰ ✰ ꒱ *Set Prefix* ⸙͎\n` +
       `┊ೃ ⇢ Prefijo actual › ${lista}\n\n` +
@@ -22,13 +22,13 @@ const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
   }
 
   if (value.toLowerCase() === 'reset') {
-    settings.prefix = defaultPrefix;
+    settings.prefijo = defaultPrefix;
     global.db.data.settings[conn.user.jid] = settings;
     return m.reply(`╰─► ✰ Prefijos restaurados › *${defaultPrefix.join(' ')}* ༉‧₊˚✧`);
   }
 
   if (value.toLowerCase() === 'noprefix') {
-    settings.prefix = true;
+    settings.prefijo = true;
     global.db.data.settings[conn.user.jid] = settings;
     return m.reply('╰─► ✰ Modo *sin prefijos* activado ♡\n┊ ↳ El bot responderá a comandos sin prefijos.');
   }
@@ -45,7 +45,7 @@ const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
   if (lista.length === 0) return m.reply('꒰ ✗ ꒱ No se detectaron prefijos válidos. Incluye al menos un símbolo o emoji.');
   if (lista.length > 6) return m.reply('꒰ ✗ ꒱ Máximo 6 prefijos permitidos.');
 
-  settings.prefix = lista;
+  settings.prefijo = lista;
   global.db.data.settings[conn.user.jid] = settings;
   return m.reply(
     `꒰ ✰ ꒱ *Prefijo actualizado* ♡\n` +

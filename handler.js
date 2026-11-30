@@ -199,16 +199,12 @@ if (!user) {
 
   const cmdData = global.comandos.get(command);
 
-if (!cmdData || user.muted === 1 || user.muted === true) {
-  if (settings.prefijo === 1 || settings.prefijo === true || user.muted === 1 || user.muted === true) return
-  await sock.readMessages([msg.key])
-  return msg.reply(`ꕤ El comando *${command}* no existe.\n✎ Usa *${usedPrefix}help* para ver la lista de comandos disponibles.`)
-}
+  if (!cmdData || user.muted === 1 || user.muted === true) return;
 
 const comando = msg.text.slice(usedPrefix.length)
 
 if (cmdData.isOwner && !global.owner.map(num => num + '@s.whatsapp.net').includes(sender)) {
-  return msg.reply(`ꕤ El comando *${command}* no existe.\n✎ Usa *${usedPrefix}help* para ver la lista de comandos disponibles.`)
+  return msg.reply('ꕤ Solo el owner puede usar este comando.')
 }
 
 
