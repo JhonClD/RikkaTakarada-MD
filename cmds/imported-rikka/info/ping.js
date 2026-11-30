@@ -28,6 +28,35 @@ async function createPingLinkPreview(conn, input, metadata) {
   }
 }
 
+async function getPingImage(conn) {
+  if (Buffer.isBuffer(global.imagen1) && global.imagen1.length > 0) return global.imagen1;
+
+  const owners = Array.isArray(global.owner) ? global.owner : global.owner ? [global.owner] : [];
+  const targets = [];
+  for (const owner of owners) {
+    const phone = Array.isArray(owner) ? owner[0] : owner;
+    const lid = Array.isArray(owner) ? owner[3] : null;
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits) targets.push(`${digits}@s.whatsapp.net`);
+    if (typeof lid === 'string' && lid.endsWith('@lid')) targets.push(lid);
+  }
+  targets.push(conn?.user?.id, conn?.user?.lid);
+
+  for (const target of [...new Set(targets.filter(Boolean))]) {
+    for (const type of ['image', 'preview']) {
+      try {
+        const url = await conn.profilePictureUrl(target, type);
+        if (!url) continue;
+        const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        if (!response.ok) continue;
+        const image = Buffer.from(await response.arrayBuffer());
+        if (image.length > 0) return image;
+      } catch {}
+    }
+  }
+  return Buffer.alloc(0);
+}
+
 function formatBytes(bytes) {
   if (bytes >= 1_073_741_824) return (bytes / 1_073_741_824).toFixed(2) + " GB";
   if (bytes >= 1_048_576)     return (bytes / 1_048_576).toFixed(2) + " MB";
@@ -175,7 +204,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
   ˖ *Solo privados:* ${on(pconly)}
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌`.trim();
 
-  const menuImage = global.imagen1 ?? Buffer.alloc(0);
+  const menuImage = await getPingImage(conn);
   const linkPreview = await createPingLinkPreview(conn, menuImage, {
     url: linkUrl,
     title: "Rikka Takarada - MD",
