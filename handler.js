@@ -197,7 +197,16 @@ if (!user) {
   if (!user.stats[today]) user.stats[today] = { msgs: 0, cmds: 0 }
 }
 
-  const cmdData = global.comandos.get(command);
+  let cmdData = global.comandos.get(command);
+  if (!cmdData) {
+    for (const { regex, data } of global.comandoRegex?.values() ?? []) {
+      const flags = [...new Set(`${regex.flags.replace(/[gy]/g, '')}i`)].join('');
+      if (new RegExp(regex.source, flags).test(command)) {
+        cmdData = data;
+        break;
+      }
+    }
+  }
 
   if (!cmdData || user.muted === 1 || user.muted === true) return;
 
