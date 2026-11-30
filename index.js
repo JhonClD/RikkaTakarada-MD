@@ -218,7 +218,7 @@ export async function startBot() {
 
   sock.ev.on("connection.update", async (update) => {
     const { qr, connection, lastDisconnect, isNewLogin, receivedPendingNotifications } = update;
-    if (qr != 0 && qr != undefined || methodCodeQR) {
+    if (qr !== undefined && qr !== null && qr !== 0) {
       if (opcion == '1' || methodCodeQR) {
         console.log(chalk.green.bold("[ ✿ ] Escanea este código QR"));
         qrcode.generate(qr, { small: true });
