@@ -212,9 +212,17 @@ async function buildMetadata(m, conn, rawMeta) {
     .split('|', 2)
     .map((p) => p.trim());
   const user = cleanMetadata(m.pushName, 'Usuario');
-  const groupName = m.isGroup
-    ? cleanMetadata(await conn.getName(m.chat).catch(() => 'Grupo'), 'Grupo')
-    : 'Chat privado';
+  let groupName = 'Chat privado';
+  if (m.isGroup) {
+    let rawGroupName = conn.chats?.[m.chat]?.subject || conn.chats?.[m.chat]?.name;
+    if (typeof conn.groupMetadata === 'function') {
+      try {
+        const metadata = await conn.groupMetadata(m.chat);
+        rawGroupName = metadata?.subject || rawGroupName;
+      } catch {}
+    }
+    groupName = cleanMetadata(rawGroupName, 'Grupo');
+  }
   const now = new Date();
   const date = new Intl.DateTimeFormat('es-PE', {
     timeZone: 'America/Lima',
