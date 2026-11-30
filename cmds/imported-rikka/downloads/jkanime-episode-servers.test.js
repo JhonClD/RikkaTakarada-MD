@@ -4,12 +4,12 @@ import {
   parseJkAnimeEpisodeUrl,
   parseJkPlayersRedirectUrl,
   resolveJkAnimeEpisodeInput,
-} from '../plugins/lib/jkanime-episode-servers.js'
-import { parseByseUrl } from '../plugins/byse-dl.js'
-import { parseStreamWishUrl } from '../plugins/streamwish-dl.js'
-import { parseVidHideUrl } from '../plugins/vidhide-dl.js'
-import { parseStreamTapeUrl } from '../plugins/streamtape-dl.js'
-import { parseDoodStreamUrl } from '../plugins/doodstream-dl.js'
+} from '../lib/jkanime-episode-servers.js'
+import { parseByseUrl } from './byse-dl.js'
+import { parseStreamWishUrl } from './streamwish-dl.js'
+import { parseVidHideUrl } from './vidhide-dl.js'
+import { parseStreamTapeUrl } from './streamtape-dl.js'
+import { parseDoodStreamUrl } from './doodstream-dl.js'
 
 const episode = 'https://jkanime.net/kyoufu-collector/7/'
 const b64 = value => Buffer.from(value).toString('base64')

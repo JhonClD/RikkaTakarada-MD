@@ -22,8 +22,8 @@ import {
   sanitizeAniDLLine,
   snapshotVideos,
   tokenizeOptions,
-} from '../src/libraries/anidl.js'
-import anidlPlugin from '../plugins/anidl.js'
+} from '../../../src/rikka-support/libraries/anidl.js'
+import anidlPlugin from './anidl.js'
 
 function makeTempDir(prefix = 'anidl-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))

@@ -8,8 +8,8 @@ import {
   isPlausibleAiTitle,
   parseAiAnimeTitleResponse,
   resolveAniDAnimeTitles,
-} from '../src/libraries/anid-drive-info.js'
-import { stripThinkingTags } from '../src/libraries/freellm.js'
+} from '../../../src/rikka-support/libraries/anid-drive-info.js'
+import { stripThinkingTags } from '../../../src/rikka-support/libraries/freellm.js'
 
 test('cleanRawAnimeLabel y deriveAnimeTitle limpian carpetas y archivos individuales de anime', () => {
   assert.equal(
@@ -229,7 +229,7 @@ test('buildAniDDriveMetadata extrae capítulos, temporada, audio y resolución t
 })
 
 test('anime-search-match elige Magical☆Explorer sobre Mahou Shoujo aunque Madoka tenga 50x más popularidad', async () => {
-  const { normalizeSearchQueries, pickBestAnimeMatch } = await import('../plugins/search-animeinfo.js')
+  const { normalizeSearchQueries, pickBestAnimeMatch } = await import('../anime/search-animeinfo.js')
 
   // Símbolos decorativos (★, ×) priorizan primero la variante limpia con espacio
   assert.equal(normalizeSearchQueries('Magical★Explorer')[0], 'Magical Explorer')
@@ -283,7 +283,7 @@ test('anime-search-match elige Magical☆Explorer sobre Mahou Shoujo aunque Mado
 })
 
 test('anime-search-match respeta temporadas explícitas y sinónimos en español', async () => {
-  const { pickBestAnimeMatch } = await import('../plugins/search-animeinfo.js')
+  const { pickBestAnimeMatch } = await import('../anime/search-animeinfo.js')
 
   const jjk1 = {
     id: 113415,

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough, Readable } from 'node:stream'
-import { toNodeReadable, openDownload } from '../plugins/downloader-transferit.js'
+import { toNodeReadable, openDownload } from './downloader-transferit.js'
 
 // api.js hace `global.fetch = node-fetch`, y node-fetch@3 entrega `Response.body`
 // como un `PassThrough` de Node. El plugin antes hacía `Readable.fromWeb(body)`

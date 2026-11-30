@@ -42,7 +42,7 @@ function ejecutar() {
 // que un 5xx sí se reintenta. No se toca la red real.
 //
 // El plugin exporta estas piezas solo para pruebas: al bot le llega el default.
-const { fetchDbs, esErrorDeBloqueo, DBS_HEADERS, parsePublishedAt, createEpisodeCollector, sortEpisodes } = await import('../plugins/dbs-notify.js')
+const { fetchDbs, esErrorDeBloqueo, DBS_HEADERS, parsePublishedAt, createEpisodeCollector, sortEpisodes } = await import('./dbs-notify.js')
 
 function servidorWaf(comportamiento) {
   const estado = { peticiones: [], intentos: 0 }
