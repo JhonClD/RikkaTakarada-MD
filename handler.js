@@ -5,7 +5,44 @@ import chalk from 'chalk';
 import fs from 'fs';
 import path from 'path';
 import gradient from 'gradient-string';
-import { getCachedMeta, setCachedMeta } from '#serialize';
+import { getCachedMeta, setCachedMeta, normalizeJid, resolveJidSync } from '#serialize';
+
+function configuredOwnerJids(values, sock) {
+  const entries = Array.isArray(values) ? values : values ? [values] : [];
+  const jids = new Set();
+  for (const entry of entries) {
+    const identifiers = Array.isArray(entry) ? [entry[0], entry[3]] : [entry];
+    for (const identifier of identifiers) {
+      const jid = normalizeJid(identifier);
+      if (!jid) continue;
+      jids.add(jid);
+      const resolved = resolveJidSync(jid, sock);
+      if (resolved) jids.add(resolved);
+    }
+  }
+  return jids;
+}
+
+function messageSenderJids(msg, sock) {
+  const identifiers = [
+    msg.sender,
+    msg.key?.participant,
+    msg.key?.senderPn,
+    msg.key?.participantPn,
+    msg.key?.participantAlt,
+    msg.key?.remoteJidAlt,
+    ...(!msg.isGroup ? [msg.key?.remoteJid] : []),
+  ];
+  const jids = new Set();
+  for (const identifier of identifiers) {
+    const jid = normalizeJid(identifier);
+    if (!jid) continue;
+    jids.add(jid);
+    const resolved = resolveJidSync(jid, sock);
+    if (resolved) jids.add(resolved);
+  }
+  return jids;
+}
 
 export default async (sock, msg) => {
 
@@ -19,8 +56,14 @@ const botJid = sock.user.id.split(':')[0] + '@s.whatsapp.net' || sock.user.lid
 const chatData = await db.getChat(msg.chat)
 const settings = await db.getSettings(botJid)  
 
-  const isOwner = global.owner.map(num => num + '@s.whatsapp.net').includes(sender);
-  const isROwner = [botJid, ...(settings.owner ? [settings.owner] : []), ...global.owner.map(num => num + '@s.whatsapp.net')].includes(sender);
+  const senderJids = messageSenderJids(msg, sock);
+  const ownerJids = configuredOwnerJids([
+    ...(Array.isArray(global.owner) ? global.owner : global.owner ? [global.owner] : []),
+    settings.owner,
+  ], sock);
+  const isOwner = [...senderJids].some(jid => ownerJids.has(jid));
+  const botIdentityJids = configuredOwnerJids([botJid, sock.user?.lid], sock);
+  const isROwner = isOwner || [...senderJids].some(jid => botIdentityJids.has(jid));
 
   let groupMetadata = null;
   let groupName = '';
@@ -150,32 +193,27 @@ console.log(`
     }
   }
 
-const isVotOwn = [
-  sock.user.id.split(':')[0] + '@s.whatsapp.net',
-  ...global.owner.map(num => num + '@s.whatsapp.net')
-].includes(sender)
+const isVotOwn = isOwner || [...senderJids].some(jid => botIdentityJids.has(jid));
 
 if (settings.self) {
-  const owner = settings.owner
+  const modJids = configuredOwnerJids(global.mods, sock);
+  const isMod = [...senderJids].some(jid => modJids.has(jid));
   if (
-    sender !== owner &&
     !isVotOwn &&
-    !global.mods.map(num => num + '@s.whatsapp.net').includes(sender)
+    !isMod
   ) return
 }
 
 if (msg.chat && !msg.chat.endsWith('g.us')) {
   const allowedInPrivateForUsers = ['report', 'reporte', 'sug', 'suggest', 'invite', 'invitar', 'setusername', 'setpfp', 'setimage', 'setstatus', 'reload', 'setname', 'setbotname', 'setmenubanner', 'setbanner', 'setbotcurrency', 'code', 'qr', 'setbotowner', 'setlink', 'setbotlink', 'setbotprefix']
-  const owners = settings.owner
   if (
-    sender !== owners &&
-    !global.owner.map(num => num + '@s.whatsapp.net').includes(sender) &&
+    !isOwner &&
     !allowedInPrivateForUsers.includes(command)
   ) return
 }
 
 if (chatData?.bannedGrupo && !['#bot on', '/bot on', '.bot on', '!bot on', '-bot on', '+bot on', 'bot on'].includes(body.toLowerCase()) &&
-    !global.owner.map(num => num + '@s.whatsapp.net').includes(msg.sender)) return
+    !isOwner) return
 
 if (chatData.adminonly && !isAdmins) return
 
@@ -212,7 +250,7 @@ if (!user) {
 
 const comando = msg.text.slice(usedPrefix.length)
 
-if (cmdData.isOwner && !global.owner.map(num => num + '@s.whatsapp.net').includes(sender)) {
+if (cmdData.isOwner && !isOwner) {
   return msg.reply('ꕤ Solo el owner puede usar este comando.')
 }
 
@@ -244,7 +282,7 @@ try {
     await db.updateChatUser(msg.chat, msg.sender, 'stats', userStats.stats)
   }
 
-  await cmdData.run({ msg, sock, args, command, usedPrefix, text, groupMetadata, participants, isAdmins, isBotAdmins, isOwner, __dirname: global.plugins[cmdData.pluginKey]?.dirname });
+  await cmdData.run({ msg, sock, args, command, usedPrefix, text, groupMetadata, participants, isAdmins, isBotAdmins, isOwner, isROwner, __dirname: global.plugins[cmdData.pluginKey]?.dirname });
 } catch (error) {
   console.log(error)
   return msg.reply(`${error}`)
