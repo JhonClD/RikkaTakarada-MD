@@ -44,14 +44,20 @@ const handler = async (m, { isOwner, args, usedPrefix }) => {
 handler.all = async function (m) {
   if (!global.soloOwnerMode) return;
 
-  const ownerList = [...(global.owner || [])]
-    .flat()
-    .map((entry) => {
-      const num = Array.isArray(entry) ? entry[0] : entry;
-      return String(num).replace(/[^0-9]/g, '') + '@s.whatsapp.net';
+  const ownerList = (Array.isArray(global.owner) ? global.owner : [global.owner])
+    .flatMap((entry) => {
+      const identifiers = Array.isArray(entry) ? [entry[0], entry[3]] : [entry];
+      return identifiers.flatMap((identifier) => {
+        if (identifier === null || identifier === undefined) return [];
+        const value = String(identifier).trim();
+        if (value.endsWith('@lid')) return [value.replace(/:\d+@lid$/, '@lid')];
+        const digits = value.replace(/[^0-9]/g, '');
+        return digits ? [`${digits}@s.whatsapp.net`] : [];
+      });
     });
 
-  const isOwner = ownerList.includes(m.sender) || m.fromMe;
+  const sender = String(m.sender || '').replace(/:\d+(?=@)/, '');
+  const isOwner = ownerList.includes(sender) || m.fromMe;
   if (!isOwner) m.text = '';
 };
 
@@ -60,4 +66,3 @@ handler.tags    = ['owner'];
 handler.command = ['soloowner'];
 
 export default handler;
-
