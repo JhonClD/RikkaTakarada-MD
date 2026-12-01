@@ -1018,7 +1018,7 @@ export function classifyAniDLError(sanitizedLines = [], exitCode = null) {
     return 'Crunchyroll rechazó la reproducción por exceso de streams activos (TOO_MANY_ACTIVE_STREAMS). Reintenta añadiendo `--tsd` al comando.'
   }
   if (/\b(?:no|missing|without|unable to load|failed to load|not found|not configured)\b.{0,60}\b(?:cdm|widevine|content decryption module)\b|\b(?:cdm|widevine|content decryption module)\b.{0,60}\b(?:missing|not found|not configured|failed to load|unavailable)\b/i.test(joined)) {
-    return 'AniDL no encontró un CDM configurado o disponible en esta instalación. Revisa la configuración local de AniDL y consulta su documentación oficial.'
+    return 'AniDL no encontró un CDM configurado o disponible en esta instalación. Sube un `.wvd` con `.cdm` (respondiendo al archivo o con `.cdm <url>`) o revisa la configuración local de AniDL.'
   }
   if (/Authentication.*failed|invalid_grant|unauthorized|login.*failed|Token.*expired|not logged in|login required|authentication required|missing credentials|no credentials/i.test(joined)) {
     return 'La sesión local de Crunchyroll en AniDL expiró o no es válida. Renueva el inicio de sesión (`aniDL --service crunchy --auth`) en el servidor.'
