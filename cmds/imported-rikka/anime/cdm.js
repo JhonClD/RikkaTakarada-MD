@@ -158,7 +158,12 @@ const handler = async (m, { conn, text, args, usedPrefix, command, isOwner }) =>
     /wvd|octet-stream/.test(String(m.quoted?.mimetype || '')) ||
     Boolean(m.quoted?.documentMessage)
 
-  if (!url && !quotedIsWvd) {
+  // Aunque no anuncien el tipo, si hay algo citado y descargable lo intentamos y validamos después.
+  const canDownloadQuoted =
+    Boolean(m.quoted) &&
+    (typeof m.quoted.download === 'function' || typeof conn?.downloadMediaMessage === 'function')
+
+  if (!url && !quotedIsWvd && !canDownloadQuoted) {
     return m.reply(
       `꒰ ✰ ꒱ *Gestor de CDM · aniDL* ⸙͎\n` +
         `┊ ↳ Subir › responde a un *.wvd* o \`${usedPrefix}cdm <url>\`\n` +
