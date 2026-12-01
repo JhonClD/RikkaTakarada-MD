@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import os from 'os'
-import { join, dirname } from 'path'
+import { join, dirname, basename } from 'path'
 import { fileURLToPath } from 'url'
 import { randomUUID } from 'crypto'
 
@@ -526,12 +526,18 @@ async function loginWithAccount(emailOrToken, password) {
  * vigente en el servidor, lo ofrece como respaldo cuando el token local caducó.
  */
 function readAniDLRefreshToken() {
-  const candidates = [
+  const bases = [
     process.env.ANIDL_DIR,
     process.env.ZERO_TWO_ANIDL_DIR,
     join(os.homedir(), 'anidl'),
-    join(__dirname, '../anime/anidl.js'),
   ].filter(Boolean)
+
+  // aniDL guarda su config en <raíz>/app/config: acepta ambas formas.
+  const candidates = []
+  for (const base of bases) {
+    candidates.push(base)
+    if (basename(base).toLowerCase() !== 'app') candidates.push(join(base, 'app'))
+  }
 
   for (const dir of candidates) {
     const ymlPath = join(dir, 'config', 'cr_token.yml')

@@ -743,20 +743,36 @@ export function resolveAniDLSetup(env = process.env) {
   const cleanupDefault = envBool(env, ['ANIDL_CLEANUP'], false)
 
   const configuredDirRaw = (env?.ANIDL_DIR || env?.ZERO_TWO_ANIDL_DIR || '').trim()
+
+  // aniDL se instala en <raíz>/app, así que aceptamos que ANIDL_DIR apunte a
+  // la raíz o ya a la carpeta "app" sin duplicar el tramo /app/.
+  const withAppVariant = (dir) => {
+    const clean = path.resolve(dir)
+    return path.basename(clean).toLowerCase() === 'app'
+      ? [clean]
+      : [clean, path.join(clean, 'app')]
+  }
+
   const candidateDirs = configuredDirRaw
-    ? [expandHome(configuredDirRaw, homeDir)]
-    : [path.join(homeDir, 'anidl'), fromRoot('anidl')]
+    ? withAppVariant(expandHome(configuredDirRaw, homeDir))
+    : [...withAppVariant(path.join(homeDir, 'anidl')), ...withAppVariant(fromRoot('anidl'))]
 
   let workDir = null
+  let workDirFallback = null
   for (const candidate of candidateDirs) {
     try {
       const resolved = fs.realpathSync(candidate)
-      if (fs.statSync(resolved).isDirectory()) {
+      if (!fs.statSync(resolved).isDirectory()) continue
+      const hasBinary = ['aniDL', 'multi-downloader-nx', 'aniDL.exe', 'multi-downloader-nx.exe']
+        .some((name) => isExecutableFile(path.join(resolved, name)))
+      if (hasBinary) {
         workDir = resolved
         break
       }
+      if (!workDirFallback) workDirFallback = resolved
     } catch {}
   }
+  if (!workDir) workDir = workDirFallback
 
   const muxers = {
     ffmpeg: Boolean(findInPath('ffmpeg', env?.PATH)),

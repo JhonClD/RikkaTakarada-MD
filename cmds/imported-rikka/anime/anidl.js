@@ -194,8 +194,8 @@ async function handleDiagCommand(m, conn) {
     lines.push(
       '',
       '💡 *Cómo configurarlo:*',
-      '1. Instala `aniDL` (`multi-downloader-nx`) en `~/anidl/aniDL` con `chmod +x` (o define `ANIDL_DIR` / `ANIDL_BIN` en `.env`).',
-      '2. Inicia sesión una vez en tu servidor con `./aniDL --service crunchy --auth`.',
+      '1. Instala `aniDL` (`multi-downloader-nx`) en `~/anidl/app/aniDL` con `chmod +x` (o define `ANIDL_DIR` / `ANIDL_BIN` en `.env`).',
+      '2. Inicia sesión una vez en tu servidor con `./aniDL --service crunchy --auth` desde `~/anidl/app`.',
     )
   }
 

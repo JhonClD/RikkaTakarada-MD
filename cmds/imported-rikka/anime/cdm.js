@@ -6,12 +6,23 @@ import crypto from 'node:crypto'
 const MAX_WVD_BYTES = 512 * 1024
 const MIN_WVD_BYTES = 1024
 
+const normDir = (p) => path.resolve(p).replace(/[\\/]+$/, '')
+
 function resolveAniDLRoot() {
   const configured = (process.env.ANIDL_DIR || process.env.ZERO_TWO_ANIDL_DIR || '').trim()
   const home = os.homedir()
-  const candidates = configured
-    ? [configured, path.join(configured, 'app')]
-    : [path.join(home, 'anidl', 'app'), path.join(process.cwd(), 'anidl', 'app')]
+  const bases = configured
+    ? [configured]
+    : [path.join(home, 'anidl'), path.join(process.cwd(), 'anidl')]
+
+  // ANIDL_DIR puede apuntar a la raíz de aniDL o ya a su carpeta "app":
+  // no dupliques el tramo /app/ si ya viene incluido.
+  const candidates = []
+  for (const base of bases) {
+    const clean = normDir(base)
+    candidates.push(clean)
+    if (path.basename(clean).toLowerCase() !== 'app') candidates.push(path.join(clean, 'app'))
+  }
 
   for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, 'widevine')) || fs.existsSync(path.join(dir, 'aniDL'))) return dir
