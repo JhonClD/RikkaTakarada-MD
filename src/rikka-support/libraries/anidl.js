@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fromRoot } from '../funcion/paths.js'
+import { repairMp4AudioEditList } from './anidl-mp4-sync.js'
 
 export class AniDLError extends Error {
   constructor(message, code = 'INVALID_INPUT') {
@@ -1218,7 +1219,7 @@ export async function runAniDLDownload({
       reject(err)
     })
 
-    child.once('close', (code) => {
+    child.once('close', async (code) => {
       if (settled) return
       settled = true
       cleanupTimers()
@@ -1247,10 +1248,62 @@ export async function runAniDLDownload({
       }
 
       const videos = changedVideos(outputDir, before)
+      const mp4SyncFix = { repaired: [], warnings: [] }
+      const mp4Videos = videos.filter((filePath) => path.extname(filePath).toLowerCase() === '.mp4')
+
+      if (mp4Videos.length) {
+        const syncProgress = {
+          ...state,
+          stage: 'mp4-sync',
+          stageLabel: 'Verificando la línea de tiempo de los MP4',
+          elapsedMs: Date.now() - startedAt,
+        }
+        try { onProgress?.(syncProgress) } catch {}
+
+        for (const filePath of mp4Videos) {
+          if (signal?.aborted) {
+            const abortErr = new Error('Descarga cancelada.')
+            abortErr.name = 'AbortError'
+            reject(abortErr)
+            return
+          }
+
+          let repair
+          try {
+            repair = await repairMp4AudioEditList(filePath, {
+              ffmpegExecutable: findInPath('ffmpeg', process.env.PATH),
+              ffprobeExecutable: findInPath('ffprobe', process.env.PATH),
+              signal,
+            })
+          } catch (error) {
+            if (error?.name === 'AbortError' || signal?.aborted) {
+              const abortErr = new Error('Descarga cancelada.')
+              abortErr.name = 'AbortError'
+              reject(abortErr)
+              return
+            }
+            repair = { status: 'failed', reason: String(error?.message || error).slice(0, 500) }
+          }
+
+          if (repair.status === 'repaired') {
+            mp4SyncFix.repaired.push({
+              fileName: path.basename(filePath),
+              offsetSeconds: repair.offsetSeconds,
+            })
+          } else if (repair.status === 'failed' || repair.status === 'skipped') {
+            mp4SyncFix.warnings.push({
+              fileName: path.basename(filePath),
+              reason: repair.reason || 'No se pudo verificar la edit list.',
+            })
+          }
+        }
+      }
+
       resolve({
         videos,
         episodeTitle: state.episodeTitle,
         elapsedMs: Date.now() - startedAt,
+        mp4SyncFix,
       })
     })
   })

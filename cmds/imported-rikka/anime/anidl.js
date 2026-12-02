@@ -423,6 +423,15 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
       return
     }
 
+    const mp4FixWarnings = result.mp4SyncFix?.warnings || []
+    if (mp4FixWarnings.length) {
+      await editStatus(
+        '⚠️ No se pudo comprobar o corregir la sincronía de estos MP4; se conservaron sin reemplazar:\n' +
+          mp4FixWarnings.map((item) => `• \`${item.fileName}\`: ${item.reason}`).join('\n'),
+        { force: true },
+      )
+    }
+
     const maxBytes = setup.maxMb * 1024 * 1024
     const shouldCleanup = Boolean(options.cleanup ?? setup.cleanupDefault)
     let sentCount = 0
@@ -444,6 +453,7 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
 
       const fileName = path.basename(filePath)
       const ext = path.extname(fileName).toLowerCase()
+      const mp4RepairWarning = mp4FixWarnings.find((item) => item.fileName === fileName)
 
       if (stat.size > maxBytes) {
         skippedOversize += 1
@@ -465,6 +475,7 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
         `💬 Subs: ${options.downloadSubtitlesList.map(describeLanguage).join(', ')}` +
           (options.hardSubtitleLanguage ? ` · Hardsub: ${options.hardSubtitleLanguage}` : ''),
         `⚖️ Tamaño: ${fmtBytes(stat.size)}`,
+        ...(mp4RepairWarning ? [`⚠️ Sin corrección de sincronía MP4: ${mp4RepairWarning.reason}`] : []),
       ].join('\n')
 
       const sendInlineVideo = !options.forceDocument && ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
@@ -543,11 +554,18 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
     const oversizeNote = skippedOversize > 0
       ? ` (${skippedOversize} omitido(s) por superar ${setup.maxMb} MB)`
       : ''
+    const repairedMp4Count = result.mp4SyncFix?.repaired?.length || 0
+    const mp4RepairNote = repairedMp4Count > 0
+      ? `\n🕒 Sincronía MP4 reparada en *${repairedMp4Count}* archivo(s), sin recodificar.`
+      : ''
+    const mp4WarningNote = mp4FixWarnings.length > 0
+      ? `\n⚠️ *${mp4FixWarnings.length}* MP4 no se pudieron corregir; revisa la advertencia anterior.`
+      : ''
 
     await editStatus(
       `✅ *AniDL completado* en ${fmtDuration(Date.now() - startedAt)}.\n` +
       `📦 Enviados: *${sentCount}* archivo(s)${oversizeNote}.\n` +
-      `💾 ${storageNote}`,
+      `💾 ${storageNote}` + mp4RepairNote + mp4WarningNote,
       { force: true },
     )
   } catch (err) {
