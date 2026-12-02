@@ -499,6 +499,23 @@ async function readStore() {
   return loadStore();
 }
 
+export async function getStoredProxyUrls() {
+  const { proxies } = await readStore();
+  return proxies
+    .filter((proxy) => proxy && typeof proxy.host === 'string' && validPort(String(proxy.port)))
+    .sort((a, b) => Date.parse(b.checkedAt || b.addedAt || 0) - Date.parse(a.checkedAt || a.addedAt || 0))
+    .map((proxy) => {
+      const protocol = SCHEMES.includes(String(proxy.protocol || '').toLowerCase())
+        ? String(proxy.protocol).toLowerCase()
+        : 'http';
+      const host = String(proxy.host).includes(':') ? `[${proxy.host}]` : proxy.host;
+      const user = proxy.user ? encodeURIComponent(String(proxy.user)) : '';
+      const pass = proxy.pass ? `:${encodeURIComponent(String(proxy.pass))}` : '';
+      const auth = user ? `${user}${pass}@` : '';
+      return `${protocol}://${auth}${host}:${Number(proxy.port)}`;
+    });
+}
+
 const BAR = '╰─► ༉‧₊˚✧';
 
 const when = (iso) => {

@@ -19,6 +19,7 @@ import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../../src/rikka-support/funcion/pa
 import jpegThumbnailLibrary from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import { downloadMp4UploadFile } from '../downloads/mp4upload-dl.js'
 import { downloadVoeWithMirrorFailover, isKnownVoeMirrorUrl, parseVoeUrl } from '../downloads/voe-dl.js'
+import { getStoredProxyUrls } from '../tools/proxy-pfp.js'
 
 // ─── Constantes y configuración ───────────────────────────────────────────────
 
@@ -35,6 +36,7 @@ const SOURCE_LABEL = 'JKAnime 🇯🇵'
 
 const WREQ_BROWSER = 'chrome'
 const WREQ_OS = 'windows'
+const WREQ_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:'])
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
 const ACCEPT_LANG = 'es-419,es;q=0.9,en;q=0.8'
 
@@ -49,6 +51,7 @@ const JK_PROXY_URL = String(process.env.JK_PROXY_URL || '').trim()
 const JK_TIMEZONE = String(process.env.JK_TIMEZONE || process.env.DBS_TIMEZONE || 'America/Lima').trim()
 
 const HTTP_TIMEOUT_MS = 18_000
+const JK_PROXY_REFRESH_MS = 30_000
 const JK_MIN_REQUEST_INTERVAL_MS = 700
 const IDLE_TIMEOUT_MS = 90_000
 const DL_TIMEOUT_MS = 3 * 60 * 60 * 1000
@@ -337,6 +340,10 @@ let wreqUnavailable = false
 let activeProfile = WREQ_BROWSER
 let activeUa = FALLBACK_UA
 let jkSessionPromise = null
+let jkSessionProxyUrl = undefined
+let jkSessionRefreshQueue = Promise.resolve()
+let storedJkProxyUrls = []
+let storedJkProxyCheckedAt = 0
 let webSessionPromise = null
 let flareSolvePromise = null
 
@@ -383,27 +390,55 @@ function getEffectiveUa(forJk = false) {
   return (forJk && jkRuntime.ua) ? jkRuntime.ua : activeUa
 }
 
+async function getJkProxyUrl() {
+  if (Date.now() - storedJkProxyCheckedAt >= JK_PROXY_REFRESH_MS) {
+    try {
+      const proxyUrls = await getStoredProxyUrls()
+      storedJkProxyUrls = proxyUrls.filter((url) => {
+        try { return WREQ_PROXY_PROTOCOLS.has(new URL(url).protocol) } catch (_) { return false }
+      })
+    } catch (error) {
+      console.warn(`[jk-notify] no se pudo leer el almacén proxy-pfp: ${error.message}`)
+    }
+    storedJkProxyCheckedAt = Date.now()
+  }
+  return storedJkProxyUrls[0] || JK_PROXY_URL
+}
+
 async function getJkSession() {
   const wreq = await getWreq()
   if (!wreq) return null
-  if (!jkSessionPromise) {
-    jkSessionPromise = wreq.createSession({
-      browser: WREQ_BROWSER,
-      os: WREQ_OS,
-      timeout: HTTP_TIMEOUT_MS,
-      defaultHeaders: { 'accept-language': ACCEPT_LANG },
-      ...(JK_PROXY_URL ? { proxy: JK_PROXY_URL } : {}),
-    }).then((session) => {
-      for (const [name, value] of parseCookiePairs(jkRuntime.cookie)) {
-        try { session.setCookie(name, value, JKANIME_URL) } catch (_) {}
-      }
-      return session
-    }).catch((err) => {
+  const refresh = jkSessionRefreshQueue.then(async () => {
+    const proxyUrl = await getJkProxyUrl()
+    if (jkSessionPromise && jkSessionProxyUrl !== proxyUrl) {
+      const oldPromise = jkSessionPromise
       jkSessionPromise = null
-      throw err
-    })
-  }
-  return jkSessionPromise
+      const oldSession = await oldPromise.catch(() => null)
+      if (oldSession && !oldSession.closed) await oldSession.close().catch(() => {})
+    }
+    if (!jkSessionPromise) {
+      jkSessionProxyUrl = proxyUrl
+      jkSessionPromise = wreq.createSession({
+        browser: WREQ_BROWSER,
+        os: WREQ_OS,
+        timeout: HTTP_TIMEOUT_MS,
+        defaultHeaders: { 'accept-language': ACCEPT_LANG },
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
+      }).then((session) => {
+        for (const [name, value] of parseCookiePairs(jkRuntime.cookie)) {
+          try { session.setCookie(name, value, JKANIME_URL) } catch (_) {}
+        }
+        return session
+      }).catch((err) => {
+        jkSessionPromise = null
+        jkSessionProxyUrl = undefined
+        throw err
+      })
+    }
+    return jkSessionPromise
+  })
+  jkSessionRefreshQueue = refresh.catch(() => {})
+  return refresh
 }
 
 async function getWebSession() {
@@ -426,6 +461,7 @@ async function getWebSession() {
 async function closeWreqSessions() {
   const sessions = await Promise.allSettled([jkSessionPromise, webSessionPromise])
   jkSessionPromise = null
+  jkSessionProxyUrl = undefined
   webSessionPromise = null
   for (const entry of sessions) {
     if (entry.status === 'fulfilled' && entry.value && !entry.value.closed) {
@@ -2191,13 +2227,14 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   if (command === 'jkstatus') {
     await getWreq()
+    const activeProxy = await getJkProxyUrl()
     const active = global.jkActiveChats.has(m.chat)
     const entry = global.jkActiveChats.get(m.chat)
     const cola = global.jkEpisodeQueue.filter(i => i.chatId === m.chat)
     const vistos = (loadSeen()[m.chat] || []).length
     const httpLabel = wreqUnavailable ? 'fetch nativo (fallback)' : `wreq-js (${activeProfile})`
     const extras = [
-      JK_PROXY_URL ? 'proxy' : null,
+      activeProxy ? (storedJkProxyUrls.includes(activeProxy) ? 'proxy-pfp' : 'proxy manual') : null,
       jkRuntime.flareUrl ? 'FlareSolverr' : null,
       jkRuntime.cookie ? 'cookie' : null,
       scraperApisAvailable() ? `scraping: ${activeScraperLabels().join(' → ')}` : null,
