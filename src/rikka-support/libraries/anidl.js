@@ -522,7 +522,7 @@ export function parseOptions(text = '', defaults = {}) {
     episodeSelection = rawEp
   }
 
-  const resolvedContainer = container || defaults.container || 'mp4'
+  const resolvedContainer = container || defaults.container || 'mkv'
   if (resolvedContainer !== 'mp4' && resolvedContainer !== 'mkv') {
     throw new AniDLError('El contenedor debe ser mp4 o mkv.')
   }

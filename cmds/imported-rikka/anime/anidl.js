@@ -107,7 +107,7 @@ function formatUsage(prefix = '.') {
     '• `sub` — audio Japonés + subtítulos Español Latino\n' +
     '• `hardsub` (`hs`) — incrusta subtítulos en Español Latino\n' +
     '• `1080p` (`max`) · `720p` · `480p` · `360p` · `240p` — calidad\n' +
-    '• `mp4` · `mkv` · `fonts` · `tsd` · `--doc` · `--cleanup`\n\n' +
+    '• `mkv` (predeterminado) · `mp4` · `fonts` · `tsd` · `--doc` · `--cleanup`\n\n' +
     '🛠️ *Opciones avanzadas:*\n' +
     '• `--dubLang <cod>` (`jpn`, `spa-419`, `spa-ES`, `eng`, `por`…)\n' +
     '• `--dlsubs <all|none|cod>` (`es-419`, `es-ES`, `en`…)\n' +
