@@ -143,7 +143,7 @@ export function extractCrunchyrollUrl(text) {
 }
 
 /**
- * Valida y analiza un enlace HTTPS oficial de Crunchyroll (/watch/ID o /series/ID).
+ * Valida enlaces HTTP(S) oficiales de Crunchyroll y los canoniza a HTTPS.
  */
 export function extractCrunchyrollTarget(rawUrl) {
   const trimmed = String(rawUrl || '').trim()
@@ -164,12 +164,15 @@ export function extractCrunchyrollTarget(rawUrl) {
 
   const host = (parsed.hostname || '').toLowerCase().replace(/\.$/, '')
   const isCrunchyHost = host === 'crunchyroll.com' || host.endsWith('.crunchyroll.com')
-  if (parsed.protocol !== 'https:' || !isCrunchyHost) {
-    throw new AniDLError('Se requiere un enlace HTTPS de crunchyroll.com.')
+  if (!['http:', 'https:'].includes(parsed.protocol) || !isCrunchyHost) {
+    throw new AniDLError('Se requiere un enlace HTTP(S) de crunchyroll.com.')
   }
   if (parsed.username || parsed.password || parsed.port) {
     throw new AniDLError('El enlace contiene una autoridad no admitida.')
   }
+  // Algunos enlaces compartidos por Crunchyroll se reciben en HTTP; el cliente
+  // usa el mismo identificador pero fuerza HTTPS para evitar una petición en claro.
+  parsed.protocol = 'https:'
 
   const segments = parsed.pathname.split('/').filter(Boolean)
   const watchIdx = segments.indexOf('watch')
