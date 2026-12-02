@@ -13,6 +13,7 @@ import {
 } from '../../../src/rikka-support/funcion/download-registry.js'
 import jpegThumbnailLibrary from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import createTerminalLogger from '../../../src/rikka-support/libraries/terminal-log.cjs'
+import { getStoredProxyUrls } from '../tools/proxy-pfp.js'
 import {
   AniDLError,
   buildCommand,
@@ -108,6 +109,7 @@ function formatUsage(prefix = '.') {
     '• `hardsub` (`hs`) — incrusta subtítulos en Español Latino\n' +
     '• `1080p` (`max`) · `720p` · `480p` · `360p` · `240p` — calidad\n' +
     '• `mkv` (predeterminado) · `mp4` · `fonts` · `tsd` · `--doc` · `--cleanup`\n\n' +
+    '• `-proxy` — usa un proxy HTTP(S) activo y verificado de `proxy-pfp`\n\n' +
     '🛠️ *Opciones avanzadas:*\n' +
     '• `--dubLang <cod>` (`jpn`, `spa-419`, `spa-ES`, `eng`, `por`…)\n' +
     '• `--dlsubs <all|none|cod>` (`es-419`, `es-ES`, `en`…)\n' +
@@ -133,6 +135,7 @@ function renderDownloadStatus({ target, options, progress, startedAt, prefix }) 
     `🔊 Audio: ${audioLabel}`,
     `💬 Softsubs: ${subsLabel}${options.hardSubtitleLanguage ? ` · Hardsub: ${describeLanguage(options.hardSubtitleLanguage)}` : ''}`,
     `🎞️ Calidad: ${describeQuality(options.quality)}`,
+    ...(options.useProxy ? ['🌐 Proxy verificado: activo'] : []),
   ].filter(Boolean)
 
   if (progress?.percent != null) {
@@ -308,7 +311,32 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
   }
 
   const { target, options } = parsedInput
-  const argv = buildCommand(setup.executable, target, options)
+  let proxyUrl = ''
+  if (options.useProxy) {
+    try {
+      const candidates = await getStoredProxyUrls()
+      proxyUrl = candidates.find((url) => {
+        try { return ['http:', 'https:'].includes(new URL(url).protocol) } catch { return false }
+      }) || ''
+    } catch (err) {
+      await m.reply(`❌ No pude leer los proxies guardados: ${err.message}`)
+      return
+    }
+    if (!proxyUrl) {
+      await m.reply(`❌ No hay proxies HTTP(S) activos y verificados. Usa *${usedPrefix}save -px* para guardar y comprobar uno, o *${usedPrefix}refresh -px* para actualizar su estado.`)
+      return
+    }
+  }
+  let argv
+  try {
+    argv = buildCommand(setup.executable, target, options, proxyUrl)
+  } catch (err) {
+    if (err instanceof AniDLError) {
+      await m.reply(`❌ ${err.message}`)
+      return
+    }
+    throw err
+  }
   const controller = new AbortController()
   const { signal } = controller
   const startedAt = Date.now()

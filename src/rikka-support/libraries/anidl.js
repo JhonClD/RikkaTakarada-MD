@@ -334,6 +334,7 @@ export function parseOptions(text = '', defaults = {}) {
   let dlFonts = Boolean(defaults.dlFonts)
   let tsd = Boolean(defaults.tsd)
   let forceDocument = Boolean(defaults.forceDocument)
+  let useProxy = Boolean(defaults.useProxy)
   let cleanup = defaults.cleanup ?? null
 
   const setOnce = (canonical, value, display) => {
@@ -347,6 +348,12 @@ export function parseOptions(text = '', defaults = {}) {
   while (i < tokens.length) {
     const token = tokens[i]
     const lower = token.toLowerCase()
+
+    if (lower === '-proxy' || lower === '--proxy') {
+      useProxy = true
+      i += 1
+      continue
+    }
 
     // Banderas booleanas (--mp4, --mkv, --dlFonts, --tsd, --doc, --cleanup)
     if (BOOLEAN_FLAGS.has(lower)) {
@@ -543,6 +550,7 @@ export function parseOptions(text = '', defaults = {}) {
     defaultSub,
     episodeSelection,
     forceDocument,
+    useProxy,
     cleanup,
   })
 }
@@ -580,7 +588,7 @@ export function parseAniDLInput(rawText = '', quotedText = '', defaults = {}) {
  * Construye argv seguro sin usar shell ni interpolar entradas sin validar.
  * Corrige el bug de `--mkv`: multi-downloader-nx usa MKV por omisión y solo expone `--mp4`.
  */
-export function buildCommand(executable, targetOrEpisodeId, options) {
+export function buildCommand(executable, targetOrEpisodeId, options, proxyUrl = '') {
   if (!executable || typeof executable !== 'string') {
     throw new AniDLError('Ejecutable de AniDL no válido.')
   }
@@ -644,6 +652,14 @@ export function buildCommand(executable, targetOrEpisodeId, options) {
   }
   if (opts.defaultSub) {
     command.push('--defaultSub', opts.defaultSub)
+  }
+  if (opts.useProxy) {
+    let parsedProxy
+    try { parsedProxy = new URL(proxyUrl) } catch {}
+    if (!parsedProxy || !['http:', 'https:'].includes(parsedProxy.protocol) || !parsedProxy.hostname) {
+      throw new AniDLError('No hay un proxy HTTP(S) verificado disponible. Guarda y verifica proxies con `save -px`.')
+    }
+    command.push('--proxy', parsedProxy.toString())
   }
 
   // Parche temporal para "Outdated Token" (Issue #1325 de aniDL): usar el stream androidtv.
