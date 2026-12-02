@@ -98,29 +98,47 @@ function extractQuotedText(m) {
 
 function formatUsage(prefix = '.') {
   return (
-    '🎌 *AniDL · Crunchyroll Downloader*\n\n' +
-    `📌 *Uso directo:*\n` +
-    `\`${prefix}ani <URL de Crunchyroll> [opciones]\`\n` +
-    `📌 *Respondiendo a un mensaje con link:*\n` +
-    `\`${prefix}ani [opciones]\`\n\n` +
-    '⚡ *Atajos rápidos:*\n' +
-    '• `lat` / `cast` / `eng` — audio Español Latino, Castellano o Inglés\n' +
-    '• `sub` — audio Japonés + subtítulos Español Latino\n' +
-    '• `hardsub` (`hs`) — incrusta subtítulos en Español Latino\n' +
-    '• `1080p` (`max`) · `720p` · `480p` · `360p` · `240p` — calidad\n' +
-    '• `mkv` (predeterminado) · `mp4` · `fonts` · `tsd` · `--doc` · `--cleanup`\n\n' +
-    '• `-proxy` — usa un proxy HTTP(S) activo y verificado de `proxy-pfp`\n\n' +
-    '🛠️ *Opciones avanzadas:*\n' +
-    '• `--dubLang <cod>` (`jpn`, `spa-419`, `spa-ES`, `eng`, `por`…)\n' +
-    '• `--dlsubs <all|none|cod>` (`es-419`, `es-ES`, `en`…)\n' +
-    '• `--hslang <cod>` — hardsubs incrustados\n' +
-    '• `-q <0..5>` — `0` = máxima calidad, `4` = ~720p (predeterminado)\n' +
-    '• `-e <1|1-3>` — selección de episodios si el enlace es `/series/ID`\n' +
-    '• `--partsize <1..64>` — segmentos HLS simultáneos\n\n' +
-    '🧭 *Subcomandos:*\n' +
-    `• \`${prefix}ani status\` — diagnóstico de AniDL y tarea en curso\n` +
-    `• \`${prefix}ani list\` — últimos videos en la carpeta de salida\n` +
-    `• \`${prefix}ani cancel\` (o \`${prefix}cancelar\`) — detener descarga activa`
+    `*/ani <link> | Parámetros obligatorios:*\n` +
+    '*➪ Audio(s):* `--dubLang jpn` (predeterminado)\n' +
+    '*➪ Softsubs:* `--dlsubs <código|all|none>` (`all` predeterminado)\n' +
+    '*➪ Hardsubs:* `--hslang es-419`\n' +
+    '*➪ Calidad:* `-q 1` · `-q 2` · `-q 3` · `-q 4` · `-q 5`\n' +
+    '*➪ Formato:* `--mkv` · `--mp4`\n' +
+    '*➪ Proxy:* `-proxy` (proxy HTTP(S) activo de `proxy-pfp`)\n\n' +
+    '*➲ Calidades disponibles (-q 1–5)*\n' +
+    '> [1] 428x240 (486 KiB/s)\n' +
+    '> [2] 640x360 (974 KiB/s)\n' +
+    '> [3] 848x480 (1947 KiB/s)\n' +
+    '> [4] 1280x720 (3891 KiB/s)\n' +
+    '> [5] 1920x1080 (7799 KiB/s)\n\n' +
+    '*➲ Audios y subtítulos*\n' +
+    '> all, none, en, en-IN, es-419, es-ES, pt-BR, pt-PT, fr, de, ar, it, ru, tr, hi, zh, zh-CN, zh-TW, ko, ca-ES, pl-PL, th-TH, ta-IN, ms-MY, vi-VN, id-ID, te-IN, ja, eng, spa, spa-419, spa-ES, por, fra, deu, ara-ME, ara, ita, rus, tur, hin, cmn, zho, chi, kor, cat, pol, tha, tam, may, vie, ind, tel, jpn\n\n' +
+    `\`${prefix}ani help\` para otros detalles.\n` +
+    `\`${prefix}ani status\` — diagnóstico de AniDL y tarea en curso\n` +
+    `\`${prefix}ani list\` — últimos videos en la carpeta de salida\n` +
+    `\`${prefix}ani cancel\` (o \`${prefix}cancelar\`) — detener descarga activa`
+  )
+}
+
+function formatDetailedHelp(prefix = '.') {
+  return (
+    '❖ *AniDL · DESCARGAS* ❖\n\n' +
+    '➲ https://graph.org/Dkk-12-02\n\n' +
+    '❖ *OPCIONES*\n' +
+    '➪ *Episodios:* `-e 1` · `-e 1-12` (links `/series/ID`)\n' +
+    '➪ *Calidad máxima:* `-q 0`\n' +
+    '➪ *Segmentos:* `--partsize 1-64`\n' +
+    '➪ *Extras:* `fonts` · `tsd` · `--doc` · `--cleanup`\n' +
+    '➪ *Proxy:* `-proxy` usa un proxy HTTP(S) activo y verificado de `proxy-pfp`\n\n' +
+    '🇯🇵 *DESCARGA JAPONÉS*\n' +
+    `> ${prefix}ani https://www.crunchyroll.com/watch/ID --dubLang jpn --hslang es-419 -q 4 --mp4\n\n` +
+    '🇲🇽 *DESCARGA ESPAÑOL LATINO*\n' +
+    `> ${prefix}ani https://www.crunchyroll.com/watch/ID --dubLang spa-419 -q 4 --mp4\n\n` +
+    '🇪🇸 *DESCARGA ESPAÑOL CASTELLANO*\n' +
+    `> ${prefix}ani https://www.crunchyroll.com/es/watch/ID --dubLang spa-ES -q 4 --mp4\n\n` +
+    `\`${prefix}ani status\` — diagnóstico de AniDL y tarea en curso\n` +
+    `\`${prefix}ani list\` — últimos videos en la carpeta de salida\n` +
+    `\`${prefix}ani cancel\` (o \`${prefix}cancelar\`) — detener descarga activa`
   )
 }
 
@@ -266,7 +284,11 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
     await handleCancelCommand(m)
     return
   }
-  if (sub === 'help' || sub === 'ayuda' || (!text.trim() && !quotedText.trim())) {
+  if (sub === 'help' || sub === 'ayuda') {
+    await m.reply(formatDetailedHelp(usedPrefix))
+    return
+  }
+  if (!text.trim() && !quotedText.trim()) {
     await m.reply(formatUsage(usedPrefix))
     return
   }
