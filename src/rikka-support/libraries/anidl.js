@@ -645,6 +645,16 @@ export function buildCommand(executable, targetOrEpisodeId, options) {
     command.push('--defaultSub', opts.defaultSub)
   }
 
+  // Parche temporal para "Outdated Token" (Issue #1325 de aniDL): usar el stream androidtv.
+  // Configurable con ANIDL_ASTREAM; ANIDL_ASTREAM=none lo desactiva.
+  const astreamRaw = String(process.env.ANIDL_ASTREAM ?? 'androidtv').trim()
+  if (astreamRaw && astreamRaw.toLowerCase() !== 'none') {
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(astreamRaw)) {
+      throw new AniDLError('ANIDL_ASTREAM no es válido (solo letras, números, "_" o "-").')
+    }
+    command.push('--astream', astreamRaw)
+  }
+
   command.push('--force', 'y', '--skipUpdate')
   return command
 }
@@ -1035,6 +1045,9 @@ export function classifyAniDLError(sanitizedLines = [], exitCode = null) {
   }
   if (/\b(?:no|missing|without|unable to load|failed to load|not found|not configured)\b.{0,60}\b(?:cdm|widevine|content decryption module)\b|\b(?:cdm|widevine|content decryption module)\b.{0,60}\b(?:missing|not found|not configured|failed to load|unavailable)\b/i.test(joined)) {
     return 'AniDL no encontró un CDM configurado o disponible en esta instalación. Sube un `.wvd` con `.cdm` (respondiendo al archivo o con `.cdm <url>`) o revisa la configuración local de AniDL.'
+  }
+  if (/Outdated Token|\b40016\b/i.test(joined)) {
+    return 'Crunchyroll rechazó el token interno de AniDL (Outdated Token). Revisa que `ANIDL_ASTREAM` no sea `none` (por defecto usa `androidtv`) o actualiza AniDL (`git pull && pnpm i`).'
   }
   if (/Authentication.*failed|invalid_grant|unauthorized|login.*failed|Token.*expired|not logged in|login required|authentication required|missing credentials|no credentials/i.test(joined)) {
     return 'La sesión local de Crunchyroll en AniDL expiró o no es válida. Renueva el inicio de sesión (`aniDL --service crunchy --auth`) en el servidor.'
