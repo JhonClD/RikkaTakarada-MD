@@ -502,7 +502,7 @@ async function readStore() {
 export async function getStoredProxyUrls() {
   const { proxies } = await readStore();
   return proxies
-    .filter((proxy) => proxy && typeof proxy.host === 'string' && validPort(String(proxy.port)))
+    .filter((proxy) => proxy && proxy.active !== false && typeof proxy.host === 'string' && validPort(String(proxy.port)))
     .sort((a, b) => Date.parse(b.checkedAt || b.addedAt || 0) - Date.parse(a.checkedAt || a.addedAt || 0))
     .map((proxy) => {
       const protocol = SCHEMES.includes(String(proxy.protocol || '').toLowerCase())
@@ -667,7 +667,7 @@ async function doSave(m, conn, raw, prefix) {
           const r = results[i];
           if (!r.ok) return;
           const rec = {
-            protocol: r.protocol, host: px.host, port: px.port, user: px.user, pass: px.pass,
+            protocol: r.protocol, host: px.host, port: px.port, user: px.user, pass: px.pass, active: true, lastError: '',
             ip: r.ip, ms: r.ms, checkedAt: now,
           };
           const idx = store.proxies.findIndex((x) => keyOf(x) === keyOf(px));
@@ -700,6 +700,67 @@ async function doList(m, prefix) {
   out += moreLine(proxies.length, shown.length);
   out += `┊\n┊ ↳ Borrar uno › *${prefix}px -del* <n°>\n┊ ↳ Borrar todos › *${prefix}px -del -all*\n${BAR}`;
   return m.reply(out);
+}
+
+async function verifyProxies(m, conn, persist, prefix) {
+  const { proxies } = await readStore();
+  if (!proxies.length) {
+    return m.reply(`꒰ ✰ ꒱ No hay proxies guardados.\n┊ ↳ Guarda uno con *${prefix}save -px* host:port\n${BAR}`);
+  }
+
+  const checked = proxies.slice(0, MAX_BATCH);
+  const status = await makeStatus(conn, m, `⏳ _Comprobando ${checked.length} proxy${checked.length === 1 ? '' : 's'}..._`);
+  try {
+    let done = 0;
+    const results = await mapLimit(checked, CONCURRENCY, async (proxy) => {
+      let result;
+      try { result = await checkProxy(proxy); }
+      catch (e) { result = { ok: false, error: e.message || 'error de verificación' }; }
+      done++;
+      status.update(`⏳ _Comprobando proxies... ${done}/${checked.length}_`);
+      return result;
+    });
+    const checkedAt = new Date().toISOString();
+
+    if (persist) {
+      const resultByKey = new Map(checked.map((proxy, i) => [keyOf(proxy), results[i]]));
+      await withStore((store) => {
+        store.proxies = store.proxies.map((proxy) => {
+          const result = resultByKey.get(keyOf(proxy));
+          if (!result) return proxy;
+          return result.ok
+            ? { ...proxy, active: true, lastError: '', protocol: result.protocol, ip: result.ip, ms: result.ms, checkedAt }
+            : { ...proxy, active: false, lastError: result.error, checkedAt };
+        });
+      });
+    }
+
+    const live = [];
+    const dead = [];
+    checked.forEach((proxy, i) => (results[i].ok ? live : dead).push({ proxy, result: results[i] }));
+    let out = `꒰ ✰ ꒱ *${persist ? 'Proxy Refresh' : 'Proxy Life'}* ⸙͎\n`;
+    out += `┊ೃ ⇢ Activos › ${live.length}\n┊ೃ ⇢ Inactivos › ${dead.length}\n`;
+    if (persist) out += `┊ೃ ⇢ Estado guardado › Sí\n`;
+    if (proxies.length > checked.length) out += `┊ೃ ⇢ Comprobados › ${checked.length}/${proxies.length} (límite por ejecución)\n`;
+    if (live.length) {
+      out += `┊\n`;
+      for (const { proxy, result } of live.slice(0, MAX_LINES)) {
+        out += `┊ ✅ ${maskUrl({ ...proxy, protocol: result.protocol })}\n┊    ↳ IP ${result.ip} · ${result.ms} ms\n`;
+      }
+      out += moreLine(live.length, MAX_LINES);
+    }
+    if (dead.length) {
+      out += `┊\n`;
+      for (const { proxy, result } of dead.slice(0, MAX_LINES)) {
+        out += `┊ ❌ ${maskUrl(proxy)} › ${result.error}\n`;
+      }
+      out += moreLine(dead.length, MAX_LINES);
+    }
+    if (!persist) out += `┊\n┊ ↳ Para guardar estos estados y excluir los inactivos de JKAnime usa *${prefix}refresh -px*.\n`;
+    await status.finish(`${out}${BAR}`);
+  } catch (e) {
+    await status.finish(`꒰ ✗ ꒱ Error al comprobar los proxies: ${e.message}\n${BAR}`);
+  }
 }
 
 async function doDel(m, rest, prefix) {
@@ -767,14 +828,19 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     return m.reply(`꒰ ✗ ꒱ Para guardar proxies usa *${prefix}save -px* <proxy> o *${prefix}save -proxy* <proxy>.`);
   }
 
+  if ((cmd === 'refresh' || cmd === 'life') && (flag === 'px' || flag === 'proxy')) {
+    return verifyProxies(m, conn, cmd === 'refresh', prefix);
+  }
+
   if (flag === 'list') return doList(m, prefix);
   if (flag === 'del' || flag === 'delete') return doDel(m, rest, prefix);
   return m.reply(helpText(prefix));
 };
 
 handler.help = ['save -px <proxy(s)>', 'px -list', 'px -del <n°|host:port>', 'px -del -all'];
+handler.help.push('refresh -px', 'life -px');
 handler.tags = ['owner'];
-handler.command = ['save', 'px', 'proxy'];
+handler.command = ['save', 'px', 'proxy', 'refresh', 'life'];
 handler.owner = true;
 
 export default handler;
