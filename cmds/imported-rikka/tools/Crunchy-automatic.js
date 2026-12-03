@@ -338,7 +338,21 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   return { sent, skipped: false }
 }
 
-// Descarga un episodio con AniDL, lo renombra y lo envía. La usan el worker
+// Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
+// latino y castellano sin hardsub; todos en -q 5 (~1080p) y mp4. Los
+// subtítulos siguen siendo todos (--dlsubs all, por defecto de la librería).
+// Otros audios usan el mismo patrón: su dub, -q 5 y mp4.
+const AUTO_DL_OPTIONS = {
+  'ja-JP': 'mp4 -q 5 --dubLang jpn --hslang es-419',
+  'es-419': 'mp4 -q 5 --dubLang spa-419',
+  'es-ES': 'mp4 -q 5 --dubLang spa-ES',
+}
+function buildAutoDlOptions(ep) {
+  const text = AUTO_DL_OPTIONS[ep?.audioLocale]
+  if (text) return parseOptions(text)
+  const dub = normalizeDubLanguage(ep?.audioLocale || 'ja-JP')
+  return parseOptions('mp4 -q 5', { dubLanguage: dub })
+}
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
 // de setup/disco llevan `code` para no gastar intentos en la cola.
 async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption, onProgress }) {
@@ -361,10 +375,9 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
     throw err
   }
 
-  const dub = normalizeDubLanguage(ep.audioLocale || 'ja-JP')
-  const options = parseOptions('mp4 -q 1080p', { dubLanguage: dub })
+  const options = buildAutoDlOptions(ep)
   const argv = buildCommand(setup.executable, episodeId, options)
-  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, audio ${dub})...`)
+  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, audio ${options.dubLanguage || ''})...`)
 
   const runner = globalThis.__crAutoDlRunner || runAniDLDownload
   const result = await runner({
@@ -616,7 +629,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverThumbnail }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverThumbnail, buildAutoDlOptions }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
