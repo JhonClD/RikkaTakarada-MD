@@ -1963,9 +1963,9 @@ function usage(command = 'crnotify') {
   return `Uso: ${getPrefix()}${command} [1-50]`
 }
 
-function parseNotifyLimit(args) {
+function parseNotifyLimit(args, defaultLimit = 1) {
   const raw = args?.[0]
-  if (raw === undefined) return 1
+  if (raw === undefined) return defaultLimit
   if (!/^\d+$/.test(String(raw).trim())) return null
   const parsed = Number(raw)
   return Number.isInteger(parsed) && parsed >= 1 ? Math.min(50, parsed) : null
@@ -2167,20 +2167,39 @@ async function runCheck({ msg, sock, isOwner }) {
 
 async function runList({ msg, sock, args, isOwner }) {
   if (!isOwner) return msg.reply('⛔ Solo el dueño.')
-  const limit = parseNotifyLimit(args)
+  const limit = parseNotifyLimit(args, 10)
   if (limit === null) return msg.reply(usage('crlist'))
   await msg.react?.('⏳').catch(() => {})
   try {
     const episodes = (await fetchLatest({ limit, minPages: 1, maxPages: getConfiguredPages() })).slice(0, limit)
-    if (!episodes.length) return msg.reply('📭 No se encontraron episodios recientes.')
+    if (!episodes.length) {
+      await msg.react?.('⚠️').catch(() => {})
+      return msg.reply('📭 crlist no encontró episodios recientes en Crunchyroll.')
+    }
+    let sent = 0
+    const failures = []
     for (let i = 0; i < episodes.length; i++) {
-      await sendEpisode(sock, msg.chat, episodes[i], msg)
+      try {
+        await sendEpisode(sock, msg.chat, episodes[i], msg)
+        sent++
+      } catch (error) {
+        failures.push({ id: episodes[i].id, message: error?.message || String(error) })
+        console.error(`[CR-Notify] crlist no pudo enviar ${episodes[i].id}:`, error?.stack || error)
+      }
       if (SEND_DELAY_MS && i < episodes.length - 1) await delay(SEND_DELAY_MS)
     }
+    if (failures.length) {
+      await msg.react?.(sent ? '⚠️' : '❎').catch(() => {})
+      const detail = String(failures[0].message).replace(/[\r\n]+/g, ' ').slice(0, 220)
+      return msg.reply(`⚠️ crlist envió ${sent}/${episodes.length}. Falló ${failures[0].id}: ${detail}`)
+    }
     await msg.react?.('✅').catch(() => {})
+    return msg.reply(`✅ crlist entregó ${sent} episodios recientes.`)
   } catch (error) {
-    console.error('[CR-Notify] Lista:', error.message)
+    console.error('[CR-Notify] Lista:', error?.stack || error)
     await msg.react?.('❎').catch(() => {})
+    const detail = String(error?.message || error).replace(/[\r\n]+/g, ' ').slice(0, 220)
+    return msg.reply(`❎ crlist no pudo consultar o entregar episodios. Motivo: ${detail}`)
   }
 }
 
