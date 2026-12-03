@@ -834,7 +834,7 @@ const FLAG = {
   'vi-VN':'🇻🇳','yue-HK':'🇭🇰','zh-CN':'🇨🇳','zh-TW':'🇹🇼','en-GB':'🇬🇧',
 }
 const LOCALE_NAME = {
-  'ja-JP':'Japonés','en-US':'Inglés','es-419':'Latino','es-LA':'Latino','es-ES':'Castellano',
+  'ja-JP':'Japonés','en-US':'Inglés','es-419':'Español Latino','es-LA':'Español Latino','es-ES':'Castellano',
   'pt-BR':'Portugués','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano','ru-RU':'Ruso','ar-SA':'Árabe',
   'hi-IN':'Hindi','id-ID':'Indonesio','ko-KR':'Coreano','ms-MY':'Malayo','th-TH':'Tailandés',
   'vi-VN':'Vietnamita','yue-HK':'Cantonés','zh-CN':'Chino','zh-TW':'Chino (Taiwán)','en-GB':'Inglés',
