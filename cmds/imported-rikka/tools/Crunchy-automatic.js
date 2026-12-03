@@ -261,8 +261,8 @@ function enqueueAutoDl(notification, caption) {
   return true
 }
 
-// Portada del anime (AniList primero, imagen de Crunchyroll si no hay) como
-// miniatura del video. Se cachea por URL en tmp/cr-notify/covers/ para no
+// Portada del video: primero la imagen de Crunchyroll del episodio y, si no
+// sirve, la de AniList. Se cachea por URL en tmp/cr-notify/covers/ para no
 // bajarla en cada episodio de la misma serie. Nunca lanza: sin portada el
 // video se envía igual, sin miniatura.
 const COVERS_DIR = join(TMP_DIR, 'covers')
@@ -272,9 +272,7 @@ function coverCachePath(url) {
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
   return join(COVERS_DIR, `${hash.toString(16)}.jpg`)
 }
-async function getCoverThumbnail(ep) {
-  const url = String(ep?.coverImage || ep?.image || '').trim()
-  if (!url) return null
+async function fetchCoverBytes(url) {
   try {
     if (!existsSync(COVERS_DIR)) mkdirSync(COVERS_DIR, { recursive: true })
     const cached = coverCachePath(url)
@@ -295,9 +293,19 @@ async function getCoverThumbnail(ep) {
     try { writeFileSync(cached, bytes) } catch {}
     return bytes
   } catch (err) {
-    console.warn(`[Crunchy-automatic] Sin portada para ${ep?.series || ''}: ${err?.message || err}`)
+    console.warn(`[Crunchy-automatic] No se pudo bajar la portada ${url}: ${err?.message || err}`)
     return null
   }
+}
+async function getCoverThumbnail(ep) {
+  // Crunchyroll primero (la imagen del episodio); AniList como respaldo.
+  for (const url of [ep?.image, ep?.coverImage]) {
+    const clean = String(url || '').trim()
+    if (!clean) continue
+    const bytes = await fetchCoverBytes(clean)
+    if (bytes) return bytes
+  }
+  return null
 }
 
 async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, thumbnail = null) {
