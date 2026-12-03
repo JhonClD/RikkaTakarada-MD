@@ -47,8 +47,8 @@ function envNum(name, def, min = 0) {
   return Number.isFinite(n) && n >= min ? n : def
 }
 
-const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 1500, 0)
-const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 1000, 0)
+const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 500, 0)
+const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 300, 0)
 const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
 
 let DEVICE_ID = (() => {
@@ -1051,10 +1051,19 @@ function seasonOfTitle(s) {
   const n = Number(m[1] || m[2] || m[3])
   return Number.isFinite(n) && n > 0 ? n : null
 }
+// Espaciado entre inicios de consultas de títulos (350 ms ≈ 3/s, el límite
+// de Jikan), serializado con una cadena de promesas para que varios
+// trabajadores concurrentes no arranquen a la vez.
+let _titlePace = Promise.resolve()
 async function paceTitleCall() {
-  const wait = 500 - (Date.now() - _titleLastCall)
+  const prev = _titlePace
+  let release
+  _titlePace = new Promise(r => { release = r })
+  await prev
+  const wait = 350 - (Date.now() - _titleLastCall)
   if (wait > 0) await delay(wait)
   _titleLastCall = Date.now()
+  release()
 }
 function cleanTitleQuery(seriesName) {
   return String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
@@ -1168,28 +1177,37 @@ async function getSeriesTitle(seriesName) {
 }
 
 async function enrichWithMalTitles(episodes) {
-  for (const ep of episodes) {
-    try {
-      const t = await getSeriesTitle(ep.series)
-      if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
-      if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
-    } catch {}
-  }
+  // 4 trabajadores en paralelo: los títulos de varios episodios nuevos se
+  // resuelven a la vez en vez de uno por uno (el espaciado lo marca paceTitleCall).
+  let next = 0
+  const workers = Array.from({ length: Math.min(4, episodes.length) }, async () => {
+    while (next < episodes.length) {
+      const ep = episodes[next++]
+      try {
+        const t = await getSeriesTitle(ep.series)
+        if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
+        if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
+      } catch {}
+    }
+  })
+  await Promise.all(workers)
 }
 
 async function fetchBrowseEpisodes(pageCount = getPageCount()) {
   const pageSize = 100
-  const requests = Array.from({ length: pageCount }, (_, i) =>
+  const browseReq = (locale) => Array.from({ length: pageCount }, (_, i) =>
     crFetch('/content/v2/discover/browse', {
       count: String(pageSize),
       start: String(i * pageSize),
       sort_by: 'newly_added',
       type: 'episode',
-      locale: 'es-419',
+      locale,
     }, CR_BETA, BROWSE_TIMEOUT_MS)
   )
-
-  const results = await Promise.allSettled(requests)
+  // Ambas locales se disparan a la vez (antes iban en serie, una tras otra).
+  const esPromise = Promise.allSettled(browseReq('es-419'))
+  const enPromise = Promise.allSettled(browseReq('en-US'))
+  const results = await esPromise
   const allRows = []
   results.forEach((r, idx) => {
     if (r.status === 'fulfilled') {
@@ -1217,16 +1235,7 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
   // Título en inglés: segunda consulta del browse con locale en-US y se cruza por ID.
   // Si falla o el título es el mismo que el de es-419, la caption muestra una sola línea 📺.
   try {
-    const enRequests = Array.from({ length: pageCount }, (_, i) =>
-      crFetch('/content/v2/discover/browse', {
-        count: String(pageSize),
-        start: String(i * pageSize),
-        sort_by: 'newly_added',
-        type: 'episode',
-        locale: 'en-US',
-      }, CR_BETA, BROWSE_TIMEOUT_MS)
-    )
-    const enResults = await Promise.allSettled(enRequests)
+    const enResults = await enPromise
     const enTitles = new Map()
     for (const r of enResults) {
       if (r.status !== 'fulfilled') continue
@@ -1722,11 +1731,15 @@ function stopCron() {
   if (cronTimer) { clearTimeout(cronTimer); cronTimer = null }
 }
 
+function formatIntervalMs(ms) {
+  return ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${+(ms / 60_000).toFixed(2)} min`
+}
+
 function getCronIntervalMs() {
   const cfg = loadCfg()
-  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || 1
+  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || 0.5
   const parsedMinutes = Number(rawMinutes)
-  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.max(1, Math.floor(parsedMinutes)) : 1
+  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.max(0.5, parsedMinutes) : 0.5
   return minutes * 60_000
 }
 
@@ -1819,7 +1832,7 @@ function startCron(conn) {
   schedule(intervalMs)
 
   const jids = cfg.targetJids || []
-  console.log(`[CR-Notify] Cron activo → cada ${intervalMs / 60_000} min | ${jids.length} grupo(s) configurado(s)`)
+  console.log(`[CR-Notify] Cron activo → cada ${formatIntervalMs(intervalMs)} | ${jids.length} grupo(s) configurado(s)`)
 }
 
 let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
@@ -1854,7 +1867,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       saveCfg(cfg)
       startCron(conn)
       return conn.sendMessage(m.chat, {
-        text: `✅ *Login exitoso*\n👤 Cuenta real activa (${cfg.authGrantMode === 'etp_rt_cookie' ? 'token etp_rt' : 'credenciales'})\n🎯 Grupos: ${cfg.targetJids.length}\n🔄 Monitor cada ${process.env.CR_MINUTES || cfg.minutes || 1} min\n🔁 Refresh automático habilitado`,
+        text: `✅ *Login exitoso*\n👤 Cuenta real activa (${cfg.authGrantMode === 'etp_rt_cookie' ? 'token etp_rt' : 'credenciales'})\n🎯 Grupos: ${cfg.targetJids.length}\n🔄 Monitor cada ${formatIntervalMs(getCronIntervalMs())}\n🔁 Refresh automático habilitado`,
       }, { quoted: m })
     } catch (e) { return conn.sendMessage(m.chat, { text: `❌ *Auth fallida*\n${e.message}` }, { quoted: m }) }
   }
@@ -1899,7 +1912,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
 
   if (command === 'crstatus') {
     const cfg  = loadCfg()
-    const mins = process.env.CR_MINUTES || cfg.minutes || 1
+    const mins = formatIntervalMs(getCronIntervalMs())
     const seen = loadSeen()
     const exp  = cfg.tokenExp ? new Date(cfg.tokenExp).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'
     const gruposList = cfg.targetJids.length
@@ -1922,7 +1935,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
             `⏳ Token expira: *${exp}*\n` +
             `🔁 Refresh token: *${cfg.refreshToken ? 'Sí ✅' : 'No ❌'}*\n` +
-            `⏱ Cron: cada *${mins} min*\n` +
+            `⏱ Cron: cada *${mins}*\n` +
             `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
             `🕒 Última revisión OK: *${lastOk}*\n` +
             `🔍 Último deep scan: *${lastDeep}*\n` +
@@ -2086,15 +2099,18 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
   if (command === 'crinterval') {
     if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
     const raw = args[0]
-    const currentMins = process.env.CR_MINUTES || loadCfg().minutes || 1
     if (raw === undefined) {
-      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <minutos>* (1-60)\nEj: *.crinterval 5*\n⏱ Intervalo actual: cada *${currentMins} min*` }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <tiempo>*\nEj: *.crinterval 30s* o *.crinterval 5*\n⏱ Intervalo actual: cada *${formatIntervalMs(getCronIntervalMs())}*` }, { quoted: m })
     }
     const value = String(raw).trim().toLowerCase()
-    const match = value.match(/^(\d+)(m)?$/)
-    const minutes = match ? Number(match[1]) : NaN
-    if (!match || !Number.isFinite(minutes) || minutes < 1 || minutes > 60) {
-      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 1 y 60 minutos.\nEj: *.crinterval 5*' }, { quoted: m })
+    const match = value.match(/^(\d+(?:\.\d+)?)(s|m)?$/)
+    let minutes = NaN
+    if (match) {
+      const n = Number(match[1])
+      minutes = match[2] === 's' ? n / 60 : n
+    }
+    if (!match || !Number.isFinite(minutes) || minutes < 0.5 || minutes > 60) {
+      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 30s y 60 min.\nEj: *.crinterval 30s* o *.crinterval 5*' }, { quoted: m })
     }
     const cfg = loadCfg()
     cfg.minutes = minutes
@@ -2103,11 +2119,11 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     const envNote = process.env.CR_MINUTES
       ? '\n⚠️ CR_MINUTES está fijado en el entorno; ese valor manda sobre este ajuste.'
       : ''
-    return conn.sendMessage(m.chat, { text: `✅ Intervalo actualizado: cada *${minutes} min*.${minutes < 5 ? '\n⚠️ Intervalos cortos pueden activar límites (429) de Crunchyroll.' : ''}${envNote}` }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: `✅ Intervalo actualizado: cada *${formatIntervalMs(minutes * 60_000)}*.${minutes < 5 ? '\n⚠️ Intervalos cortos pueden activar límites (429) de Crunchyroll.' : ''}${envNote}` }, { quoted: m })
   }
 }
 
-handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <min>']
+handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <30s|5>']
 handler.tags    = ['anime']
 handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag|crcheck|crinterval)$/i
 
