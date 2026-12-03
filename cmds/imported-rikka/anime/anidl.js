@@ -53,10 +53,12 @@ function fmtDuration(ms = 0) {
   return `${s}s`
 }
 
-function progressBar(pct = 0, width = 16) {
-  const clamped = Math.max(0, Math.min(100, Number(pct) || 0))
-  const filled = Math.round((clamped / 100) * width)
-  return `${'█'.repeat(filled)}${'░'.repeat(width - filled)}`
+function aniProgressBar(pct = 0, width = 15) {
+  const amount = (Math.max(0, Math.min(100, Number(pct) || 0)) / 100) * width
+  const filled = Math.floor(amount)
+  const partial = amount - filled >= 0.15 && filled < width
+  const empty = Math.max(0, width - filled - (partial ? 1 : 0))
+  return `[${'■'.repeat(filled)}${partial ? '▥' : ''}${'□'.repeat(empty)}]`
 }
 
 function isAbortError(err) {
@@ -146,38 +148,30 @@ function renderDownloadStatus({ target, options, progress, startedAt, prefix }) 
   const elapsed = fmtDuration(Date.now() - startedAt)
   const audioLabel = options.dubLanguages.map(describeLanguage).join(', ')
   const subsLabel = options.downloadSubtitlesList.map(describeLanguage).join(', ')
+  const episode = options.episodeSelection || (target.kind === 'episode' ? 'único' : '—')
+  const percent = progress?.percent ?? 0
   const lines = [
-    '📥 *Descargando con AniDL · Crunchyroll*',
-    progress?.episodeTitle ? `🎬 *${progress.episodeTitle}*` : null,
-    `🆔 \`${target.id}\`${options.episodeSelection ? ` · Ep. \`${options.episodeSelection}\`` : ''} · *${options.container.toUpperCase()}*`,
-    `🔊 Audio: ${audioLabel}`,
-    `💬 Softsubs: ${subsLabel}${options.hardSubtitleLanguage ? ` · Hardsub: ${describeLanguage(options.hardSubtitleLanguage)}` : ''}`,
-    `🎞️ Calidad: ${describeQuality(options.quality)}`,
-    ...(options.useProxy ? ['🌐 Proxy verificado: activo'] : []),
+    '⇩ *Descargando con AniDL · Crunchyroll*',
+    progress?.episodeTitle ? `◈ *${progress.episodeTitle}*` : null,
+    `◆ \`${target.id}\` ⋮ *Ep.* \`${episode}\` ⋮ *${options.container.toUpperCase()}*`,
+    `♪ *Audio:* \`${audioLabel}\` ⋮ ❖ *Calidad:* \`${describeQuality(options.quality)}\``,
+    `≡ *Softsubs:* \`${subsLabel}\`${options.hardSubtitleLanguage ? ` ⋮ *Hardsub:* \`${describeLanguage(options.hardSubtitleLanguage)}\`` : ''}`,
+    ...(options.useProxy ? ['◉ *Proxy verificado:* `activo`'] : []),
+    `\`${aniProgressBar(percent)}\` *${percent.toFixed(1)}%*`,
+    `▦ \`${progress?.completedParts || 0}/${progress?.totalParts || 0}\` ⋮ ↯ \`${progress?.speedText || '—'}\` ⋮ ⟳ _${progress?.stageLabel || 'Procesando…'}_ \`(${elapsed})\``,
+    `⊗ _Usa_ \`${prefix}cancelar\` _o_ \`${prefix}ani cancel\` _para detener._`,
   ].filter(Boolean)
-
-  if (progress?.percent != null) {
-    lines.push(`\`[${progressBar(progress.percent)}] ${progress.percent.toFixed(1)}%\``)
-  }
-  if (progress?.completedParts && progress?.totalParts) {
-    lines.push(
-      `🧩 Segmentos: ${progress.completedParts}/${progress.totalParts}` +
-      (progress.speedText ? ` · ⚡ ${progress.speedText}` : ''),
-    )
-  }
-
-  lines.push(`🔄 Estado: _${progress?.stageLabel || 'Procesando…'}_ (${elapsed})`)
-  lines.push(`_Usa_ *${prefix}cancelar* _o_ *${prefix}ani cancel* _para detener._`)
   return lines.join('\n')
 }
 
-function renderUploadStatus(fileName, pct, done, total, speed) {
+function renderUploadStatus(fileName, pct, done, total, speed, startedAt, prefix) {
+  const elapsed = fmtDuration(Date.now() - startedAt)
   return (
-    `📤 *Subiendo a WhatsApp*\n` +
-    `📄 \`${fileName}\`\n` +
-    `\`[${progressBar(pct)}] ${pct.toFixed(1)}%\`\n` +
-    `📦 ${fmtBytes(done)} / ${fmtBytes(total)}\n` +
-    `⚡ ${fmtBytes(speed)}/s`
+    `⇧ *Subiendo a WhatsApp*\n` +
+    `◈ *${fileName}*\n` +
+    `\`${aniProgressBar(pct)}\` *${pct.toFixed(1)}%*\n` +
+    `▦ \`${fmtBytes(done)} / ${fmtBytes(total)}\` ⋮ ↯ \`${fmtBytes(speed)}/s\` ⋮ ⟳ _Subiendo archivo_ \`(${elapsed})\`\n` +
+    `⊗ _Usa_ \`${prefix}cancelar\` _o_ \`${prefix}ani cancel\` _para detener._`
   )
 }
 
@@ -557,7 +551,7 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
             const now = Date.now()
             const speed = sampler.sample(uploadedBytes, now)
             const pct = stat.size > 0 ? (uploadedBytes / stat.size) * 100 : 0
-            editStatus(renderUploadStatus(fileName, pct, uploadedBytes, stat.size, speed))
+            editStatus(renderUploadStatus(fileName, pct, uploadedBytes, stat.size, speed, startedAt, usedPrefix))
             cb(null, chunk)
           },
         })
