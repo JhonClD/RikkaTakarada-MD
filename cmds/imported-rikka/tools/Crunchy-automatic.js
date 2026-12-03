@@ -23,6 +23,7 @@ import {
   runAniDLDownload,
 } from '../../../src/rikka-support/libraries/anidl.js'
 import { getLatestEpisodes } from './crunchyroll-notify.js'
+import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -309,7 +310,7 @@ async function getCoverImage(ep) {
   return null
 }
 
-async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, coverImage = null) {
+async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, coverImage = null, videoThumbnail = null) {
   const stat = statSync(filePath)
   const fileName = basename(filePath)
   const ext = extname(fileName).toLowerCase()
@@ -320,6 +321,9 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
   const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
+  // Miniatura del propio video (primer fotograma, como los demás comandos
+  // de descarga del bot); la portada va aparte, no aquí.
+  const thumb = Buffer.isBuffer(videoThumbnail) && videoThumbnail.length ? { jpegThumbnail: videoThumbnail } : {}
   let sent = 0
   for (const jid of targetJids) {
     try {
@@ -332,11 +336,11 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
         }
       }
       if (inlineVideo) {
-        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption })
+        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption, ...thumb })
       } else {
         await conn.sendMessage(jid, {
           document: { stream: createReadStream(filePath) },
-          mimetype, fileName, caption,
+          mimetype, fileName, caption, ...thumb,
         })
       }
       sent++
@@ -423,9 +427,16 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
       try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
     }
     fileName = basename(renamedPath)
+    // Miniatura del propio video (primer fotograma con ffmpeg); si falla,
+    // el video se envía igual y WhatsApp genera la miniatura solo.
+    let videoThumbnail = null
+    try {
+      const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
+      videoThumbnail = await createThumb(renamedPath)
+    } catch {}
     let sendResult
     try {
-      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, coverImage)
+      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, coverImage, videoThumbnail)
     } catch (err) {
       console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
       sendResult = { sent: 0, skipped: false }
