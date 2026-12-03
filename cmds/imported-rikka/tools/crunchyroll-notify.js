@@ -739,9 +739,22 @@ function normalizeEpisode(p) {
   }
   if (!seriesName.trim()) seriesName = p.title || 'Anime Desconocido'
 
+  const subLocales = [...new Set([
+    ...(Array.isArray(p.subtitle_locales) ? p.subtitle_locales : []),
+    ...(Array.isArray(meta.subtitle_locales) ? meta.subtitle_locales : []),
+  ].map(normalizeSubLocale).filter(Boolean))]
+  const seasonNumberRaw = p.season_number ?? meta.season_number ?? null
+  const seasonNumber = seasonNumberRaw === null || seasonNumberRaw === '' ? null : Number(seasonNumberRaw)
+
   return {
     id: epId,
     series: seriesName.trim(),
+    seriesTitleEn: '',
+    seriesId: p.series_id || meta.series_id || '',
+    seasonId: p.season_id || meta.season_id || '',
+    seasonNumber: Number.isFinite(seasonNumber) ? seasonNumber : null,
+    description: String(p.description || meta.description || '').trim(),
+    subLocales,
     epTitle: p.title || '',
     epNum: epNum !== null ? epNum : 'Especial',
     link: `https://www.crunchyroll.com/watch/${epId}${slug ? `/${slug}` : ''}`,
@@ -817,24 +830,55 @@ async function fetchRssEpisodes() {
 const FLAG = {
   'ja-JP':'🇯🇵','en-US':'🇺🇸','es-419':'🇲🇽','es-LA':'🇲🇽','es-ES':'🇪🇸','pt-BR':'🇧🇷',
   'fr-FR':'🇫🇷','de-DE':'🇩🇪','it-IT':'🇮🇹','ru-RU':'🇷🇺','ar-SA':'🇸🇦',
+  'hi-IN':'🇮🇳','id-ID':'🇮🇩','ko-KR':'🇰🇷','ms-MY':'🇲🇾','th-TH':'🇹🇭',
+  'vi-VN':'🇻🇳','yue-HK':'🇭🇰','zh-CN':'🇨🇳','zh-TW':'🇹🇼','en-GB':'🇬🇧',
 }
 const LOCALE_NAME = {
   'ja-JP':'Japonés','en-US':'Inglés','es-419':'Latino','es-LA':'Latino','es-ES':'Castellano',
   'pt-BR':'Portugués','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano','ru-RU':'Ruso','ar-SA':'Árabe',
+  'hi-IN':'Hindi','id-ID':'Indonesio','ko-KR':'Coreano','ms-MY':'Malayo','th-TH':'Tailandés',
+  'vi-VN':'Vietnamita','yue-HK':'Cantonés','zh-CN':'Chino','zh-TW':'Chino (Taiwán)','en-GB':'Inglés',
+}
+// Nombre completo en español para la lista de subtítulos (ej: "Español Latino 🇲🇽").
+const SUB_LOCALE_NAME = {
+  'ja-JP':'Japonés','en-US':'Inglés','en-GB':'Inglés','es-419':'Español Latino','es-LA':'Español Latino',
+  'es-ES':'Español España','pt-BR':'Portugués BR','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano',
+  'ru-RU':'Ruso','ar-SA':'Árabe','hi-IN':'Hindi','id-ID':'Indonesio','ko-KR':'Coreano','ms-MY':'Malayo',
+  'th-TH':'Tailandés','vi-VN':'Vietnamita','yue-HK':'Cantonés','zh-CN':'Chino','zh-TW':'Chino TW',
+}
+function normalizeSubLocale(code) {
+  const c = String(code || '').trim().replace(/_/g, '-')
+  if (!c) return ''
+  if (c.toLowerCase() === 'es-la') return 'es-419'
+  const [lang, region] = c.split('-')
+  return region ? `${lang.toLowerCase()}-${region.length === 2 ? region.toUpperCase() : region}` : lang.toLowerCase()
 }
 const ALLOWED_LOCALES = new Set(['ja-JP','es-419','es-LA','es-ES'])
 
 function formatCaption(ep) {
   const audioFlag  = FLAG[ep.audioLocale] || '🌐'
   const localeName = LOCALE_NAME[ep.audioLocale] || ep.audioLocale || 'Desconocido'
-  const epLabel    = `Ep. ${ep.epNum}`
-  const epLine     = ep.epTitle ? `${epLabel} - ${ep.epTitle}` : epLabel
-  return (
-    `📺 ${ep.series}\n` +
-    `🎬 ${epLine}\n` +
-    `${audioFlag} ${localeName}\n\n` +
-    `${ep.link}`
-  )
+  const epLine     = ep.epTitle ? `Episodio ${ep.epNum} - ${ep.epTitle}` : `Episodio ${ep.epNum}`
+  const lines = ['🆕 New Episode', '', `📺 ${ep.series}`]
+  if (ep.seriesTitleEn && ep.seriesTitleEn.trim() && ep.seriesTitleEn.trim() !== ep.series.trim()) {
+    lines.push(`📺 ${ep.seriesTitleEn.trim()}`)
+  }
+  lines.push('')
+  if (ep.seasonNumber !== null && ep.seasonNumber !== undefined) lines.push(`📂 Temporada: ${ep.seasonNumber}`)
+  lines.push(`🎬 ${epLine}`, '')
+  if (ep.seriesId) lines.push(`*📂 Serie_ID:* \`${ep.seriesId}\``)
+  if (ep.seasonId) lines.push(`*📂 Season_ID:* \`${ep.seasonId}\``)
+  if (ep.id) lines.push(`*📂 Episode_ID:* \`${ep.id}\``)
+  if (ep.seriesId || ep.seasonId || ep.id) lines.push('')
+  lines.push(`*🔮 Audio:* ${localeName} ${audioFlag}`)
+  const subs = (ep.subLocales || [])
+    .map(code => `${SUB_LOCALE_NAME[code] || LOCALE_NAME[code] || code} ${FLAG[code] || '🌐'}`)
+  if (subs.length) {
+    lines.push('*📄 Subtítulos:*', `> ${subs.join(', ')}`, '')
+  }
+  if (ep.description) lines.push(`💬 ${ep.description}`, '')
+  lines.push(`📰 ${ep.link}`)
+  return lines.join('\n')
 }
 
 function getPageCount() {
@@ -868,7 +912,7 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
     }
   })
 
-  return [...new Map(allRows.map(normalizeEpisode)
+  const episodes = [...new Map(allRows.map(normalizeEpisode)
     .filter(i => {
       if (!i.id || !i.series) return false
       if (!ALLOWED_LOCALES.has(i.audioLocale)) {
@@ -878,6 +922,40 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
       return true
     })
     .map(i => [i.id, i])).values()]
+
+  // Título en inglés: segunda consulta del browse con locale en-US y se cruza por ID.
+  // Si falla o el título es el mismo que el de es-419, la caption muestra una sola línea 📺.
+  try {
+    const enRequests = Array.from({ length: pageCount }, (_, i) =>
+      crFetch('/content/v2/discover/browse', {
+        count: String(pageSize),
+        start: String(i * pageSize),
+        sort_by: 'newly_added',
+        type: 'episode',
+        locale: 'en-US',
+      }, CR_BETA, BROWSE_TIMEOUT_MS)
+    )
+    const enResults = await Promise.allSettled(enRequests)
+    const enTitles = new Map()
+    for (const r of enResults) {
+      if (r.status !== 'fulfilled') continue
+      const rows = Array.isArray(r.value?.data) ? r.value.data
+                 : Array.isArray(r.value?.items) ? r.value.items
+                 : []
+      for (const row of rows) {
+        const title = String(row?.series_title || row?.episode_metadata?.series_title || '').trim()
+        if (row?.id && title) enTitles.set(row.id, title)
+      }
+    }
+    for (const ep of episodes) {
+      const en = enTitles.get(ep.id)
+      if (en && en !== ep.series) ep.seriesTitleEn = en
+    }
+  } catch (err) {
+    console.warn(`[CR-Notify] Título en inglés no disponible: ${err.message}`)
+  }
+
+  return episodes
 }
 
 async function fetchNewEpisodes() {
