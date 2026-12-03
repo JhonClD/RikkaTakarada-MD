@@ -261,12 +261,13 @@ function enqueueAutoDl(notification, caption) {
   return true
 }
 
-// Portada del video: primero la imagen de Crunchyroll del episodio y, si no
-// sirve, la de AniList. Se cachea por URL en tmp/cr-notify/covers/ para no
+// Portada del episodio: primero la imagen de Crunchyroll y, si no sirve,
+// la de AniList. Se envía como mensaje de imagen aparte, antes del video
+// (no como miniatura). Se cachea por URL en tmp/cr-notify/covers/ para no
 // bajarla en cada episodio de la misma serie. Nunca lanza: sin portada el
-// video se envía igual, sin miniatura.
+// video se envía igual, sin imagen.
 const COVERS_DIR = join(TMP_DIR, 'covers')
-const MAX_THUMBNAIL_BYTES = 200 * 1024
+const MAX_COVER_BYTES = 200 * 1024
 function coverCachePath(url) {
   let hash = 5381
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
@@ -278,7 +279,7 @@ async function fetchCoverBytes(url) {
     const cached = coverCachePath(url)
     if (existsSync(cached)) {
       const bytes = readFileSync(cached)
-      if (bytes.length > 0 && bytes.length <= MAX_THUMBNAIL_BYTES) return bytes
+      if (bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) return bytes
     }
     const doFetch = globalThis.__crAutoDlCoverFetch || fetch
     const res = await doFetch(url, { signal: AbortSignal.timeout(15_000) })
@@ -287,9 +288,9 @@ async function fetchCoverBytes(url) {
     const isJpeg = contentType.includes('jpeg') || contentType.includes('jpg') || /\.jpe?g(\?|$)/i.test(url)
     if (!isJpeg) return null
     const bytes = Buffer.from(await res.arrayBuffer())
-    // JPEG real (FF D8 FF) y tamaño de miniatura razonable.
+    // JPEG real (FF D8 FF) y tamaño razonable para enviarlo como imagen.
     if (bytes.length < 3 || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
-    if (bytes.length > MAX_THUMBNAIL_BYTES) return null
+    if (bytes.length > MAX_COVER_BYTES) return null
     try { writeFileSync(cached, bytes) } catch {}
     return bytes
   } catch (err) {
@@ -297,7 +298,7 @@ async function fetchCoverBytes(url) {
     return null
   }
 }
-async function getCoverThumbnail(ep) {
+async function getCoverImage(ep) {
   // Crunchyroll primero (la imagen del episodio); AniList como respaldo.
   for (const url of [ep?.image, ep?.coverImage]) {
     const clean = String(url || '').trim()
@@ -308,7 +309,7 @@ async function getCoverThumbnail(ep) {
   return null
 }
 
-async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, thumbnail = null) {
+async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, coverImage = null) {
   const stat = statSync(filePath)
   const fileName = basename(filePath)
   const ext = extname(fileName).toLowerCase()
@@ -318,16 +319,24 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   }
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
-  const thumb = Buffer.isBuffer(thumbnail) && thumbnail.length ? { jpegThumbnail: thumbnail } : {}
+  const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
   let sent = 0
   for (const jid of targetJids) {
     try {
+      // La portada va como mensaje de imagen aparte, antes del video.
+      if (hasCover) {
+        try {
+          await conn.sendMessage(jid, { image: coverImage })
+        } catch (err) {
+          console.error(`[Crunchy-automatic] Error enviando la portada a ${jid}: ${err.message}`)
+        }
+      }
       if (inlineVideo) {
-        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption, ...thumb })
+        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption })
       } else {
         await conn.sendMessage(jid, {
           document: { stream: createReadStream(filePath) },
-          mimetype, fileName, caption, ...thumb,
+          mimetype, fileName, caption,
         })
       }
       sent++
@@ -398,7 +407,7 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
   }
 
   const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
-  const thumbnail = await getCoverThumbnail(ep)
+  const coverImage = await getCoverImage(ep)
   let sentAny = false
   let fileName = ''
   for (const filePath of result.videos) {
@@ -416,7 +425,7 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
     fileName = basename(renamedPath)
     let sendResult
     try {
-      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, thumbnail)
+      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, coverImage)
     } catch (err) {
       console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
       sendResult = { sent: 0, skipped: false }
@@ -633,7 +642,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverThumbnail, buildAutoDlOptions }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
