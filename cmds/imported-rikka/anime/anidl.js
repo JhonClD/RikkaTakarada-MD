@@ -463,7 +463,9 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
 
     if (!result.videos.length) {
       await editStatus(
-        `⚠️ AniDL finalizó sin errores, pero no se detectaron videos nuevos o modificados en \`${setup.outputDir}\`.`,
+        '⚠️ *AniDL terminó sin reportar errores, pero no encontró ningún video nuevo para enviar.*\n\n' +
+          `Se comparó la carpeta antes y después de la descarga y no apareció ningún video nuevo ni cambió la fecha o el tamaño de uno existente.\n📂 \`${setup.outputDir}\`\n\n` +
+          `No se envió ningún archivo. Revisa *${usedPrefix}ani status* para confirmar la carpeta de salida y *${usedPrefix}ani list* para ver los videos que ya están guardados. Si esperabas un episodio nuevo, comprueba también que AniDL haya terminado de descargarlo y muxearlo en esa carpeta.`,
         { force: true },
       )
       return
