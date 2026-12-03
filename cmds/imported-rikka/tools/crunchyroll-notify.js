@@ -1426,7 +1426,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
 
   if (command === 'crlist') {
     if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    let limit = 10
+    let limit = 1
     if (args[0] !== undefined) {
       const parsed = Number(args[0])
       if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
@@ -1434,7 +1434,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       }
       limit = Math.min(50, parsed)
     }
-    await conn.sendMessage(m.chat, { text: `🔍 Obteniendo los ${limit} lanzamientos más recientes...` }, { quoted: m })
+    await conn.sendMessage(m.chat, { text: limit === 1 ? '🔍 Obteniendo el último lanzamiento...' : `🔍 Obteniendo los ${limit} lanzamientos más recientes...` }, { quoted: m })
     try {
       await withGlobalLock(async () => {
         const episodes = await getLatestEpisodes(limit)
