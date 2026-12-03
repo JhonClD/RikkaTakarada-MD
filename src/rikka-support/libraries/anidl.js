@@ -770,7 +770,7 @@ export function resolveAniDLSetup(env = process.env) {
   const defaultQuality = defaultQualityRaw !== undefined && String(defaultQualityRaw).trim() !== ''
     ? Math.min(5, Math.max(0, Number.parseInt(String(defaultQualityRaw), 10) || 4))
     : 4
-  const cleanupDefault = envBool(env, ['ANIDL_CLEANUP'], false)
+  const cleanupDefault = envBool(env, ['ANIDL_CLEANUP'], true)
 
   const configuredDirRaw = (env?.ANIDL_DIR || env?.ZERO_TWO_ANIDL_DIR || '').trim()
 
