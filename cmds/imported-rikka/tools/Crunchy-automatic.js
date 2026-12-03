@@ -1,0 +1,308 @@
+// Crunchy-automatic.js — Auto-descarga de episodios nuevos de Crunchyroll.
+//
+// Cuando crunchyroll-notify avisa un episodio nuevo (y el aviso llegó a todos
+// los grupos), este plugin lo encola, lo descarga con AniDL en segundo plano
+// (uno a la vez), envía el video a los mismos grupos del notifier con la
+// misma caption, y borra el archivo para no llenar el disco.
+//
+// El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
+// (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
+// Comandos (solo dueño): crdl (estado), crdl on/off (activar o pausar),
+// crdl clear (vaciar la cola).
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
+import { join, dirname, basename, extname } from 'path'
+import { fileURLToPath } from 'url'
+import {
+  parseOptions,
+  buildCommand,
+  normalizeDubLanguage,
+  resolveAniDLSetup,
+  runAniDLDownload,
+} from '../../../src/rikka-support/libraries/anidl.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
+const TMP_DIR = join(__dirname, '../../../tmp/cr-notify')
+const CFG_PATH = join(TMP_DIR, 'crunchyroll-cfg.json')
+const QUEUE_PATH = join(TMP_DIR, 'crunchyroll-autodl.json')
+
+const WORKER_INTERVAL_MS = 20_000
+const MAX_QUEUE = 50
+const MAX_ATTEMPTS = 3
+const MIN_FREE_BYTES = 2 * 1024 ** 3
+const INLINE_VIDEO_MAX_BYTES = 64 * 1024 * 1024
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Estado global: sobrevive a recargas del plugin.
+const runtime = globalThis.__crAutoDl ??= {
+  queue: null, running: false, current: null, lastError: null,
+  timer: null, started: false,
+}
+
+function loadCfg() {
+  try {
+    const cfg = JSON.parse(readFileSync(CFG_PATH, 'utf-8'))
+    if (!Array.isArray(cfg.targetJids)) cfg.targetJids = cfg.targetJids ? [cfg.targetJids] : []
+    return cfg
+  } catch { return { targetJids: [] } }
+}
+function saveCfg(cfg) {
+  try {
+    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
+    const tmp = `${CFG_PATH}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2))
+    renameSync(tmp, CFG_PATH)
+  } catch {}
+}
+
+function loadQueue() {
+  if (runtime.queue) return runtime.queue
+  try {
+    const data = JSON.parse(readFileSync(QUEUE_PATH, 'utf-8'))
+    runtime.queue = Array.isArray(data) ? data : []
+  } catch { runtime.queue = [] }
+  return runtime.queue
+}
+function saveQueue() {
+  try {
+    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
+    const tmp = `${QUEUE_PATH}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify(runtime.queue || [], null, 2))
+    renameSync(tmp, QUEUE_PATH)
+  } catch {}
+}
+
+function getAutoDlConn() {
+  for (const candidate of [global.conn, global.crConn]) {
+    if (candidate && typeof candidate.sendMessage === 'function') return candidate
+  }
+  return null
+}
+
+function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes
+  let unit = 'B'
+  for (const u of units) { value /= 1024; unit = u; if (value < 1024) break }
+  return `${value.toFixed(1)} ${unit}`
+}
+
+function enqueueAutoDl(notification, caption) {
+  if (!notification || notification.type !== 'episode') return false
+  const cfg = loadCfg()
+  if (cfg.autoDl === false) return false
+  const ep = notification.episode
+  if (!ep?.id) return false
+  const queue = loadQueue()
+  if (queue.some((item) => item.key === notification.key || item.episodeId === ep.id)) return false
+  if (queue.length >= MAX_QUEUE) {
+    console.warn(`[Crunchy-automatic] Cola llena (${MAX_QUEUE}); no se encoló ${ep.id}.`)
+    return false
+  }
+  queue.push({
+    key: notification.key,
+    episodeId: ep.id,
+    episode: ep,
+    caption: typeof caption === 'string' ? caption : '',
+    enqueuedAt: Date.now(),
+    attempts: 0,
+    lastError: null,
+  })
+  saveQueue()
+  console.log(`[Crunchy-automatic] Encolado ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}) — cola: ${queue.length}.`)
+  return true
+}
+
+async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes) {
+  const stat = statSync(filePath)
+  const fileName = basename(filePath)
+  const ext = extname(fileName).toLowerCase()
+  if (stat.size > maxBytes) {
+    console.warn(`[Crunchy-automatic] ${fileName} (${fmtBytes(stat.size)}) supera el límite de ${fmtBytes(maxBytes)}; no se envía.`)
+    return { sent: 0, skipped: true }
+  }
+  const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
+  const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
+  let sent = 0
+  for (const jid of targetJids) {
+    try {
+      if (inlineVideo) {
+        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption })
+      } else {
+        await conn.sendMessage(jid, {
+          document: { stream: createReadStream(filePath) },
+          mimetype, fileName, caption,
+        })
+      }
+      sent++
+    } catch (err) {
+      console.error(`[Crunchy-automatic] Error enviando ${fileName} a ${jid}: ${err.message}`)
+    }
+  }
+  return { sent, skipped: false }
+}
+
+async function processAutoDlQueueOnce() {
+  if (runtime.running) return { processed: false, reason: 'running' }
+  const queue = loadQueue()
+  if (!queue.length) return { processed: false, reason: 'empty' }
+  const conn = getAutoDlConn()
+  if (!conn) return { processed: false, reason: 'disconnected' }
+  const targetJids = (loadCfg().targetJids || []).filter(Boolean)
+  if (!targetJids.length) return { processed: false, reason: 'no_targets' }
+
+  const item = queue[0]
+  runtime.running = true
+  runtime.current = { episodeId: item.episodeId, series: item.episode?.series || '', startedAt: Date.now(), progress: null }
+  try {
+    const setup = resolveAniDLSetup()
+    if (!setup.ready || !setup.workDir || !setup.outputDir || !setup.executable) {
+      console.warn('[Crunchy-automatic] AniDL no está listo; reintentando luego.')
+      return { processed: false, reason: 'anidl_not_ready' }
+    }
+
+    try {
+      const disk = statfsSync(setup.outputDir)
+      const free = disk.bfree * disk.bsize
+      if (free < MIN_FREE_BYTES) {
+        console.warn(`[Crunchy-automatic] Disco bajo (${fmtBytes(free)} libres); pausando descargas.`)
+        return { processed: false, reason: 'low_disk' }
+      }
+    } catch {}
+
+    const ep = item.episode
+    const dub = normalizeDubLanguage(ep.audioLocale || 'ja-JP')
+    const options = parseOptions('mp4 -q 1080p', { dubLanguage: dub })
+    const argv = buildCommand(setup.executable, item.episodeId, options)
+    console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${item.episodeId}, audio ${dub})...`)
+
+    const runner = globalThis.__crAutoDlRunner || runAniDLDownload
+    const result = await runner({
+      executable: setup.executable,
+      argv,
+      workDir: setup.workDir,
+      outputDir: setup.outputDir,
+      timeoutMs: (setup.timeoutSeconds || 10800) * 1000,
+      onProgress: (progress) => { runtime.current.progress = progress },
+    })
+
+    if (!result?.videos?.length) {
+      throw new Error('AniDL no generó ningún video.')
+    }
+
+    const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
+    let sentAny = false
+    for (const filePath of result.videos) {
+      let sendResult
+      try {
+        sendResult = await sendVideoToTargets(conn, filePath, item.caption, targetJids, maxBytes)
+      } catch (err) {
+        console.error(`[Crunchy-automatic] Error enviando ${filePath}: ${err.message}`)
+        sendResult = { sent: 0, skipped: false }
+      }
+      if (sendResult.sent > 0) sentAny = true
+      try { unlinkSync(filePath) } catch {}
+    }
+
+    if (!sentAny) throw new Error('No se pudo enviar el video a ningún grupo.')
+    queue.shift()
+    saveQueue()
+    console.log(`[Crunchy-automatic] Enviado y limpiado ${item.episodeId}.`)
+    return { processed: true, episodeId: item.episodeId }
+  } catch (err) {
+    item.attempts = (item.attempts || 0) + 1
+    item.lastError = String(err?.message || err).slice(0, 300)
+    runtime.lastError = item.lastError
+    console.error(`[Crunchy-automatic] Falló ${item.episodeId} (intento ${item.attempts}/${MAX_ATTEMPTS}): ${item.lastError}`)
+    if (item.attempts >= MAX_ATTEMPTS) {
+      queue.shift()
+      console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${MAX_ATTEMPTS} intentos.`)
+    }
+    saveQueue()
+    return { processed: false, reason: 'error', error: item.lastError }
+  } finally {
+    runtime.running = false
+    runtime.current = null
+  }
+}
+
+function startAutoDlWorker() {
+  if (runtime.started) return
+  runtime.started = true
+  const tick = async () => {
+    try { await processAutoDlQueueOnce() } catch (err) {
+      console.error(`[Crunchy-automatic] Worker: ${err?.message || err}`)
+    } finally {
+      if (runtime.started) {
+        runtime.timer = setTimeout(tick, WORKER_INTERVAL_MS)
+        runtime.timer.unref?.()
+      }
+    }
+  }
+  runtime.timer = setTimeout(tick, WORKER_INTERVAL_MS)
+  runtime.timer.unref?.()
+}
+
+// Registro para crunchyroll-notify: lo llama al entregar un aviso completo.
+globalThis.__crAutoDlEnqueue = enqueueAutoDl
+
+async function handler(m, { conn, command, args, isOwner }) {
+  if (command !== 'crdl') return
+  if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
+
+  const sub = String(args[0] || '').trim().toLowerCase()
+  if (sub === 'on' || sub === 'off') {
+    const cfg = loadCfg()
+    cfg.autoDl = sub === 'on'
+    saveCfg(cfg)
+    return conn.sendMessage(m.chat, { text: `📥 Auto-descarga: *${cfg.autoDl ? 'ON ✅' : 'OFF ⏸️'}*` }, { quoted: m })
+  }
+  if (sub === 'clear') {
+    const queue = loadQueue()
+    const n = queue.length
+    runtime.queue = []
+    saveQueue()
+    return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
+  }
+  if (sub) {
+    return conn.sendMessage(m.chat, { text: '💡 Uso: *.crdl* (estado), *.crdl on*, *.crdl off*, *.crdl clear*' }, { quoted: m })
+  }
+
+  const cfg = loadCfg()
+  const queue = loadQueue()
+  const current = runtime.current
+  const lines = [
+    '📥 *Crunchy-automatic*',
+    '',
+    `Estado: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}*`,
+    `Cola: *${queue.length}* episodio(s)`,
+    current
+      ? `Descargando: *${current.series || current.episodeId}* (${Math.round((Date.now() - current.startedAt) / 1000)}s${current.progress?.percent != null ? `, ${current.progress.percent}%` : ''})`
+      : 'Descargando: _ninguno_',
+    runtime.lastError ? `⚠️ Último error: ${runtime.lastError}` : '',
+    '',
+    `Grupos destino: *${(cfg.targetJids || []).length}*`,
+  ].filter(Boolean)
+  if (queue.length) {
+    lines.push('', '⏳ En cola:')
+    for (const item of queue.slice(0, 5)) {
+      lines.push(`• ${item.episode?.series || ''} Ep ${item.episode?.epNum ?? ''} (${item.episodeId}) — intento ${item.attempts || 0}/${MAX_ATTEMPTS}`)
+    }
+    if (queue.length > 5) lines.push(`• …y ${queue.length - 5} más`)
+  }
+  return conn.sendMessage(m.chat, { text: lines.join('\n') }, { quoted: m })
+}
+
+handler.help = ['crdl [on|off|clear]']
+handler.tags = ['anime']
+handler.command = /^(crdl)$/i
+
+// Exportados para pruebas locales (el cargador solo usa el default).
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue }
+
+if (!IS_TEST_CONTEXT) startAutoDlWorker()
+
+export default handler

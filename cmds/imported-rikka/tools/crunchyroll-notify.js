@@ -1687,6 +1687,11 @@ async function checkAndSend(conn, manual = false) {
         const failedJids = currentJids.filter(jid => !deliveredSet.has(jid))
         if (failedJids.length === 0) {
           commitNotificationState(notification)
+          // Auto-descarga (Crunchy-automatic.js): solo episodios nuevos
+          // con el aviso ya entregado a todos los grupos.
+          if (notification.type === 'episode') {
+            try { globalThis.__crAutoDlEnqueue?.(notification, caption) } catch {}
+          }
           if (pending[notification.key]) {
             delete pending[notification.key]
             savePending(pending)
@@ -1930,6 +1935,13 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       : ''
     const trackCount = Object.keys(loadTrackState()).length
     const pendingCount = Object.keys(loadPending()).length
+    let autoDlLine = ''
+    try {
+      const queueRaw = readFileSync(join(TMP_DIR, 'crunchyroll-autodl.json'), 'utf-8')
+      const queueData = JSON.parse(queueRaw)
+      const queueCount = Array.isArray(queueData) ? queueData.length : 0
+      autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: ${queueCount})\n`
+    } catch { autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: 0)\n` }
     return conn.sendMessage(m.chat, {
       text: `📊 *CR-Notify Status*\n\n` +
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
@@ -1937,6 +1949,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🔁 Refresh token: *${cfg.refreshToken ? 'Sí ✅' : 'No ❌'}*\n` +
             `⏱ Cron: cada *${mins}*\n` +
             `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
+            autoDlLine +
             `🕒 Última revisión OK: *${lastOk}*\n` +
             `🔍 Último deep scan: *${lastDeep}*\n` +
             lastErrorLine +
