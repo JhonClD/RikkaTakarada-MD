@@ -859,13 +859,13 @@ function formatCaption(ep) {
   const audioFlag  = FLAG[ep.audioLocale] || '🌐'
   const localeName = LOCALE_NAME[ep.audioLocale] || ep.audioLocale || 'Desconocido'
   const epLine     = ep.epTitle ? `Episodio ${ep.epNum} - ${ep.epTitle}` : `Episodio ${ep.epNum}`
-  const lines = ['🆕 New Episode', '', `📺 ${ep.series}`]
+  const lines = ['🆕 *New Episode*', '', `📺 *${ep.series}*`]
   if (ep.seriesTitleEn && ep.seriesTitleEn.trim() && ep.seriesTitleEn.trim() !== ep.series.trim()) {
-    lines.push(`📺 ${ep.seriesTitleEn.trim()}`)
+    lines.push(`📺 *${ep.seriesTitleEn.trim()}*`)
   }
   lines.push('')
-  if (ep.seasonNumber !== null && ep.seasonNumber !== undefined) lines.push(`📂 Temporada: ${ep.seasonNumber}`)
-  lines.push(`🎬 ${epLine}`, '')
+  if (ep.seasonNumber !== null && ep.seasonNumber !== undefined) lines.push(`📂 *Temporada: ${ep.seasonNumber}*`)
+  lines.push(`🎬 *${epLine}*`, '')
   if (ep.seriesId) lines.push(`*📂 Serie_ID:* \`${ep.seriesId}\``)
   if (ep.seasonId) lines.push(`*📂 Season_ID:* \`${ep.seasonId}\``)
   if (ep.id) lines.push(`*📂 Episode_ID:* \`${ep.id}\``)
