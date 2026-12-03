@@ -23,7 +23,6 @@ for (const sensitivePath of [DB_PATH, CFG_PATH, CRED_CACHE_PATH, LOCAL_CREDENTIA
 const CR_BASE    = 'https://www.crunchyroll.com'
 const CR_BETA    = 'https://beta-api.crunchyroll.com'
 const CR_AUTH_ENDPOINTS = [`${CR_BETA}/auth/v1/token`, `${CR_BASE}/auth/v1/token`]
-const CR_RSS     = 'https://feeds.feedburner.com/crunchyroll/rss/anime'
 
 const CRUNCHYROLL_RS_ARTIFACTS = 'https://raw.githubusercontent.com/crunchy-labs/artifacts/main/credentials.json'
 const CREDENTIALS_TV_URL = 'https://raw.githubusercontent.com/vitalygashkov/crextractor/refs/heads/main/credentials.tv.json'
@@ -764,69 +763,6 @@ function normalizeEpisode(p) {
   }
 }
 
-function stripCdata(s) {
-  return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim()
-}
-
-function parseRssItems(xml) {
-  const items = []
-  const re = /<item\b[^>]*>([\s\S]*?)<\/item>/gi
-  let m
-  while ((m = re.exec(xml)) !== null) {
-    const block = m[1]
-    const tag = (name) => {
-      const r = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)<\\/${name}>`, 'i')
-      const mm = block.match(r)
-      return mm ? stripCdata(mm[1]) : ''
-    }
-    const title   = tag('title')
-    const link    = tag('link') || (block.match(/<link\b[^>]*href="([^"]+)"/i)?.[1] || '')
-    const pubDate = tag('pubDate')
-    const guid    = tag('guid')
-
-    const idMatch = link.match(/\/watch\/([^\/\s?#]+)/)
-    const id = idMatch ? idMatch[1] : (guid || '')
-
-    const epMatch = title.match(/(?:^|\s)(?:Episode|Ep\.?|E)\s*(\d+)(?:\s|$)/i)
-    const epNum = epMatch ? Number(epMatch[1]) : null
-
-    const series = title
-      .replace(/\s*(?:Episode|Ep\.?|E)\s*\d+.*$/i, '')
-      .trim() || title
-
-    let image = ''
-    const thumbMatch = block.match(/<media:thumbnail\b[^>]*url="([^"]+)"/i)
-    if (thumbMatch) image = thumbMatch[1]
-    if (!image) {
-      const encMatch = block.match(/<enclosure\b[^>]*url="([^"]+)"[^>]*type="image\/[^"]*"/i)
-      if (encMatch) image = encMatch[1]
-    }
-
-    items.push({
-      id,
-      series,
-      epTitle: '',
-      epNum: epNum !== null ? epNum : 'Especial',
-      link,
-      audioLocale: 'ja-JP',
-      image,
-      airTime: pubDate ? (new Date(pubDate).getTime() || 0) : 0,
-    })
-  }
-  return items.filter(i => i.id && i.series && i.link)
-}
-
-async function fetchRssEpisodes() {
-  const res = await fetch(CR_RSS, {
-    headers: { Accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.5', 'User-Agent': CR_UA },
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) throw new Error(`RSS HTTP ${res.status}`)
-  const xml = await res.text()
-  if (xml.length > 2 * 1024 * 1024) throw new Error('RSS demasiado grande')
-  return parseRssItems(xml)
-}
-
 const FLAG = {
   'ja-JP':'🇯🇵','en-US':'🇺🇸','es-419':'🇲🇽','es-LA':'🇲🇽','es-ES':'🇪🇸','pt-BR':'🇧🇷',
   'fr-FR':'🇫🇷','de-DE':'🇩🇪','it-IT':'🇮🇹','ru-RU':'🇷🇺','ar-SA':'🇸🇦',
@@ -1125,14 +1061,8 @@ async function fetchNewEpisodes() {
   try {
     valid = await fetchBrowseEpisodes()
   } catch (err) {
-    console.log(`[CR-Notify] API browse no disponible (${err.message}). Usando respaldo RSS...`)
-    try {
-      valid = await fetchRssEpisodes()
-      console.log(`[CR-Notify] RSS devolvió ${valid.length} ítem(s).`)
-    } catch (rssErr) {
-      console.error(`[CR-Notify] API browse y RSS fallaron: ${rssErr.message}`)
-      return []
-    }
+    console.error(`[CR-Notify] API browse no disponible: ${err.message}`)
+    return []
   }
 
   if (!valid.length) return []
@@ -1524,12 +1454,6 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
         lines.push(`✅ Auth anónima: *OK* (token: \`${token.slice(0, 15)}...\`)`)
       } catch (authErr) {
         lines.push(`❌ Auth anónima: *FALLÓ* → ${authErr.message}`)
-      }
-      try {
-        const rssItems = await fetchRssEpisodes()
-        lines.push(`📰 RSS test: *OK* (${rssItems.length} ítems)`)
-      } catch (rssErr) {
-        lines.push(`📰 RSS test: *FALLÓ* → ${rssErr.message}`)
       }
     } catch (e) {
       lines.push(`❌ Error general: ${e.message}`)
