@@ -87,7 +87,7 @@ const HEALTH_INTERVAL_MS = 30 * 60_000
 const _stats = {
   lastCheckAt: 0, lastSuccessAt: 0, lastError: null, lastErrorAt: 0,
   consecutiveErrors: 0, consecutiveRateLimits: 0,
-  lastCycleMs: 0, lastNewCount: 0, lastTrackCount: 0,
+  lastCycleMs: 0, lastNewCount: 0, lastTrackCount: 0, lastDeepScanAt: 0,
 }
 
 let BASIC_ANON = BASIC_ANON_FALLBACK
@@ -996,6 +996,12 @@ function getPageCount() {
   return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 1
 }
 
+// Deep scan (de RemBot): cada 10 min el cron revisa 4 páginas (400 episodios)
+// en vez de 1, para atrapar episodios que la revisión normal no vio; la
+// revisión manual (crcheck) siempre es profunda.
+const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
+const DEEP_SCAN_PAGES = 4
+
 // Títulos en romaji: primero AniList (su TLS sí funciona desde la máquina),
 // con MyAnimeList/Jikan de respaldo (su handshake TLS falla desde la máquina:
 // "fetch failed" / curl 35, verificado 2026-12-03).
@@ -1410,10 +1416,11 @@ function detectNotifications(current, seen, tracks) {
   }
 }
 
-async function fetchNewEpisodes() {
+async function fetchNewEpisodes(deep = false) {
   let valid
   try {
-    valid = await fetchBrowseEpisodes()
+    if (deep) console.log(`[CR-Notify] Deep scan: revisando ${DEEP_SCAN_PAGES} páginas...`)
+    valid = await fetchBrowseEpisodes(deep ? DEEP_SCAN_PAGES : getPageCount())
   } catch (err) {
     // Un 429 se propaga para que el cron aplique backoff; otros errores
     // simplemente dejan la revisión vacía hasta el siguiente ciclo.
@@ -1612,9 +1619,12 @@ async function checkAndSend(conn, manual = false) {
   cronRunning = true
   const cycleStartedAt = Date.now()
   _stats.lastCheckAt = cycleStartedAt
+  // Deep scan: en manual siempre; en el cron, cada 10 minutos.
+  const deep = manual || (cycleStartedAt - (_stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
+  if (deep) _stats.lastDeepScanAt = cycleStartedAt
   try {
     return await withGlobalLock(async () => {
-      const notifications = await fetchNewEpisodes()
+      const notifications = await fetchNewEpisodes(deep)
       const detectMs = Date.now() - cycleStartedAt
       _stats.lastSuccessAt = Date.now()
       _stats.lastError = null
@@ -1899,6 +1909,9 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     const lastOk = _stats.lastSuccessAt
       ? `${new Date(_stats.lastSuccessAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })}${_stats.lastCycleMs ? ` (${_stats.lastCycleMs}ms)` : ''}`
       : '—'
+    const lastDeep = _stats.lastDeepScanAt
+      ? new Date(_stats.lastDeepScanAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })
+      : '—'
     const lastErrorLine = _stats.lastError
       ? `⚠️ Último error: *${_stats.lastError}* (${_stats.lastErrorAt ? new Date(_stats.lastErrorAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})\n`
       : ''
@@ -1912,6 +1925,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `⏱ Cron: cada *${mins} min*\n` +
             `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
             `🕒 Última revisión OK: *${lastOk}*\n` +
+            `🔍 Último deep scan: *${lastDeep}*\n` +
             lastErrorLine +
             `💾 IDs caché: *${seen.length}*\n` +
             `🈯 Episodios con pistas: *${trackCount}/${MAX_TRACKS}*\n` +
