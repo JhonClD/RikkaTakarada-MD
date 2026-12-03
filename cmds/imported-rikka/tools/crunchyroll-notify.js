@@ -890,6 +890,91 @@ function getPageCount() {
   return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 1
 }
 
+// Títulos en romaji desde MyAnimeList (vía Jikan, API pública sin clave).
+// Se cachean por serie 30 días en tmp/cr-notify/mal-titles.json para no
+// consultar Jikan en cada revisión; si MAL no resuelve, queda el título del browse.
+const MAL_CACHE_PATH = join(TMP_DIR, 'mal-titles.json')
+const MAL_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
+let _malCache = null
+let _malLastCall = 0
+
+function loadMalCache() {
+  if (_malCache) return _malCache
+  try { _malCache = JSON.parse(readFileSync(MAL_CACHE_PATH, 'utf-8')) } catch { _malCache = {} }
+  if (!_malCache || typeof _malCache !== 'object') _malCache = {}
+  return _malCache
+}
+function saveMalCache() {
+  try { writeJsonAtomic(MAL_CACHE_PATH, _malCache) } catch {}
+}
+function normalizeTitleKey(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\b(season|temporada)\s*\d+\b/g, ' ')
+    .replace(/\s+/g, ' ').trim()
+}
+function titleSimilarity(a, b) {
+  const ta = new Set(normalizeTitleKey(a).split(' ').filter(Boolean))
+  const tb = new Set(normalizeTitleKey(b).split(' ').filter(Boolean))
+  if (!ta.size || !tb.size) return 0
+  let overlap = 0
+  for (const t of ta) if (tb.has(t)) overlap++
+  return (2 * overlap) / (ta.size + tb.size)
+}
+
+async function getMalTitle(seriesName) {
+  const key = normalizeTitleKey(seriesName)
+  if (!key) return null
+  const cache = loadMalCache()
+  const hit = cache[key]
+  if (hit && Date.now() - (hit.savedAt || 0) < MAL_CACHE_TTL_MS) return hit
+  // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
+  // enriqueció antes), no volver a consultar Jikan.
+  for (const entry of Object.values(cache)) {
+    if (entry?.romaji && normalizeTitleKey(entry.romaji) === key) return entry
+  }
+  // Jikan permite ~3 req/s: espaciar las consultas no cacheadas.
+  const wait = 500 - (Date.now() - _malLastCall)
+  if (wait > 0) await delay(wait)
+  _malLastCall = Date.now()
+  const query = String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
+  try {
+    const url = `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=5&order_by=members&sort=desc`
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) throw new Error(`Jikan HTTP ${res.status}`)
+    const json = await res.json()
+    const list = Array.isArray(json?.data) ? json.data : []
+    let best = null, bestScore = 0
+    for (const item of list) {
+      const candidates = [item?.title, item?.title_english, ...(Array.isArray(item?.title_synonyms) ? item.title_synonyms : [])]
+      const score = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
+      if (score > bestScore) { bestScore = score; best = item }
+    }
+    const result = (best && bestScore >= 0.34)
+      ? { romaji: String(best.title || '').trim() || null, english: String(best.title_english || '').trim() || null, savedAt: Date.now() }
+      : { romaji: null, english: null, savedAt: Date.now() }
+    cache[key] = result
+    saveMalCache()
+    return result
+  } catch (err) {
+    console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
+    return null
+  }
+}
+
+async function enrichWithMalTitles(episodes) {
+  for (const ep of episodes) {
+    try {
+      const mal = await getMalTitle(ep.series)
+      if (mal?.romaji && mal.romaji !== ep.series) ep.series = mal.romaji
+      if (mal?.english && mal.english !== ep.series) ep.seriesTitleEn = mal.english
+    } catch {}
+  }
+}
+
 async function fetchBrowseEpisodes(pageCount = getPageCount()) {
   const pageSize = 100
   const requests = Array.from({ length: pageCount }, (_, i) =>
@@ -987,7 +1072,9 @@ async function fetchNewEpisodes() {
     return []
   }
 
-  return valid.filter(i => !seen.includes(i.id))
+  const fresh = valid.filter(i => !seen.includes(i.id))
+  await enrichWithMalTitles(fresh)
+  return fresh
 }
 
 function markSeen(id) {
@@ -997,7 +1084,9 @@ function markSeen(id) {
 
 async function getLatestEpisodes(limit = 10) {
   const episodes = await fetchBrowseEpisodes()
-  return episodes.slice(0, limit)
+  const sliced = episodes.slice(0, limit)
+  await enrichWithMalTitles(sliced)
+  return sliced
 }
 
 const ES_ERROR_CONEXION_CR = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
