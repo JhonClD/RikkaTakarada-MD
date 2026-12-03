@@ -871,10 +871,14 @@ function formatCaption(ep) {
   if (ep.id) lines.push(`*📂 Episode_ID:* \`${ep.id}\``)
   if (ep.seriesId || ep.seasonId || ep.id) lines.push('')
   lines.push(`*🔮 Audio:* ${localeName} ${audioFlag}`)
-  // Audio en español (latino o castellano): los subtítulos son solo los dos en español.
-  const isSpanishAudio = ['es-419', 'es-ES', 'es-LA'].includes(ep.audioLocale)
-  const subLabels = isSpanishAudio
-    ? ['Español Latino 🇲🇽', 'Español Castellano 🇪🇸']
+  // El subtítulo que se muestra es el que coincide con el audio: Latino →
+  // solo Español Latino 🇲🇽, Castellano → solo Español Castellano 🇪🇸, y así
+  // con los demás idiomas. Si el audio no tiene subtítulo en su idioma
+  // (p. ej. audio japonés), se muestra la lista completa como antes.
+  const audioSub = ep.audioLocale === 'es-LA' ? 'es-419' : ep.audioLocale
+  const matchingSub = audioSub ? (ep.subLocales || []).find(c => c === audioSub) : null
+  const subLabels = matchingSub
+    ? [`${SUB_LOCALE_NAME[matchingSub] || LOCALE_NAME[matchingSub] || matchingSub} ${FLAG[matchingSub] || '🌐'}`]
     : (ep.subLocales || [])
         .map(code => `${SUB_LOCALE_NAME[code] || LOCALE_NAME[code] || code} ${FLAG[code] || '🌐'}`)
   if (subLabels.length) {
