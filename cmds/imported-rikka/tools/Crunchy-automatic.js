@@ -232,7 +232,7 @@ function buildAutoDlFileName(ep, ext = '.mp4') {
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
-  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (1080p) [[𝗖𝗜𝗗]]${cleanExt}`
+  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${AUTO_DL_QUALITY_LABEL}) [[𝗖𝗜𝗗]]${cleanExt}`
 }
 
 function enqueueAutoDl(notification, caption) {
@@ -338,20 +338,24 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   return { sent, skipped: false }
 }
 
+// Calidad de descarga: por ahora -q 1 (~240p). Para subirla, cambia solo
+// este número (0 = máxima, 5 = 1080p) y el nombre del archivo sigue solo.
+const AUTO_DL_QUALITY = 1
+const AUTO_DL_QUALITY_LABEL = { 0: '1080p', 1: '240p', 2: '360p', 3: '480p', 4: '720p', 5: '1080p' }[AUTO_DL_QUALITY] || '1080p'
 // Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
-// latino y castellano sin hardsub; todos en -q 5 (~1080p) y mp4. Los
+// latino y castellano sin hardsub; todos en -q 1 y mp4. Los
 // subtítulos siguen siendo todos (--dlsubs all, por defecto de la librería).
-// Otros audios usan el mismo patrón: su dub, -q 5 y mp4.
+// Otros audios usan el mismo patrón: su dub, -q 1 y mp4.
 const AUTO_DL_OPTIONS = {
-  'ja-JP': 'mp4 -q 5 --dubLang jpn --hslang es-419',
-  'es-419': 'mp4 -q 5 --dubLang spa-419',
-  'es-ES': 'mp4 -q 5 --dubLang spa-ES',
+  'ja-JP': `mp4 -q ${AUTO_DL_QUALITY} --dubLang jpn --hslang es-419`,
+  'es-419': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-419`,
+  'es-ES': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-ES`,
 }
 function buildAutoDlOptions(ep) {
   const text = AUTO_DL_OPTIONS[ep?.audioLocale]
   if (text) return parseOptions(text)
   const dub = normalizeDubLanguage(ep?.audioLocale || 'ja-JP')
-  return parseOptions('mp4 -q 5', { dubLanguage: dub })
+  return parseOptions(`mp4 -q ${AUTO_DL_QUALITY}`, { dubLanguage: dub })
 }
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
 // de setup/disco llevan `code` para no gastar intentos en la cola.
