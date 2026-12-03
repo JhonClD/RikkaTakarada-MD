@@ -842,7 +842,7 @@ const LOCALE_NAME = {
 // Nombre completo en español para la lista de subtítulos (ej: "Español Latino 🇲🇽").
 const SUB_LOCALE_NAME = {
   'ja-JP':'Japonés','en-US':'Inglés','en-GB':'Inglés','es-419':'Español Latino','es-LA':'Español Latino',
-  'es-ES':'Español España','pt-BR':'Portugués BR','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano',
+  'es-ES':'Español Castellano','pt-BR':'Portugués BR','fr-FR':'Francés','de-DE':'Alemán','it-IT':'Italiano',
   'ru-RU':'Ruso','ar-SA':'Árabe','hi-IN':'Hindi','id-ID':'Indonesio','ko-KR':'Coreano','ms-MY':'Malayo',
   'th-TH':'Tailandés','vi-VN':'Vietnamita','yue-HK':'Cantonés','zh-CN':'Chino','zh-TW':'Chino TW',
 }
@@ -871,10 +871,14 @@ function formatCaption(ep) {
   if (ep.id) lines.push(`*📂 Episode_ID:* \`${ep.id}\``)
   if (ep.seriesId || ep.seasonId || ep.id) lines.push('')
   lines.push(`*🔮 Audio:* ${localeName} ${audioFlag}`)
-  const subs = (ep.subLocales || [])
-    .map(code => `${SUB_LOCALE_NAME[code] || LOCALE_NAME[code] || code} ${FLAG[code] || '🌐'}`)
-  if (subs.length) {
-    lines.push('*📄 Subtítulos:*', `> ${subs.join(', ')}`, '')
+  // Audio en español (latino o castellano): los subtítulos son solo los dos en español.
+  const isSpanishAudio = ['es-419', 'es-ES', 'es-LA'].includes(ep.audioLocale)
+  const subLabels = isSpanishAudio
+    ? ['Español Latino 🇲🇽', 'Español Castellano 🇪🇸']
+    : (ep.subLocales || [])
+        .map(code => `${SUB_LOCALE_NAME[code] || LOCALE_NAME[code] || code} ${FLAG[code] || '🌐'}`)
+  if (subLabels.length) {
+    lines.push('*📄 Subtítulos:*', `> ${subLabels.join(', ')}`, '')
   }
   if (ep.description) lines.push(`💬 ${ep.description}`, '')
   lines.push(`📰 ${ep.link}`)
