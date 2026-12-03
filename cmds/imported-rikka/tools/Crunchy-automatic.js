@@ -262,11 +262,11 @@ function enqueueAutoDl(notification, caption) {
   return true
 }
 
-// Portada del episodio: primero la imagen de Crunchyroll y, si no sirve,
-// la de AniList. Se envía como mensaje de imagen aparte, antes del video
-// (no como miniatura). Se cachea por URL en tmp/cr-notify/covers/ para no
-// bajarla en cada episodio de la misma serie. Nunca lanza: sin portada el
-// video se envía igual, sin imagen.
+// Portada del episodio: primero la de AniList y, si no sirve, la imagen
+// de Crunchyroll del episodio. Se envía como mensaje de imagen aparte,
+// antes del video (no como miniatura). Se cachea por URL en
+// tmp/cr-notify/covers/ para no bajarla en cada episodio de la misma serie.
+// Nunca lanza: sin portada el video se envía igual, sin imagen.
 const COVERS_DIR = join(TMP_DIR, 'covers')
 const MAX_COVER_BYTES = 1024 * 1024
 function coverCachePath(url) {
@@ -300,8 +300,8 @@ async function fetchCoverBytes(url) {
   }
 }
 async function getCoverImage(ep) {
-  // Crunchyroll primero (la imagen del episodio); AniList como respaldo.
-  for (const url of [ep?.image, ep?.coverImage]) {
+  // AniList primero (el póster); Crunchyroll como respaldo.
+  for (const url of [ep?.coverImage, ep?.image]) {
     const clean = String(url || '').trim()
     if (!clean) continue
     const bytes = await fetchCoverBytes(clean)
