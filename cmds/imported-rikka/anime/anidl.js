@@ -462,10 +462,15 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
     heartbeatTimer = null
 
     if (!result.videos.length) {
+      const recentLogs = result.recentLogLines || []
+      const diagnosticLogs = recentLogs.filter((line) =>
+        /error|warn|fail|unable|not available|nothing found|no streams?|not found|skip(?:ping)?|403|404|premium|geo[- ]?restrict|denied|mux/i.test(line),
+      ).slice(-3)
+      const logExcerpt = diagnosticLogs.length
+        ? `\n*Logs de AniDL:*\n${diagnosticLogs.map((line) => `> ${line}`).join('\n')}`
+        : '\nAniDL terminó con código 0, pero no registró una causa de fallo.'
       await editStatus(
-        '⚠️ *AniDL terminó sin reportar errores, pero no encontró ningún video nuevo para enviar.*\n\n' +
-          `Se comparó la carpeta antes y después de la descarga y no apareció ningún video nuevo ni cambió la fecha o el tamaño de uno existente.\n📂 \`${setup.outputDir}\`\n\n` +
-          `No se envió ningún archivo. Revisa *${usedPrefix}ani status* para confirmar la carpeta de salida y *${usedPrefix}ani list* para ver los videos que ya están guardados. Si esperabas un episodio nuevo, comprueba también que AniDL haya terminado de descargarlo y muxearlo en esa carpeta.`,
+        `⚠️ *AniDL no generó ningún video nuevo o actualizado.*${logExcerpt}`,
         { force: true },
       )
       return

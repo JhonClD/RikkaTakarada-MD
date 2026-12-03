@@ -1322,6 +1322,7 @@ export async function runAniDLDownload({
         videos,
         episodeTitle: state.episodeTitle,
         elapsedMs: Date.now() - startedAt,
+        recentLogLines: recentLines.slice(-20),
         mp4SyncFix,
       })
     })
