@@ -2156,3 +2156,4 @@ if (!IS_TEST_CONTEXT) {
 }
 
 export default handler
+export { getLatestEpisodes }

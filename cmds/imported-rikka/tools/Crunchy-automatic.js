@@ -10,7 +10,8 @@
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
 // Comandos (solo dueño): crdl (estado), crdl on/off (activar o pausar en el
 // grupo actual — al activar, el grupo también empieza a recibir el notifier),
-// crdl clear (vaciar la cola).
+// crdl clear (vaciar la cola), cr -test [ID] (prueba manual: descarga el
+// último episodio o el ID dado y lo envía a este chat).
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
 import { join, dirname, basename, extname } from 'path'
 import { fileURLToPath } from 'url'
@@ -21,6 +22,7 @@ import {
   resolveAniDLSetup,
   runAniDLDownload,
 } from '../../../src/rikka-support/libraries/anidl.js'
+import { getLatestEpisodes } from './crunchyroll-notify.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -288,6 +290,80 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes)
   return { sent, skipped: false }
 }
 
+// Descarga un episodio con AniDL, lo renombra y lo envía. La usan el worker
+// (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
+// de setup/disco llevan `code` para no gastar intentos en la cola.
+async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption, onProgress }) {
+  const setup = resolveAniDLSetup()
+  if (!setup.ready || !setup.workDir || !setup.outputDir || !setup.executable) {
+    const err = new Error('AniDL no está listo en este servidor.')
+    err.code = 'NOT_READY'
+    throw err
+  }
+
+  let lowDisk = false
+  try {
+    const disk = statfsSync(setup.outputDir)
+    lowDisk = disk.bfree * disk.bsize < MIN_FREE_BYTES
+    if (lowDisk) console.warn(`[Crunchy-automatic] Disco bajo (${fmtBytes(disk.bfree * disk.bsize)} libres); pausando descargas.`)
+  } catch {}
+  if (lowDisk) {
+    const err = new Error('Disco bajo (menos de 2 GB libres).')
+    err.code = 'LOW_DISK'
+    throw err
+  }
+
+  const dub = normalizeDubLanguage(ep.audioLocale || 'ja-JP')
+  const options = parseOptions('mp4 -q 1080p', { dubLanguage: dub })
+  const argv = buildCommand(setup.executable, episodeId, options)
+  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, audio ${dub})...`)
+
+  const runner = globalThis.__crAutoDlRunner || runAniDLDownload
+  const result = await runner({
+    executable: setup.executable,
+    argv,
+    workDir: setup.workDir,
+    outputDir: setup.outputDir,
+    timeoutMs: (setup.timeoutSeconds || 10800) * 1000,
+    onProgress,
+  })
+
+  if (!result?.videos?.length) {
+    throw new Error('AniDL no generó ningún video.')
+  }
+
+  const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
+  let sentAny = false
+  let fileName = ''
+  for (const filePath of result.videos) {
+    // Renombra con el romaji de AniList antes de enviar.
+    const newName = buildAutoDlFileName(ep, extname(filePath))
+    let renamedPath = join(dirname(filePath), newName)
+    if (renamedPath !== filePath) {
+      let n = 2
+      while (existsSync(renamedPath)) {
+        renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
+        n++
+      }
+      try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+    }
+    fileName = basename(renamedPath)
+    let sendResult
+    try {
+      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes)
+    } catch (err) {
+      console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
+      sendResult = { sent: 0, skipped: false }
+    }
+    if (sendResult.sent > 0) sentAny = true
+    try { unlinkSync(renamedPath) } catch {}
+  }
+
+  if (!sentAny) throw new Error('No se pudo enviar el video a ningún grupo.')
+  console.log(`[Crunchy-automatic] Enviado y limpiado ${episodeId}.`)
+  return { fileName }
+}
+
 async function processAutoDlQueueOnce() {
   if (runtime.running) return { processed: false, reason: 'running' }
   const queue = loadQueue()
@@ -302,72 +378,22 @@ async function processAutoDlQueueOnce() {
   runtime.running = true
   runtime.current = { episodeId: item.episodeId, series: item.episode?.series || '', startedAt: Date.now(), progress: null }
   try {
-    const setup = resolveAniDLSetup()
-    if (!setup.ready || !setup.workDir || !setup.outputDir || !setup.executable) {
-      console.warn('[Crunchy-automatic] AniDL no está listo; reintentando luego.')
-      return { processed: false, reason: 'anidl_not_ready' }
-    }
-
-    try {
-      const disk = statfsSync(setup.outputDir)
-      const free = disk.bfree * disk.bsize
-      if (free < MIN_FREE_BYTES) {
-        console.warn(`[Crunchy-automatic] Disco bajo (${fmtBytes(free)} libres); pausando descargas.`)
-        return { processed: false, reason: 'low_disk' }
-      }
-    } catch {}
-
-    const ep = item.episode
-    const dub = normalizeDubLanguage(ep.audioLocale || 'ja-JP')
-    const options = parseOptions('mp4 -q 1080p', { dubLanguage: dub })
-    const argv = buildCommand(setup.executable, item.episodeId, options)
-    console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${item.episodeId}, audio ${dub})...`)
-
-    const runner = globalThis.__crAutoDlRunner || runAniDLDownload
-    const result = await runner({
-      executable: setup.executable,
-      argv,
-      workDir: setup.workDir,
-      outputDir: setup.outputDir,
-      timeoutMs: (setup.timeoutSeconds || 10800) * 1000,
+    await downloadAndSendEpisode({
+      conn,
+      ep: item.episode,
+      episodeId: item.episodeId,
+      targetJids,
+      caption: item.caption,
       onProgress: (progress) => { runtime.current.progress = progress },
     })
-
-    if (!result?.videos?.length) {
-      throw new Error('AniDL no generó ningún video.')
-    }
-
-    const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
-    let sentAny = false
-    for (const filePath of result.videos) {
-      // Renombra con el romaji de AniList antes de enviar.
-      const newName = buildAutoDlFileName(ep, extname(filePath))
-      let renamedPath = join(dirname(filePath), newName)
-      if (renamedPath !== filePath) {
-        let n = 2
-        while (existsSync(renamedPath)) {
-          renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
-          n++
-        }
-        try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
-      }
-      let sendResult
-      try {
-        sendResult = await sendVideoToTargets(conn, renamedPath, item.caption, targetJids, maxBytes)
-      } catch (err) {
-        console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
-        sendResult = { sent: 0, skipped: false }
-      }
-      if (sendResult.sent > 0) sentAny = true
-      try { unlinkSync(renamedPath) } catch {}
-    }
-
-    if (!sentAny) throw new Error('No se pudo enviar el video a ningún grupo.')
     queue.shift()
     saveQueue()
-    console.log(`[Crunchy-automatic] Enviado y limpiado ${item.episodeId}.`)
     return { processed: true, episodeId: item.episodeId }
   } catch (err) {
+    // Setup/disco: transitorio, no gasta intentos.
+    if (err?.code === 'LOW_DISK' || err?.code === 'NOT_READY') {
+      return { processed: false, reason: err.code === 'LOW_DISK' ? 'low_disk' : 'anidl_not_ready' }
+    }
     item.attempts = (item.attempts || 0) + 1
     item.lastError = String(err?.message || err).slice(0, 300)
     runtime.lastError = item.lastError
@@ -405,11 +431,76 @@ function startAutoDlWorker() {
 globalThis.__crAutoDlEnqueue = enqueueAutoDl
 
 async function handler(m, { conn, command, args, isOwner }) {
-  if (command !== 'crdl') return
+  if (command !== 'crdl' && command !== 'cr') return
   if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
 
   const sub = String(args[0] || '').trim().toLowerCase()
   const isGroup = typeof m.chat === 'string' && m.chat.endsWith('@g.us')
+
+  // Prueba manual: `cr -test [ID]` — descarga el último episodio (o el ID
+  // que le pases, buscado entre los últimos 50) y lo envía a este chat,
+  // con el mismo renombre del worker. Sirve para ver si AniDL descarga.
+  if (sub === 'test' || sub === '-test') {
+    if (runtime.running) {
+      return conn.sendMessage(m.chat, { text: '⏳ Ya hay una descarga en curso (worker). Espera a que termine y prueba de nuevo.' }, { quoted: m })
+    }
+    if (global.anidlRuntime?.activeJob) {
+      return conn.sendMessage(m.chat, { text: '⏳ AniDL está ocupado con otra descarga. Espera a que termine y prueba de nuevo.' }, { quoted: m })
+    }
+    const rawId = String(args[1] || '').replace(/[`'"]/g, '').trim()
+    let ep = null
+    try {
+      const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
+      if (rawId) {
+        const list = await fetchLatest(50)
+        ep = list.find((e) => String(e.id).toLowerCase() === rawId.toLowerCase()) || null
+        if (!ep) {
+          return conn.sendMessage(m.chat, { text: `❌ No encontré \`${rawId}\` entre los últimos 50 episodios.\nCopia el ID de *crlist* (ej: *.cr -test GE00389708JAJP*).` }, { quoted: m })
+        }
+      } else {
+        const list = await fetchLatest(1)
+        ep = list[0] || null
+        if (!ep) return conn.sendMessage(m.chat, { text: '❌ No encontré episodios recientes en Crunchyroll.' }, { quoted: m })
+      }
+    } catch (err) {
+      return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
+    }
+
+    const caption = `🧪 *Prueba Crunchy-automatic*\n\n📺 ${ep.series || ''}\n🎬 Episodio ${ep.epNum ?? ''}${ep.seasonNumber ? ` (T${ep.seasonNumber})` : ''}`
+    await conn.sendMessage(m.chat, { text: `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.` }, { quoted: m })
+
+    runtime.running = true
+    runtime.current = { episodeId: ep.id, series: ep.series || '', startedAt: Date.now(), progress: null }
+    global.anidlRuntime ??= { activeJob: null }
+    const testJob = { target: { id: ep.id }, startedAt: Date.now(), chat: m.chat, sender: m.sender }
+    global.anidlRuntime.activeJob = testJob
+    try {
+      const { fileName } = await downloadAndSendEpisode({
+        conn,
+        ep,
+        episodeId: ep.id,
+        targetJids: [m.chat],
+        caption,
+        onProgress: (progress) => { runtime.current.progress = progress },
+      })
+      return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n\`${fileName}\`` }, { quoted: m })
+    } catch (err) {
+      const msg = String(err?.message || err).slice(0, 300)
+      const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
+        ? '\n\n💡 Puede ser el token de Crunchyroll: hay que re-hacer el login de AniDL.'
+        : ''
+      return conn.sendMessage(m.chat, { text: `❌ *Falló la prueba:*\n${msg}${tokenHint}` }, { quoted: m })
+    } finally {
+      if (global.anidlRuntime?.activeJob === testJob) global.anidlRuntime.activeJob = null
+      runtime.running = false
+      runtime.current = null
+    }
+  }
+
+  if (command === 'cr') {
+    return conn.sendMessage(m.chat, { text: '💡 Uso: *.cr -test [ID]* — descarga el último episodio (o el ID que le pases) y lo envía a este chat.' }, { quoted: m })
+  }
+
   if (sub === 'on' || sub === 'off') {
     const cfg = loadCfg()
     if (isGroup) {
@@ -440,7 +531,7 @@ async function handler(m, { conn, command, args, isOwner }) {
     return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
   }
   if (sub) {
-    return conn.sendMessage(m.chat, { text: '💡 Uso: *.crdl* (estado), *.crdl on*, *.crdl off*, *.crdl clear*' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '💡 Uso: *.crdl* (estado), *.crdl on*, *.crdl off*, *.crdl clear*, *.crdl test [ID]*' }, { quoted: m })
   }
 
   const cfg = loadCfg()
@@ -471,9 +562,9 @@ async function handler(m, { conn, command, args, isOwner }) {
   return conn.sendMessage(m.chat, { text: lines.join('\n') }, { quoted: m })
 }
 
-handler.help = ['crdl [on|off|clear]']
+handler.help = ['crdl [on|off|clear|test [id]]', 'cr -test [id]']
 handler.tags = ['anime']
-handler.command = /^(crdl)$/i
+handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
 export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason }
