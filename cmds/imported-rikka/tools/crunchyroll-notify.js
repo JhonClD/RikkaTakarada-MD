@@ -35,6 +35,9 @@ const BASIC_ANON_FALLBACK = 'Basic c3pybGY4eHJsd2dlMjJteW0xemc6RzBJRHB6aFN3SUNiV
 const BASIC_AUTH_FALLBACK = BASIC_ANON_FALLBACK
 const WEB_BASIC_AUTH = 'Basic bm9haWhkZXZtXzZpeWcwYThsMHE6'
 const CR_UA_FALLBACK = 'Crunchyroll/ANDROIDTV/3.81.0_22375 (Android 16; en-US; sdk_gphone64_x86_64)'
+// Cliente NX de RemBot (otro AndroidTV): respaldo si el Basic activo es rechazado.
+const NX_BASIC = 'Basic ZXI5bmdnMmtvNW9oaXJsYTUxaTI6VmwxVDBQbjhRWko2d3o0NnhYRGxIekRGUDV0Wlgxb3E='
+const NX_UA = 'Crunchyroll/ANDROIDTV/3.76.0_22366 (Android 12; en-US; SHIELD Android TV Build/SR1A.220624.014)'
 const CR_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 
 function envNum(name, def, min = 0) {
@@ -440,15 +443,20 @@ async function getAnonToken() {
   if (_token && Date.now() < _tokenExp - 30_000) return _token
   await refreshCredentials()
 
-  const buildAnonParams = () => ({
-    grant_type: 'client_id',
-    scope: 'offline_access',
-    client_id: CLIENT_ID,
-    client_secret: CLIENT_SECRET,
-    device_id: DEVICE_ID,
-    device_name: DEVICE_NAME,
-    device_type: DEVICE_TYPE,
-  })
+  const buildAnonParams = (withClient = true) => {
+    const params = {
+      grant_type: 'client_id',
+      scope: 'offline_access',
+      device_id: DEVICE_ID,
+      device_name: DEVICE_NAME,
+      device_type: DEVICE_TYPE,
+    }
+    if (withClient) {
+      params.client_id = CLIENT_ID
+      params.client_secret = CLIENT_SECRET
+    }
+    return params
+  }
 
   let res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
 
@@ -468,6 +476,18 @@ async function getAnonToken() {
         res = await postAuthToken(buildAnonParams(), { authorization: BASIC_ANON })
       } catch (refreshErr) {
         console.error('[CR-Notify] Refresh de emergencia falló:', refreshErr.message)
+      }
+    }
+
+    // Respaldo NX (de RemBot): otro cliente AndroidTV. El endpoint autentica
+    // solo con el Basic, sin client_id/secret en el cuerpo (como en Rem).
+    if (!res.ok && [401, 400, 403].includes(res.status) && BASIC_ANON !== NX_BASIC) {
+      console.log('[CR-Notify] Probando Basic NX de respaldo...')
+      try {
+        await preLogin(true)
+        res = await postAuthToken(buildAnonParams(false), { authorization: NX_BASIC, userAgent: NX_UA })
+      } catch (nxErr) {
+        console.error('[CR-Notify] Basic NX falló:', nxErr.message)
       }
     }
 
