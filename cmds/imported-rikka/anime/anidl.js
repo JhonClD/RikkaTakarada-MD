@@ -156,6 +156,7 @@ function renderDownloadStatus({ target, options, progress, startedAt, prefix }) 
     `◆ \`${target.id}\` ⋮ *Ep.* \`${episode}\` ⋮ *${options.container.toUpperCase()}*`,
     `♪ *Audio:* \`${audioLabel}\` ⋮ ❖ *Calidad:* \`${describeQuality(options.quality)}\``,
     `≡ *Softsubs:* \`${subsLabel}\`${options.hardSubtitleLanguage ? ` ⋮ *Hardsub:* \`${describeLanguage(options.hardSubtitleLanguage)}\`` : ''}`,
+    progress?.stage === 'mp4-sync' ? '🕒 *Sincronía MP4:* verificando antes del envío…' : null,
     ...(options.useProxy ? ['◉ *Proxy verificado:* `activo`'] : []),
     `\`${aniProgressBar(percent)}\` *${percent.toFixed(1)}%*`,
     `▦ \`${progress?.completedParts || 0}/${progress?.totalParts || 0}\` ⋮ ↯ \`${progress?.speedText || '—'}\` ⋮ ⟳ _${progress?.stageLabel || 'Procesando…'}_ \`(${elapsed})\``,
@@ -164,11 +165,12 @@ function renderDownloadStatus({ target, options, progress, startedAt, prefix }) 
   return lines.join('\n')
 }
 
-function renderUploadStatus(fileName, pct, done, total, speed, startedAt, prefix) {
+function renderUploadStatus(fileName, pct, done, total, speed, startedAt, prefix, mp4SyncStatus = '') {
   const elapsed = fmtDuration(Date.now() - startedAt)
   return (
     `⇧ *Subiendo a WhatsApp*\n` +
     `◈ *${fileName}*\n` +
+    (mp4SyncStatus ? `${mp4SyncStatus}\n` : '') +
     `\`${aniProgressBar(pct)}\` *${pct.toFixed(1)}%*\n` +
     `▦ \`${fmtBytes(done)} / ${fmtBytes(total)}\` ⋮ ↯ \`${fmtBytes(speed)}/s\` ⋮ ⟳ _Subiendo archivo_ \`(${elapsed})\`\n` +
     `⊗ _Usa_ \`${prefix}cancelar\` _o_ \`${prefix}ani cancel\` _para detener._`
@@ -497,6 +499,15 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
 
       const fileName = path.basename(filePath)
       const ext = path.extname(fileName).toLowerCase()
+      const repairedMp4 = result.mp4SyncFix?.repaired?.find((item) => item.fileName === fileName)
+      const mp4SyncWarning = mp4FixWarnings.find((item) => item.fileName === fileName)
+      const mp4SyncStatus = ext !== '.mp4'
+        ? ''
+        : repairedMp4
+          ? '🕒 *Sincronía MP4:* corregida sin recodificar.'
+          : mp4SyncWarning
+            ? '⚠️ *Sincronía MP4:* no se pudo validar; se conservó el archivo original.'
+            : '🕒 *Sincronía MP4:* verificada; no necesitó corrección.'
 
       if (stat.size > maxBytes) {
         skippedOversize += 1
@@ -508,7 +519,10 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
         continue
       }
 
-      await editStatus(`📤 Preparando envío de \`${fileName}\` (${fmtBytes(stat.size)})…`, { force: true })
+      await editStatus(
+        [`📤 Preparando envío de \`${fileName}\` (${fmtBytes(stat.size)})…`, mp4SyncStatus].filter(Boolean).join('\n'),
+        { force: true },
+      )
 
       const jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(filePath).catch(() => null)
       const sendInlineVideo = !options.forceDocument && ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
@@ -539,7 +553,7 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
             const now = Date.now()
             const speed = sampler.sample(uploadedBytes, now)
             const pct = stat.size > 0 ? (uploadedBytes / stat.size) * 100 : 0
-            editStatus(renderUploadStatus(fileName, pct, uploadedBytes, stat.size, speed, startedAt, usedPrefix))
+            editStatus(renderUploadStatus(fileName, pct, uploadedBytes, stat.size, speed, startedAt, usedPrefix, mp4SyncStatus))
             cb(null, chunk)
           },
         })
