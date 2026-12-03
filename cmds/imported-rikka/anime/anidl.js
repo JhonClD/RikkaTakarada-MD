@@ -497,7 +497,6 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
 
       const fileName = path.basename(filePath)
       const ext = path.extname(fileName).toLowerCase()
-      const mp4RepairWarning = mp4FixWarnings.find((item) => item.fileName === fileName)
 
       if (stat.size > maxBytes) {
         skippedOversize += 1
@@ -512,16 +511,6 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
       await editStatus(`📤 Preparando envío de \`${fileName}\` (${fmtBytes(stat.size)})…`, { force: true })
 
       const jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(filePath).catch(() => null)
-      const caption = [
-        '🎌 *AniDL · Crunchyroll*',
-        `📄 ${fileName.slice(0, 500)}`,
-        `🔊 Audio: ${options.dubLanguages.map(describeLanguage).join(', ')}`,
-        `💬 Subs: ${options.downloadSubtitlesList.map(describeLanguage).join(', ')}` +
-          (options.hardSubtitleLanguage ? ` · Hardsub: ${options.hardSubtitleLanguage}` : ''),
-        `⚖️ Tamaño: ${fmtBytes(stat.size)}`,
-        ...(mp4RepairWarning ? [`⚠️ Sin corrección de sincronía MP4: ${mp4RepairWarning.reason}`] : []),
-      ].join('\n')
-
       const sendInlineVideo = !options.forceDocument && ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
 
       if (sendInlineVideo) {
@@ -531,7 +520,6 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
             video: { url: filePath },
             mimetype: 'video/mp4',
             fileName,
-            caption,
             ...(jpegThumbnail ? { jpegThumbnail } : {}),
           },
           { quoted: m },
@@ -571,7 +559,6 @@ const handler = async (m, { conn, text = '', args = [], usedPrefix = '.', isOwne
             document: { stream: pass },
             mimetype,
             fileName,
-            caption,
             ...(jpegThumbnail ? { jpegThumbnail } : {}),
           },
           { quoted: m },
