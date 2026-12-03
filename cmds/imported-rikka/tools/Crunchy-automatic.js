@@ -268,7 +268,7 @@ function enqueueAutoDl(notification, caption) {
 // bajarla en cada episodio de la misma serie. Nunca lanza: sin portada el
 // video se envía igual, sin imagen.
 const COVERS_DIR = join(TMP_DIR, 'covers')
-const MAX_COVER_BYTES = 200 * 1024
+const MAX_COVER_BYTES = 1024 * 1024
 function coverCachePath(url) {
   let hash = 5381
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0

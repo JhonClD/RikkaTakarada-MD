@@ -788,6 +788,20 @@ function extractImage(images = {}) {
     .sort((a, b) => (b.width * b.height || b.width) - (a.width * a.height || a.width))[0]?.source || ''
 }
 
+// Las imágenes de Crunchyroll vienen en 480x720 (imgsrv) y la API no da más
+// grande; pedir el doble de resolución cambiando el tamaño en la URL y el
+// servidor las sirve más grandes cuando la fuente lo permite. El lado mayor
+// no pasa de 1920 para no pedir tamaños absurdos.
+export function upscaleCrImageUrl(url) {
+  const clean = String(url || '').trim()
+  if (!clean || !clean.includes('crunchyroll.com/imgsrv/')) return clean
+  return clean.replace(/\/(\d+)x(\d+)\//, (m, w, h) => {
+    const scale = Math.min(2, 1920 / Math.max(Number(w), Number(h)))
+    if (scale <= 1) return m
+    return `/${Math.round(Number(w) * scale)}x${Math.round(Number(h) * scale)}/`
+  })
+}
+
 function normalizeEpisode(p) {
   const meta    = p.episode_metadata || {}
   const airRaw  = p.premium_available_date || p.availability_starts || p.episode_air_date || ''
@@ -833,7 +847,7 @@ function normalizeEpisode(p) {
     epNum: epNum !== null ? epNum : 'Especial',
     link: `https://www.crunchyroll.com/watch/${epId}${slug ? `/${slug}` : ''}`,
     audioLocale: locale,
-    image: extractImage(p.images),
+    image: upscaleCrImageUrl(extractImage(p.images)),
     airTime,
     versions: extractVersions(p, meta),
   }
@@ -1077,7 +1091,7 @@ async function getAnilistTitle(seriesName) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
     body: JSON.stringify({
-      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large } } } }',
+      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large extraLarge } } } }',
       variables: { search: query },
     }),
     signal: AbortSignal.timeout(15_000),
@@ -1103,7 +1117,7 @@ async function getAnilistTitle(seriesName) {
   return {
     romaji: String(t.romaji || '').trim() || null,
     english: String(t.english || '').trim() || null,
-    cover: String(best.coverImage?.large || '').trim() || null,
+    cover: String(best.coverImage?.extraLarge || best.coverImage?.large || '').trim() || null,
   }
 }
 
