@@ -890,22 +890,24 @@ function getPageCount() {
   return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 1
 }
 
-// Títulos en romaji desde MyAnimeList (vía Jikan, API pública sin clave).
-// Se cachean por serie 30 días en tmp/cr-notify/mal-titles.json para no
-// consultar Jikan en cada revisión; si MAL no resuelve, queda el título del browse.
-const MAL_CACHE_PATH = join(TMP_DIR, 'mal-titles.json')
-const MAL_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
-let _malCache = null
-let _malLastCall = 0
+// Títulos en romaji: primero AniList (su TLS sí funciona desde la máquina),
+// con MyAnimeList/Jikan de respaldo (su handshake TLS falla desde la máquina:
+// "fetch failed" / curl 35, verificado 2026-12-03).
+// Se cachean por serie 30 días en tmp/cr-notify/titles-cache.json para no
+// consultar en cada revisión; si ninguna fuente resuelve, queda el título del browse.
+const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
+const TITLE_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
+let _titleCache = null
+let _titleLastCall = 0
 
-function loadMalCache() {
-  if (_malCache) return _malCache
-  try { _malCache = JSON.parse(readFileSync(MAL_CACHE_PATH, 'utf-8')) } catch { _malCache = {} }
-  if (!_malCache || typeof _malCache !== 'object') _malCache = {}
-  return _malCache
+function loadTitleCache() {
+  if (_titleCache) return _titleCache
+  try { _titleCache = JSON.parse(readFileSync(TITLE_CACHE_PATH, 'utf-8')) } catch { _titleCache = {} }
+  if (!_titleCache || typeof _titleCache !== 'object') _titleCache = {}
+  return _titleCache
 }
-function saveMalCache() {
-  try { writeJsonAtomic(MAL_CACHE_PATH, _malCache) } catch {}
+function saveTitleCache() {
+  try { writeJsonAtomic(TITLE_CACHE_PATH, _titleCache) } catch {}
 }
 function normalizeTitleKey(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
@@ -921,56 +923,117 @@ function titleSimilarity(a, b) {
   for (const t of ta) if (tb.has(t)) overlap++
   return (2 * overlap) / (ta.size + tb.size)
 }
+function seasonOfTitle(s) {
+  const m = String(s || '').match(/\b(?:season|temporada)\s*(\d+)\b|(\d+)(?:st|nd|rd|th)\s+season\b|\bs\s*(\d+)\b/i)
+  if (!m) return null
+  const n = Number(m[1] || m[2] || m[3])
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+async function paceTitleCall() {
+  const wait = 500 - (Date.now() - _titleLastCall)
+  if (wait > 0) await delay(wait)
+  _titleLastCall = Date.now()
+}
+function cleanTitleQuery(seriesName) {
+  return String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
+}
+
+async function getAnilistTitle(seriesName) {
+  const query = cleanTitleQuery(seriesName)
+  const wantedSeason = seasonOfTitle(seriesName)
+  const res = await fetch('https://graphql.anilist.co', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+    body: JSON.stringify({
+      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms } } }',
+      variables: { search: query },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`AniList HTTP ${res.status}`)
+  const json = await res.json()
+  const list = Array.isArray(json?.data?.Page?.media) ? json.data.Page.media : []
+  let best = null, bestScore = -Infinity, bestDice = 0
+  for (const item of list) {
+    const t = item?.title || {}
+    const candidates = [t.romaji, t.english, t.native, ...(Array.isArray(item?.synonyms) ? item.synonyms : [])]
+    const dice = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
+    let score = dice
+    if (wantedSeason !== null) {
+      const candSeason = candidates.map(seasonOfTitle).find(n => n !== null) ?? null
+      if (candSeason === wantedSeason) score += 0.35
+      else if (candSeason !== null) score -= 0.5
+    }
+    if (score > bestScore) { bestScore = score; bestDice = dice; best = item }
+  }
+  if (!best || bestDice < 0.34) return null
+  const t = best.title || {}
+  return {
+    romaji: String(t.romaji || '').trim() || null,
+    english: String(t.english || '').trim() || null,
+  }
+}
 
 async function getMalTitle(seriesName) {
+  const query = cleanTitleQuery(seriesName)
+  const res = await fetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=5&order_by=members&sort=desc`, {
+    headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`Jikan HTTP ${res.status}`)
+  const json = await res.json()
+  const list = Array.isArray(json?.data) ? json.data : []
+  let best = null, bestScore = 0
+  for (const item of list) {
+    const candidates = [item?.title, item?.title_english, ...(Array.isArray(item?.title_synonyms) ? item.title_synonyms : [])]
+    const score = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
+    if (score > bestScore) { bestScore = score; best = item }
+  }
+  if (!best || bestScore < 0.34) return null
+  return {
+    romaji: String(best.title || '').trim() || null,
+    english: String(best.title_english || '').trim() || null,
+  }
+}
+
+async function getSeriesTitle(seriesName) {
   const key = normalizeTitleKey(seriesName)
   if (!key) return null
-  const cache = loadMalCache()
+  const cache = loadTitleCache()
   const hit = cache[key]
-  if (hit && Date.now() - (hit.savedAt || 0) < MAL_CACHE_TTL_MS) return hit
+  if (hit && Date.now() - (hit.savedAt || 0) < TITLE_CACHE_TTL_MS) return hit
   // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
-  // enriqueció antes), no volver a consultar Jikan.
+  // enriqueció antes), no volver a consultar.
   for (const entry of Object.values(cache)) {
     if (entry?.romaji && normalizeTitleKey(entry.romaji) === key) return entry
   }
-  // Jikan permite ~3 req/s: espaciar las consultas no cacheadas.
-  const wait = 500 - (Date.now() - _malLastCall)
-  if (wait > 0) await delay(wait)
-  _malLastCall = Date.now()
-  const query = String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
+  let result = null
   try {
-    const url = `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=5&order_by=members&sort=desc`
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!res.ok) throw new Error(`Jikan HTTP ${res.status}`)
-    const json = await res.json()
-    const list = Array.isArray(json?.data) ? json.data : []
-    let best = null, bestScore = 0
-    for (const item of list) {
-      const candidates = [item?.title, item?.title_english, ...(Array.isArray(item?.title_synonyms) ? item.title_synonyms : [])]
-      const score = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
-      if (score > bestScore) { bestScore = score; best = item }
-    }
-    const result = (best && bestScore >= 0.34)
-      ? { romaji: String(best.title || '').trim() || null, english: String(best.title_english || '').trim() || null, savedAt: Date.now() }
-      : { romaji: null, english: null, savedAt: Date.now() }
-    cache[key] = result
-    saveMalCache()
-    return result
+    await paceTitleCall()
+    result = await getAnilistTitle(seriesName)
   } catch (err) {
-    console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
-    return null
+    console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
   }
+  if (!result?.romaji) {
+    try {
+      await paceTitleCall()
+      result = await getMalTitle(seriesName)
+    } catch (err) {
+      console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
+    }
+  }
+  const entry = { romaji: result?.romaji || null, english: result?.english || null, savedAt: Date.now() }
+  cache[key] = entry
+  saveTitleCache()
+  return entry
 }
 
 async function enrichWithMalTitles(episodes) {
   for (const ep of episodes) {
     try {
-      const mal = await getMalTitle(ep.series)
-      if (mal?.romaji && mal.romaji !== ep.series) ep.series = mal.romaji
-      if (mal?.english && mal.english !== ep.series) ep.seriesTitleEn = mal.english
+      const t = await getSeriesTitle(ep.series)
+      if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
+      if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
     } catch {}
   }
 }
