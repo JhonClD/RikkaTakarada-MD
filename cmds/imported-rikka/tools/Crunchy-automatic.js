@@ -261,7 +261,46 @@ function enqueueAutoDl(notification, caption) {
   return true
 }
 
-async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes) {
+// Portada del anime (AniList primero, imagen de Crunchyroll si no hay) como
+// miniatura del video. Se cachea por URL en tmp/cr-notify/covers/ para no
+// bajarla en cada episodio de la misma serie. Nunca lanza: sin portada el
+// video se envía igual, sin miniatura.
+const COVERS_DIR = join(TMP_DIR, 'covers')
+const MAX_THUMBNAIL_BYTES = 200 * 1024
+function coverCachePath(url) {
+  let hash = 5381
+  for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
+  return join(COVERS_DIR, `${hash.toString(16)}.jpg`)
+}
+async function getCoverThumbnail(ep) {
+  const url = String(ep?.coverImage || ep?.image || '').trim()
+  if (!url) return null
+  try {
+    if (!existsSync(COVERS_DIR)) mkdirSync(COVERS_DIR, { recursive: true })
+    const cached = coverCachePath(url)
+    if (existsSync(cached)) {
+      const bytes = readFileSync(cached)
+      if (bytes.length > 0 && bytes.length <= MAX_THUMBNAIL_BYTES) return bytes
+    }
+    const doFetch = globalThis.__crAutoDlCoverFetch || fetch
+    const res = await doFetch(url, { signal: AbortSignal.timeout(15_000) })
+    if (!res?.ok) return null
+    const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase()
+    const isJpeg = contentType.includes('jpeg') || contentType.includes('jpg') || /\.jpe?g(\?|$)/i.test(url)
+    if (!isJpeg) return null
+    const bytes = Buffer.from(await res.arrayBuffer())
+    // JPEG real (FF D8 FF) y tamaño de miniatura razonable.
+    if (bytes.length < 3 || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
+    if (bytes.length > MAX_THUMBNAIL_BYTES) return null
+    try { writeFileSync(cached, bytes) } catch {}
+    return bytes
+  } catch (err) {
+    console.warn(`[Crunchy-automatic] Sin portada para ${ep?.series || ''}: ${err?.message || err}`)
+    return null
+  }
+}
+
+async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, thumbnail = null) {
   const stat = statSync(filePath)
   const fileName = basename(filePath)
   const ext = extname(fileName).toLowerCase()
@@ -271,15 +310,16 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes)
   }
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
+  const thumb = Buffer.isBuffer(thumbnail) && thumbnail.length ? { jpegThumbnail: thumbnail } : {}
   let sent = 0
   for (const jid of targetJids) {
     try {
       if (inlineVideo) {
-        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption })
+        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption, ...thumb })
       } else {
         await conn.sendMessage(jid, {
           document: { stream: createReadStream(filePath) },
-          mimetype, fileName, caption,
+          mimetype, fileName, caption, ...thumb,
         })
       }
       sent++
@@ -333,6 +373,7 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
   }
 
   const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
+  const thumbnail = await getCoverThumbnail(ep)
   let sentAny = false
   let fileName = ''
   for (const filePath of result.videos) {
@@ -350,7 +391,7 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
     fileName = basename(renamedPath)
     let sendResult
     try {
-      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes)
+      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, thumbnail)
     } catch (err) {
       console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
       sendResult = { sent: 0, skipped: false }
@@ -567,7 +608,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverThumbnail }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 

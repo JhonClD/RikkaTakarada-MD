@@ -1077,7 +1077,7 @@ async function getAnilistTitle(seriesName) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
     body: JSON.stringify({
-      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms } } }',
+      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large } } } }',
       variables: { search: query },
     }),
     signal: AbortSignal.timeout(15_000),
@@ -1103,6 +1103,7 @@ async function getAnilistTitle(seriesName) {
   return {
     romaji: String(t.romaji || '').trim() || null,
     english: String(t.english || '').trim() || null,
+    cover: String(best.coverImage?.large || '').trim() || null,
   }
 }
 
@@ -1125,6 +1126,7 @@ async function getMalTitle(seriesName) {
   return {
     romaji: String(best.title || '').trim() || null,
     english: String(best.title_english || '').trim() || null,
+    cover: String(best.images?.jpg?.large_image_url || '').trim() || null,
   }
 }
 
@@ -1133,7 +1135,9 @@ async function getSeriesTitle(seriesName) {
   if (!key) return null
   const cache = loadTitleCache()
   const hit = cache[key]
-  if (hit) {
+  // Entradas viejas (sin `cover`) se re-consultan una vez para traer la portada.
+  const hasCover = (e) => e && 'cover' in e
+  if (hit && hasCover(hit)) {
     // Acierto: 30 días. Sin coincidencia: solo 6 horas, para reintentarlo
     // pronto en vez de dejar el anime sin romaji un mes entero.
     const ttl = hit.romaji ? TITLE_CACHE_TTL_MS : TITLE_CACHE_NO_MATCH_TTL_MS
@@ -1142,7 +1146,7 @@ async function getSeriesTitle(seriesName) {
   // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
   // enriqueció antes), no volver a consultar.
   for (const entry of Object.values(cache)) {
-    if (entry?.romaji && normalizeTitleKey(entry.romaji) === key) return entry
+    if (entry?.romaji && hasCover(entry) && normalizeTitleKey(entry.romaji) === key) return entry
   }
   // Dedup: si otra llamada ya está buscando esta misma serie, esperar su resultado.
   if (_titleInFlight.has(key)) return _titleInFlight.get(key)
@@ -1168,7 +1172,7 @@ async function getSeriesTitle(seriesName) {
     // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
     // negativo: la próxima vez se reintenta en vez de quedar 30 días sin título.
     if (!result?.romaji && errored) return null
-    const entry = { romaji: result?.romaji || null, english: result?.english || null, savedAt: Date.now() }
+    const entry = { romaji: result?.romaji || null, english: result?.english || null, cover: result?.cover || null, savedAt: Date.now() }
     cache[key] = entry
     saveTitleCache()
     return entry
@@ -1188,6 +1192,8 @@ async function enrichWithMalTitles(episodes) {
         const t = await getSeriesTitle(ep.series)
         if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
         if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
+        // Portada de AniList (la usa Crunchy-automatic para el thumbnail del video).
+        if (t?.cover) ep.coverImage = t.cover
       } catch {}
     }
   })
