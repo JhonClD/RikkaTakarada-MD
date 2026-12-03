@@ -1008,10 +1008,12 @@ async function getSeriesTitle(seriesName) {
     if (entry?.romaji && normalizeTitleKey(entry.romaji) === key) return entry
   }
   let result = null
+  let errored = false
   try {
     await paceTitleCall()
     result = await getAnilistTitle(seriesName)
   } catch (err) {
+    errored = true
     console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
   }
   if (!result?.romaji) {
@@ -1019,9 +1021,13 @@ async function getSeriesTitle(seriesName) {
       await paceTitleCall()
       result = await getMalTitle(seriesName)
     } catch (err) {
+      errored = true
       console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
     }
   }
+  // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
+  // negativo: la próxima vez se reintenta en vez de quedar 30 días sin título.
+  if (!result?.romaji && errored) return null
   const entry = { romaji: result?.romaji || null, english: result?.english || null, savedAt: Date.now() }
   cache[key] = entry
   saveTitleCache()
@@ -1420,10 +1426,18 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
 
   if (command === 'crlist') {
     if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
-    await conn.sendMessage(m.chat, { text: '🔍 Obteniendo los 10 lanzamientos más recientes...' }, { quoted: m })
+    let limit = 10
+    if (args[0] !== undefined) {
+      const parsed = Number(args[0])
+      if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
+        return conn.sendMessage(m.chat, { text: '💡 Uso: *.crlist <número>* (1-50)\nEj: *.crlist 4*' }, { quoted: m })
+      }
+      limit = Math.min(50, parsed)
+    }
+    await conn.sendMessage(m.chat, { text: `🔍 Obteniendo los ${limit} lanzamientos más recientes...` }, { quoted: m })
     try {
       await withGlobalLock(async () => {
-        const episodes = await getLatestEpisodes(10)
+        const episodes = await getLatestEpisodes(limit)
         if (!episodes.length) {
           await conn.sendMessage(m.chat, { text: '📭 No se encontraron episodios recientes.' }, { quoted: m })
           return
@@ -1520,7 +1534,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
   }
 }
 
-handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist', 'crnotify', 'crstop', 'crstart', 'crdiag']
+handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag']
 handler.tags    = ['anime']
 handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag)$/i
 
