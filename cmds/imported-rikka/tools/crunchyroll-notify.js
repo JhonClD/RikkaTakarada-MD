@@ -69,11 +69,26 @@ const ANON_ETP_ID = randomUUID()
 
 const DEVICE_TYPE = 'ANDROIDTV'
 const DEVICE_NAME = 'emu64xa'
-const MAX_SEEN    = 500
+const MAX_SEEN    = 2500
+const TRACKS_PATH = join(TMP_DIR, 'crunchyroll-tracks.json')
+const PENDING_PATH = join(TMP_DIR, 'crunchyroll-pending.json')
+const MAX_TRACKS = 2500
+const MAX_PENDING_ENTRIES = 300
+const MAX_DELIVERY_ATTEMPTS = 5
+const MAX_ALL_FAILED_ATTEMPTS = 24
+const PENDING_MAX_AGE_MS = 24 * 60 * 60_000
 const CREDENTIAL_CACHE_MS = 6 * 60 * 60_000
 const CREDENTIAL_RETRY_MS = 15 * 60_000
 const COOKIE_TTL = 6 * 60 * 60_000
 const HEALTH_INTERVAL_MS = 30 * 60_000
+
+// Estadísticas de revisión (para crstatus): última revisión OK, último error,
+// errores/rate limits consecutivos y duración del último ciclo.
+const _stats = {
+  lastCheckAt: 0, lastSuccessAt: 0, lastError: null, lastErrorAt: 0,
+  consecutiveErrors: 0, consecutiveRateLimits: 0,
+  lastCycleMs: 0, lastNewCount: 0, lastTrackCount: 0,
+}
 
 let BASIC_ANON = BASIC_ANON_FALLBACK
 let BASIC_AUTH = BASIC_AUTH_FALLBACK
@@ -694,29 +709,64 @@ async function getToken() {
   return getAnonToken()
 }
 
+function parseRetryAfterMs(res, fallbackMs) {
+  const raw = res.headers?.get?.('retry-after')
+  if (!raw) return fallbackMs
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(10_000, Math.max(500, seconds * 1000))
+  const dateMs = Date.parse(raw)
+  if (Number.isFinite(dateMs)) return Math.min(10_000, Math.max(500, dateMs - Date.now()))
+  return fallbackMs
+}
+
 async function crFetch(path, params = {}, base = CR_BETA, timeoutMs = 20_000) {
   const url = new URL(`${base}${path}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let lastErr = null
+  for (let attempt = 0; attempt < 3; attempt++) {
     const token = await getToken()
     const headers = { 'Authorization': `Bearer ${token}`, 'User-Agent': CR_UA, 'Accept': 'application/json' }
     if (_cookies) headers['Cookie'] = _cookies
-    const res = await tlsFetch(url.toString(), {
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+    let res
+    try {
+      res = await tlsFetch(url.toString(), {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      lastErr = new Error(`CR API red/timeout → ${path}: ${err.message}`)
+      if (attempt < 2) { await delay(1000 * (attempt + 1)); continue }
+      throw lastErr
+    }
     if (res.ok) return res.json()
-    if (res.status === 401 && attempt === 0) {
+    // 401: renovar el token y reintentar.
+    if (res.status === 401 && attempt < 2) {
       _token = null; _tokenExp = 0
       _cookiesExp = 0
       const cfg = loadCfg()
       if (cfg.loggedIn) { delete cfg.accessToken; delete cfg.tokenExp; saveCfg(cfg) }
       continue
     }
+    // 403: re-hacer el preLogin (cookies) y reintentar una vez.
+    if (res.status === 403 && attempt === 0) {
+      _cookies = ''; _cookiesExp = 0
+      try { await preLogin(true) } catch {}
+      continue
+    }
+    // 429/5xx: esperar según Retry-After (tope 10 s) o backoff creciente.
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      const waitMs = res.status === 429
+        ? parseRetryAfterMs(res, 1500 * (attempt + 1))
+        : 1200 * (attempt + 1)
+      await delay(waitMs)
+      continue
+    }
     const detail = (await res.text().catch(() => '')).slice(0, 120)
-    throw new Error(`CR API HTTP ${res.status} → ${path}${detail ? `: ${detail}` : ''}`)
+    const err = new Error(`CR API HTTP ${res.status} → ${path}${detail ? `: ${detail}` : ''}`)
+    err.status = res.status
+    throw err
   }
-  throw new Error(`CR API no pudo renovar el token → ${path}`)
+  throw lastErr || new Error(`CR API no pudo completar la petición → ${path}`)
 }
 
 function extractImage(images = {}) {
@@ -750,6 +800,10 @@ function normalizeEpisode(p) {
   if (!locale && Array.isArray(meta.audio_locales) && meta.audio_locales.length) {
     locale = meta.audio_locales[0]
   }
+  // Normaliza alias (es-mx → es-419) y, si el audio viene vacío, lo deduce
+  // del sufijo del ID (JAJP/ES419/…) para no descartar el episodio.
+  locale = normalizeLocale(locale)
+  if (!locale) locale = localeFromId(epId)
 
   let seriesName = p.series_title || meta.series_title || ''
   const seasonTitle = p.season_title || meta.season_title || ''
@@ -779,7 +833,8 @@ function normalizeEpisode(p) {
     link: `https://www.crunchyroll.com/watch/${epId}${slug ? `/${slug}` : ''}`,
     audioLocale: locale,
     image: extractImage(p.images),
-    airTime
+    airTime,
+    versions: extractVersions(p, meta),
   }
 }
 
@@ -810,12 +865,103 @@ function normalizeSubLocale(code) {
   return region ? `${lang.toLowerCase()}-${region.length === 2 ? region.toUpperCase() : region}` : lang.toLowerCase()
 }
 const ALLOWED_LOCALES = new Set(['ja-JP','es-419','es-LA','es-ES'])
+const IGNORED_LOCALES = new Set(['zh-TW'])
 
-function formatCaption(ep) {
+// Alias de idiomas (de RemBot): normaliza variantes como es-mx/es-latam → es-419
+// o nombres como "español latino" → es-419.
+const LOCALE_ALIASES = {
+  'es-419': 'es-419', 'es-la': 'es-419', 'es-mx': 'es-419', 'es-latam': 'es-419', 'es-us': 'es-419', 'es-ar': 'es-419', 'es-co': 'es-419', 'es-cl': 'es-419', 'es-pe': 'es-419',
+  es419: 'es-419', esla: 'es-419', eses: 'es-ES',
+  'es-es': 'es-ES', es: 'es-ES',
+  ja: 'ja-JP', jajp: 'ja-JP', 'ja-jp': 'ja-JP',
+  zh: 'zh-CN', zhcn: 'zh-CN', zhhans: 'zh-CN', 'zh-cn': 'zh-CN', 'zh-hans': 'zh-CN', 'zh-sg': 'zh-CN', 'zh-my': 'zh-CN',
+  zhtw: 'zh-TW', zhhant: 'zh-TW', 'zh-tw': 'zh-TW', 'zh-hant': 'zh-TW', 'zh-hk': 'zh-TW',
+  ko: 'ko-KR', kokr: 'ko-KR', 'ko-kr': 'ko-KR',
+  en: 'en-US', enus: 'en-US', 'en-us': 'en-US', engb: 'en-GB', 'en-gb': 'en-GB',
+}
+const LOCALE_LABELS = {
+  castilian: 'es-ES', castellano: 'es-ES', 'espanol espana': 'es-ES', 'español españa': 'es-ES', 'spanish spain': 'es-ES',
+  'latin spanish': 'es-419', 'latam spanish': 'es-419', 'spanish latin america': 'es-419', 'espanol latino': 'es-419', 'español latino': 'es-419',
+  japanese: 'ja-JP', japonés: 'ja-JP', japones: 'ja-JP',
+  chinese: 'zh-CN', chino: 'zh-CN', 'simplified chinese': 'zh-CN', 'traditional chinese': 'zh-TW',
+  korean: 'ko-KR', coreano: 'ko-KR',
+  english: 'en-US', inglés: 'en-US', ingles: 'en-US',
+}
+function localeKey(value) {
+  return String(value).trim().replace(/_/g, '-').replace(/[()]/g, '').replace(/\s+/g, ' ').toLowerCase()
+}
+function normalizeLocale(code) {
+  if (typeof code !== 'string') return ''
+  const raw = code.trim().replace(/_/g, '-')
+  if (!raw) return ''
+  const key = localeKey(raw)
+  if (LOCALE_ALIASES[key]) return LOCALE_ALIASES[key]
+  if (LOCALE_LABELS[key]) return LOCALE_LABELS[key]
+  const [lang, region] = raw.split('-')
+  return region ? `${lang.toLowerCase()}-${region.length === 2 ? region.toUpperCase() : region}` : lang.toLowerCase()
+}
+// Deduce el audio desde el sufijo del ID del episodio (GE…JAJP → ja-JP,
+// GE…ES419 → es-419, GE…ESES → es-ES, …). De RemBot.
+function localeFromId(id) {
+  const compact = String(id || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+  const suffixAliases = {
+    ES419: 'es-419', ESLA: 'es-419', ESES: 'es-ES',
+    JAJP: 'ja-JP', ZHCN: 'zh-CN', ZHHANS: 'zh-CN', ZHTW: 'zh-TW', ZHHANT: 'zh-TW', KOKR: 'ko-KR',
+  }
+  for (const [suffix, locale] of Object.entries(suffixAliases)) {
+    if (compact.endsWith(suffix)) return locale
+  }
+  const match = /^[A-Z]{2}\d+([A-Z]{2})([A-Z]{2}|\d{3})$/.exec(compact)
+  if (!match) return ''
+  // El sufijo genérico solo vale si da un idioma conocido (evita "xx-XX").
+  const candidate = normalizeLocale(`${match[1]}-${match[2]}`)
+  return KNOWN_LOCALES.has(candidate) ? candidate : ''
+}
+const KNOWN_LOCALES = new Set([
+  'ja-JP', 'en-US', 'en-GB', 'es-419', 'es-LA', 'es-ES', 'pt-BR', 'fr-FR',
+  'de-DE', 'it-IT', 'ru-RU', 'ar-SA', 'hi-IN', 'id-ID', 'ko-KR', 'ms-MY',
+  'th-TH', 'vi-VN', 'yue-HK', 'zh-CN', 'zh-TW',
+])
+// Versiones del episodio (episode_metadata.versions): cada doblaje con su GUID
+// y su audio. Sirve para detectar doblajes que llegan días después del estreno.
+function extractVersions(item, meta) {
+  const raw = [
+    ...(Array.isArray(item?.versions) ? item.versions : []),
+    ...(Array.isArray(meta.versions) ? meta.versions : []),
+  ]
+  const byGuid = new Map()
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const guid = typeof entry.guid === 'string' && entry.guid.trim()
+      ? entry.guid.trim()
+      : (typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : '')
+    const audioLocale = normalizeLocale(entry.audio_locale || entry.audioLocale || entry.audio_language || '')
+    if (!guid || !audioLocale || IGNORED_LOCALES.has(audioLocale)) continue
+    if (!byGuid.has(guid)) {
+      byGuid.set(guid, { guid, audioLocale, original: Boolean(entry.original) })
+    }
+  }
+  return [...byGuid.values()]
+}
+
+function formatCaption(ep, notification = null) {
   const audioFlag  = FLAG[ep.audioLocale] || '🌐'
   const localeName = LOCALE_NAME[ep.audioLocale] || ep.audioLocale || 'Desconocido'
   const epLine     = ep.epTitle ? `Episodio ${ep.epNum} - ${ep.epTitle}` : `Episodio ${ep.epNum}`
-  const lines = ['🆕 *New Episode*', '', `📺 *${ep.series}*`]
+  const lines = ['🆕 *New Episode*', '']
+  // Notificación de pistas nuevas (doblaje/subtítulo que llegó después):
+  // misma plantilla, con una línea que dice qué pista nueva llegó.
+  if (notification?.type === 'tracks') {
+    const changes = []
+    if (notification.addedAudioLocale) {
+      changes.push(`🔮 Audio: ${LOCALE_NAME[notification.addedAudioLocale] || notification.addedAudioLocale} ${FLAG[notification.addedAudioLocale] || '🌐'}`)
+    }
+    if (notification.addedSubLocales?.length) {
+      changes.push(`📄 Subtítulos: ${notification.addedSubLocales.map(c => `${SUB_LOCALE_NAME[c] || LOCALE_NAME[c] || c} ${FLAG[c] || '🌐'}`).join(', ')}`)
+    }
+    if (changes.length) lines.push('*🆕 Nuevas pistas disponibles*', ...changes, '')
+  }
+  lines.push(`📺 *${ep.series}*`)
   if (ep.seriesTitleEn && ep.seriesTitleEn.trim() && ep.seriesTitleEn.trim() !== ep.series.trim()) {
     lines.push(`📺 *${ep.seriesTitleEn.trim()}*`)
   }
@@ -857,8 +1003,11 @@ function getPageCount() {
 // consultar en cada revisión; si ninguna fuente resuelve, queda el título del browse.
 const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
 const TITLE_CACHE_TTL_MS = 30 * 24 * 60 * 60_000
+const TITLE_CACHE_NO_MATCH_TTL_MS = 6 * 60 * 60_000
+const TITLE_CACHE_MAX_ENTRIES = 1000
 let _titleCache = null
 let _titleLastCall = 0
+const _titleInFlight = new Map()
 
 function loadTitleCache() {
   if (_titleCache) return _titleCache
@@ -867,7 +1016,14 @@ function loadTitleCache() {
   return _titleCache
 }
 function saveTitleCache() {
-  try { writeJsonAtomic(TITLE_CACHE_PATH, _titleCache) } catch {}
+  try {
+    // Tope 1000 entradas: conservar las más recientes.
+    const entries = Object.entries(_titleCache)
+      .sort((a, b) => (a[1]?.savedAt || 0) - (b[1]?.savedAt || 0))
+      .slice(-TITLE_CACHE_MAX_ENTRIES)
+    _titleCache = Object.fromEntries(entries)
+    writeJsonAtomic(TITLE_CACHE_PATH, _titleCache)
+  } catch {}
 }
 function normalizeTitleKey(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
@@ -961,37 +1117,48 @@ async function getSeriesTitle(seriesName) {
   if (!key) return null
   const cache = loadTitleCache()
   const hit = cache[key]
-  if (hit && Date.now() - (hit.savedAt || 0) < TITLE_CACHE_TTL_MS) return hit
+  if (hit) {
+    // Acierto: 30 días. Sin coincidencia: solo 6 horas, para reintentarlo
+    // pronto en vez de dejar el anime sin romaji un mes entero.
+    const ttl = hit.romaji ? TITLE_CACHE_TTL_MS : TITLE_CACHE_NO_MATCH_TTL_MS
+    if (Date.now() - (hit.savedAt || 0) < ttl) return hit
+  }
   // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
   // enriqueció antes), no volver a consultar.
   for (const entry of Object.values(cache)) {
     if (entry?.romaji && normalizeTitleKey(entry.romaji) === key) return entry
   }
-  let result = null
-  let errored = false
-  try {
-    await paceTitleCall()
-    result = await getAnilistTitle(seriesName)
-  } catch (err) {
-    errored = true
-    console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
-  }
-  if (!result?.romaji) {
+  // Dedup: si otra llamada ya está buscando esta misma serie, esperar su resultado.
+  if (_titleInFlight.has(key)) return _titleInFlight.get(key)
+  const task = (async () => {
+    let result = null
+    let errored = false
     try {
       await paceTitleCall()
-      result = await getMalTitle(seriesName)
+      result = await getAnilistTitle(seriesName)
     } catch (err) {
       errored = true
-      console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
+      console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
     }
-  }
-  // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
-  // negativo: la próxima vez se reintenta en vez de quedar 30 días sin título.
-  if (!result?.romaji && errored) return null
-  const entry = { romaji: result?.romaji || null, english: result?.english || null, savedAt: Date.now() }
-  cache[key] = entry
-  saveTitleCache()
-  return entry
+    if (!result?.romaji) {
+      try {
+        await paceTitleCall()
+        result = await getMalTitle(seriesName)
+      } catch (err) {
+        errored = true
+        console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
+      }
+    }
+    // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
+    // negativo: la próxima vez se reintenta en vez de quedar 30 días sin título.
+    if (!result?.romaji && errored) return null
+    const entry = { romaji: result?.romaji || null, english: result?.english || null, savedAt: Date.now() }
+    cache[key] = entry
+    saveTitleCache()
+    return entry
+  })().finally(() => { _titleInFlight.delete(key) })
+  _titleInFlight.set(key, task)
+  return task
 }
 
 async function enrichWithMalTitles(episodes) {
@@ -1076,11 +1243,181 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
   return episodes
 }
 
+// Estado de pistas por episodio: audios, subtítulos y GUIDs de versión ya
+// conocidos. Sirve para avisar cuando un doblaje o subtítulo llega días
+// después del estreno (p. ej. el latino de un episodio ya visto).
+function loadTrackState() {
+  try {
+    const state = JSON.parse(readFileSync(TRACKS_PATH, 'utf-8'))
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return {}
+    return Object.fromEntries(Object.entries(state).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v)))
+  } catch { return {} }
+}
+function saveTrackState(state) {
+  try { writeJsonAtomic(TRACKS_PATH, Object.fromEntries(Object.entries(state).slice(-MAX_TRACKS))) } catch {}
+}
+function rememberEpisodeTracks(state, episode) {
+  const previous = state[episode.id] || {}
+  const audioLocales = [...new Set([
+    ...(Array.isArray(previous.audioLocales) ? previous.audioLocales : []),
+    ...(previous.audioLocale ? [previous.audioLocale] : []),
+    ...(episode.audioLocale ? [episode.audioLocale] : []),
+  ])]
+  const subLocales = [...new Set([...(Array.isArray(previous.subLocales) ? previous.subLocales : []), ...(episode.subLocales || [])])]
+  const versionGuids = [...new Set([
+    ...(Array.isArray(previous.versionGuids) ? previous.versionGuids : []),
+    ...((Array.isArray(episode.versions) ? episode.versions : []).map(v => v?.guid).filter(Boolean)),
+  ])]
+  delete state[episode.id]
+  state[episode.id] = {
+    audioLocale: episode.audioLocale || previous.audioLocale || '',
+    audioLocales,
+    subLocales,
+    versionGuids,
+  }
+}
+function getKnownAudioLocales(previous) {
+  return new Set([
+    ...(Array.isArray(previous?.audioLocales) ? previous.audioLocales : []),
+    ...(previous?.audioLocale ? [previous.audioLocale] : []),
+  ])
+}
+function backfillTrackField(state, episodeId, patch) {
+  const previous = state[episodeId] || {}
+  delete state[episodeId]
+  state[episodeId] = {
+    audioLocale: previous.audioLocale || '',
+    audioLocales: Array.isArray(previous.audioLocales)
+      ? previous.audioLocales
+      : (previous.audioLocale ? [previous.audioLocale] : []),
+    subLocales: Array.isArray(previous.subLocales) ? previous.subLocales : [],
+    ...(Array.isArray(previous.versionGuids) ? { versionGuids: previous.versionGuids } : {}),
+    ...patch,
+  }
+}
+const SPANISH_AUDIO_LOCALES = new Set(['es-419', 'es-ES'])
+// Episodio "virtual" para avisar de un doblaje nuevo: mismo episodio, pero
+// con el ID y el audio de la versión nueva, para que la caption salga con ese audio.
+function buildVersionEpisode(parent, version) {
+  const slugMatch = String(parent.link || '').match(/\/watch\/[^/]+\/(.+)$/)
+  const slug = slugMatch ? slugMatch[1] : ''
+  return {
+    ...parent,
+    id: version.guid,
+    audioLocale: version.audioLocale,
+    versions: [{ guid: version.guid, audioLocale: version.audioLocale, original: Boolean(version.original) }],
+    link: `https://www.crunchyroll.com/watch/${version.guid}${slug ? `/${slug}` : ''}`,
+  }
+}
+function numericEpNum(value) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+// Orden cronológico: más antiguo primero (por fecha de emisión y nº de episodio).
+function compareNotifications(left, right) {
+  const leftTime = left.episode.airTime || 0
+  const rightTime = right.episode.airTime || 0
+  if (leftTime > 0 && rightTime > 0 && leftTime !== rightTime) return leftTime - rightTime
+  if (left.episode.series === right.episode.series) {
+    const leftEp = numericEpNum(left.episode.epNum)
+    const rightEp = numericEpNum(right.episode.epNum)
+    if (leftEp !== null && rightEp !== null && leftEp !== rightEp) return leftEp - rightEp
+  }
+  // Empate: el índice mayor apareció más abajo (más antiguo) en el feed newest-first.
+  return (right.browseIndex ?? 0) - (left.browseIndex ?? 0)
+}
+// Detecta qué notificar en esta revisión: episodios nuevos, doblajes nuevos
+// (versiones) y pistas nuevas (audio/subtítulos) de episodios ya vistos.
+function detectNotifications(current, seen, tracks) {
+  const seenIds = new Set(seen)
+  const topLevelIds = new Set(current.map(ep => ep.id))
+  const emittedVersionGuids = new Set()
+  const notifications = []
+  let trackUpdates = 0
+  let versionUpdates = 0
+  let trackStateChanged = false
+
+  for (let browseIndex = 0; browseIndex < current.length; browseIndex++) {
+    const episode = current[browseIndex]
+    if (!seenIds.has(episode.id)) {
+      notifications.push({ type: 'episode', key: `ep:${episode.id}`, episode, browseIndex })
+      continue
+    }
+
+    const previous = tracks[episode.id]
+    if (!previous) {
+      // Pistas nuevas: registra lo actual sin avisar de forma retroactiva.
+      rememberEpisodeTracks(tracks, episode)
+      trackStateChanged = true
+      continue
+    }
+
+    // Doblaje nuevo agregado en episode_metadata.versions.
+    if (!Array.isArray(previous.versionGuids)) {
+      const initialGuids = [...new Set((Array.isArray(episode.versions) ? episode.versions : []).map(v => v?.guid).filter(Boolean))]
+      backfillTrackField(tracks, episode.id, { versionGuids: initialGuids })
+      trackStateChanged = true
+    } else if (Array.isArray(episode.versions) && episode.versions.length) {
+      const previousVersions = new Set(previous.versionGuids)
+      for (const ver of episode.versions) {
+        if (!ver.guid || ver.guid === episode.id || !ver.audioLocale || !ALLOWED_LOCALES.has(ver.audioLocale)) continue
+        if (seenIds.has(ver.guid) || previousVersions.has(ver.guid) || topLevelIds.has(ver.guid) || emittedVersionGuids.has(ver.guid)) continue
+        emittedVersionGuids.add(ver.guid)
+        notifications.push({
+          type: 'episode',
+          key: `ver:${episode.id}:${ver.guid}`,
+          episode: buildVersionEpisode(episode, ver),
+          parentId: episode.id,
+          versionGuid: ver.guid,
+          browseIndex,
+        })
+        versionUpdates++
+      }
+    }
+
+    const previousSubs = new Set(Array.isArray(previous.subLocales) ? previous.subLocales : [])
+    const newSubs = (episode.subLocales || []).filter(locale => !previousSubs.has(locale))
+    const isSpanishDub = SPANISH_AUDIO_LOCALES.has(episode.audioLocale)
+    const addedSubLocales = isSpanishDub ? [] : newSubs
+    const knownAudio = getKnownAudioLocales(previous)
+    const addedAudioLocale = episode.audioLocale && !knownAudio.has(episode.audioLocale) ? episode.audioLocale : ''
+
+    // En un doblaje en español, los subtítulos nuevos se fusionan en silencio:
+    // el aviso es el propio doblaje, no los subtítulos.
+    if (isSpanishDub && newSubs.length && !addedAudioLocale) {
+      backfillTrackField(tracks, episode.id, { subLocales: [...new Set([...previousSubs, ...newSubs])] })
+      trackStateChanged = true
+    }
+
+    if (addedSubLocales.length || addedAudioLocale) {
+      notifications.push({
+        type: 'tracks',
+        key: `trk:${episode.id}:${addedAudioLocale}:${[...addedSubLocales].sort().join(',')}`,
+        episode,
+        addedSubLocales,
+        addedAudioLocale,
+        browseIndex,
+      })
+      trackUpdates++
+    }
+  }
+
+  return {
+    notifications: notifications.sort(compareNotifications),
+    trackUpdates,
+    versionUpdates,
+    trackStateChanged,
+  }
+}
+
 async function fetchNewEpisodes() {
   let valid
   try {
     valid = await fetchBrowseEpisodes()
   } catch (err) {
+    // Un 429 se propaga para que el cron aplique backoff; otros errores
+    // simplemente dejan la revisión vacía hasta el siguiente ciclo.
+    if (err?.status === 429) throw err
     console.error(`[CR-Notify] API browse no disponible: ${err.message}`)
     return []
   }
@@ -1088,21 +1425,83 @@ async function fetchNewEpisodes() {
   if (!valid.length) return []
 
   const seen = loadSeen()
+  const tracks = loadTrackState()
 
   if (seen.length === 0) {
-    saveSeen(valid.map(i => i.id))
-    console.log(`[CR-Notify] Caché sembrado con ${valid.length} IDs.`)
+    // Siembra de más antiguo a más nuevo para que slice(-MAX_SEEN) nunca
+    // expulse los episodios más recientes.
+    const chronological = [...valid].reverse()
+    const seedIds = []
+    const baseline = {}
+    for (const ep of chronological) {
+      seedIds.push(ep.id)
+      for (const ver of ep.versions || []) {
+        if (ver?.guid && ver.audioLocale && ALLOWED_LOCALES.has(ver.audioLocale)) seedIds.push(ver.guid)
+      }
+      rememberEpisodeTracks(baseline, ep)
+    }
+    saveSeen(seedIds)
+    saveTrackState(baseline)
+    console.log(`[CR-Notify] Caché inicial sembrado con ${valid.length} episodios (${seedIds.length} IDs).`)
     return []
   }
 
-  const fresh = valid.filter(i => !seen.includes(i.id))
-  await enrichWithMalTitles(fresh)
-  return fresh
+  const { notifications, trackUpdates, versionUpdates, trackStateChanged } = detectNotifications(valid, seen, tracks)
+  if (trackStateChanged) saveTrackState(tracks)
+  _stats.lastNewCount = notifications.filter(n => n.type === 'episode').length
+  _stats.lastTrackCount = trackUpdates
+  console.log(`[CR-Notify] Revisión: ${valid.length} válidos | ${_stats.lastNewCount} episodios nuevos (${versionUpdates} por versión) | ${trackUpdates} actualización(es) de idioma | ${seen.length} registrados.`)
+  await enrichWithMalTitles(notifications.map(n => n.episode))
+  return notifications
 }
 
 function markSeen(id) {
+  if (!id) return
   const seen = loadSeen()
   if (!seen.includes(id)) saveSeen([...seen, id])
+}
+function markTracksSeen(episode) {
+  if (!episode?.id) return
+  const tracks = loadTrackState()
+  rememberEpisodeTracks(tracks, episode)
+  saveTrackState(tracks)
+}
+function markVersionGuidSeen(parentId, guid) {
+  const tracks = loadTrackState()
+  const prev = tracks[parentId] || {}
+  backfillTrackField(tracks, parentId, {
+    versionGuids: [...new Set([...(Array.isArray(prev.versionGuids) ? prev.versionGuids : []), guid])],
+  })
+  saveTrackState(tracks)
+}
+// Solo se marca visto cuando la notificación llegó a TODOS los destinos;
+// si no, el episodio queda sin marcar y el siguiente ciclo lo reintenta.
+function commitNotificationState(notification) {
+  markSeen(notification.episode.id)
+  if (notification.parentId && notification.versionGuid) {
+    markVersionGuidSeen(notification.parentId, notification.versionGuid)
+  }
+  if (notification.type === 'tracks') {
+    const tracks = loadTrackState()
+    const previous = tracks[notification.episode.id] || {}
+    const audioLocales = [...new Set([
+      ...(Array.isArray(previous.audioLocales) ? previous.audioLocales : []),
+      ...(previous.audioLocale ? [previous.audioLocale] : []),
+      ...(notification.addedAudioLocale ? [notification.addedAudioLocale] : []),
+    ])]
+    const subLocales = [...new Set([
+      ...(Array.isArray(previous.subLocales) ? previous.subLocales : []),
+      ...(notification.addedSubLocales || []),
+    ])]
+    backfillTrackField(tracks, notification.episode.id, {
+      audioLocale: notification.addedAudioLocale || previous.audioLocale || notification.episode.audioLocale || '',
+      audioLocales,
+      subLocales,
+    })
+    saveTrackState(tracks)
+    return
+  }
+  markTracksSeen(notification.episode)
 }
 
 async function getLatestEpisodes(limit = 10) {
@@ -1170,9 +1569,169 @@ let cronTimer = null
 let healthTimer = null
 let storedConn = null
 let cronRunning = false
+let cronGen = 0
+
+// Entregas pendientes: notificaciones que no llegaron a todos los destinos.
+// Se reintentan en los siguientes ciclos (solo a los JIDs que faltan) hasta
+// 5 intentos si alguien recibió, 24 intentos si nadie recibió, o 24 h de edad.
+function loadPending() {
+  try {
+    const raw = JSON.parse(readFileSync(PENDING_PATH, 'utf-8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const now = Date.now()
+    const entries = Object.entries(raw).filter(([, entry]) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+      const last = Number(entry.lastAttemptAt || entry.firstFailedAt || 0)
+      return !last || now - last < PENDING_MAX_AGE_MS
+    })
+    return Object.fromEntries(entries.slice(-MAX_PENDING_ENTRIES))
+  } catch { return {} }
+}
+function savePending(pending) {
+  try { writeJsonAtomic(PENDING_PATH, Object.fromEntries(Object.entries(pending).slice(-MAX_PENDING_ENTRIES))) } catch {}
+}
+
+// Una revisión completa (cron o manual): detecta novedades y las envía a
+// todos los destinos, reintentando los pendientes de ciclos anteriores.
+async function checkAndSend(conn, manual = false) {
+  const activeConn = getConn(conn)
+  if (cronRunning) {
+    if (manual) console.log('[CR-Notify] Revisión manual omitida: ya hay una revisión en curso.')
+    return { sent: 0, total: 0, skipped: 'running' }
+  }
+  if (!activeConn) {
+    if (manual) console.log('[CR-Notify] Revisión manual omitida: WhatsApp aún no está listo.')
+    return { sent: 0, total: 0, skipped: 'disconnected' }
+  }
+  const initialJids = loadCfg().targetJids || []
+  if (!initialJids.length) {
+    if (manual) console.log('[CR-Notify] Revisión manual omitida: no hay destinos configurados.')
+    return { sent: 0, total: 0, skipped: 'no_targets' }
+  }
+  console.log(`[CR-Notify] Revisión ${manual ? 'manual' : 'programada'} iniciada | Destinos: ${initialJids.length}`)
+  cronRunning = true
+  const cycleStartedAt = Date.now()
+  _stats.lastCheckAt = cycleStartedAt
+  try {
+    return await withGlobalLock(async () => {
+      const notifications = await fetchNewEpisodes()
+      const detectMs = Date.now() - cycleStartedAt
+      _stats.lastSuccessAt = Date.now()
+      _stats.lastError = null
+      _stats.lastErrorAt = 0
+      _stats.consecutiveErrors = 0
+      _stats.consecutiveRateLimits = 0
+
+      if (!notifications.length) {
+        _stats.lastCycleMs = detectMs
+        console.log(`[CR-Notify] Revisión sin novedades en ${detectMs}ms.`)
+        return { sent: 0, total: 0, skipped: null, detectMs, totalMs: detectMs }
+      }
+
+      const pending = loadPending()
+      let sent = 0
+      let partial = 0
+      for (let notifIndex = 0; notifIndex < notifications.length; notifIndex++) {
+        const notification = notifications[notifIndex]
+        const currentJids = loadCfg().targetJids || []
+        if (!currentJids.length) break
+
+        const ep = notification.episode
+        const caption = formatCaption(ep, notification)
+        const existingPending = pending[notification.key] || {
+          deliveredJids: [], attempts: 0, firstFailedAt: 0, lastAttemptAt: 0,
+        }
+        const deliveredSet = new Set(Array.isArray(existingPending.deliveredJids) ? existingPending.deliveredJids : [])
+        const remainingJids = currentJids.filter(jid => !deliveredSet.has(jid))
+        let sentNow = 0
+        for (let i = 0; i < remainingJids.length; i++) {
+          const jid = remainingJids[i]
+          try {
+            await sendItem(activeConn, jid, ep, null, caption)
+            deliveredSet.add(jid)
+            sentNow++
+            if (i < remainingJids.length - 1) {
+              pending[notification.key] = {
+                deliveredJids: [...deliveredSet],
+                attempts: existingPending.attempts || 0,
+                firstFailedAt: existingPending.firstFailedAt || Date.now(),
+                lastAttemptAt: Date.now(),
+              }
+              savePending(pending)
+              if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
+            }
+          } catch (err) {
+            console.error(`[CR-Notify] Error enviando ${ep.id} a ${jid}: ${err.message}`)
+          }
+        }
+
+        const failedJids = currentJids.filter(jid => !deliveredSet.has(jid))
+        if (failedJids.length === 0) {
+          commitNotificationState(notification)
+          if (pending[notification.key]) {
+            delete pending[notification.key]
+            savePending(pending)
+          }
+          sent++
+        } else {
+          const anyDelivered = currentJids.some(jid => deliveredSet.has(jid))
+          const attempts = (existingPending.attempts || 0) + 1
+          const maxAttempts = anyDelivered ? MAX_DELIVERY_ATTEMPTS : MAX_ALL_FAILED_ATTEMPTS
+          if (attempts >= maxAttempts) {
+            console.warn(`[CR-Notify] Descartando reintentos de ${ep.id} tras ${attempts} intentos; falló en: ${failedJids.join(', ')}`)
+            commitNotificationState(notification)
+            delete pending[notification.key]
+            savePending(pending)
+            if (anyDelivered) sent++
+          } else {
+            pending[notification.key] = {
+              deliveredJids: [...deliveredSet],
+              attempts,
+              firstFailedAt: existingPending.firstFailedAt || Date.now(),
+              lastAttemptAt: Date.now(),
+            }
+            savePending(pending)
+            partial++
+          }
+        }
+        if (SEND_DELAY_MS > 0 && notifIndex < notifications.length - 1) await delay(SEND_DELAY_MS)
+      }
+
+      const totalMs = Date.now() - cycleStartedAt
+      _stats.lastCycleMs = totalMs
+      console.log(`[CR-Notify] ${sent}/${notifications.length} notificación(es) completadas en ${totalMs}ms (detección: ${detectMs}ms)${partial ? ` (${partial} con reintento pendiente)` : ''}.`)
+      return { sent, total: notifications.length, partial, skipped: null, detectMs, totalMs }
+    })
+  } finally {
+    cronRunning = false
+  }
+}
 
 function stopCron() {
-  if (cronTimer) { clearInterval(cronTimer); cronTimer = null }
+  cronGen++
+  if (cronTimer) { clearTimeout(cronTimer); cronTimer = null }
+}
+
+function getCronIntervalMs() {
+  const cfg = loadCfg()
+  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || 1
+  const parsedMinutes = Number(rawMinutes)
+  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.max(1, Math.floor(parsedMinutes)) : 1
+  return minutes * 60_000
+}
+
+// Espera hasta el próximo ciclo: el intervalo menos lo que duró el ciclo,
+// 15 s si el socket estaba desconectado, y backoff exponencial ante 429
+// (60 s × 2^n, hasta 10 min).
+function nextCronWaitMs({ intervalMs, startedAt, skippedReason, rateLimited, consecutiveRateLimits }) {
+  let nextWaitMs = skippedReason === 'disconnected'
+    ? Math.min(intervalMs, 15_000)
+    : Math.max(1_000, intervalMs - (Date.now() - startedAt))
+  if (rateLimited) {
+    const backoffMs = Math.min(10 * 60_000, 60_000 * 2 ** Math.min((consecutiveRateLimits || 1) - 1, 3))
+    nextWaitMs = Math.max(nextWaitMs, backoffMs)
+  }
+  return nextWaitMs
 }
 
 function startHealthCheck() {
@@ -1204,6 +1763,7 @@ function startCron(conn) {
     global.crConn = conn
   }
   stopCron()
+  const gen = cronGen
 
   const cfg = loadCfg()
   if (cfg.cronDisabled) {
@@ -1211,51 +1771,45 @@ function startCron(conn) {
     return
   }
 
-  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || 1
-  const parsedMinutes = Number(rawMinutes)
-  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.max(1, Math.floor(parsedMinutes)) : 1
-
-  cronTimer = setInterval(async () => {
-    if (cronRunning) return
-    const activeConn = getConn()
-    if (!activeConn) return
-    const jids = loadCfg().targetJids || []
-    if (!jids.length) return
-
-    cronRunning = true
-    try {
-      await withGlobalLock(async () => {
-        const t0 = Date.now()
-        const items = await fetchNewEpisodes()
-        if (!items.length) return
-
-        for (const ep of items) {
-          const caption = formatCaption(ep)
-          let algunExito = false
-          for (const jid of jids) {
-            try {
-              await sendItem(activeConn, jid, ep, null, caption)
-              algunExito = true
-              if (SEND_JID_DELAY_MS > 0) await delay(SEND_JID_DELAY_MS)
-            } catch (err) {
-              console.error(`[CR-Notify] Error enviando a ${jid}: ${err.message}`)
-            }
-          }
-          if (algunExito) markSeen(ep.id)
-          if (SEND_DELAY_MS > 0) await delay(SEND_DELAY_MS)
-        }
-        console.log(`[CR-Notify] ${items.length} ep(s) → ${jids.length} grupo(s) en ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+  const intervalMs = getCronIntervalMs()
+  const schedule = (waitMs) => {
+    if (gen !== cronGen) return
+    const timer = setTimeout(async () => {
+      if (gen !== cronGen) return
+      const startedAt = Date.now()
+      let rateLimited = false
+      let skippedReason = null
+      try {
+        const result = await checkAndSend(getConn(), false)
+        skippedReason = result?.skipped || null
+      } catch (err) {
+        rateLimited = err?.status === 429 || /HTTP 429/.test(err?.message || '')
+        _stats.lastError = err.message
+        _stats.lastErrorAt = Date.now()
+        _stats.consecutiveErrors++
+        if (rateLimited) _stats.consecutiveRateLimits++
+        console.error('[CR-Notify] Cron:', err.message)
+      }
+      if (gen !== cronGen) return
+      const nextWaitMs = nextCronWaitMs({
+        intervalMs,
+        startedAt,
+        skippedReason,
+        rateLimited,
+        consecutiveRateLimits: _stats.consecutiveRateLimits,
       })
-    } catch (err) {
-      console.error('[CR-Notify] Cron:', err.message)
-    } finally {
-      cronRunning = false
-    }
-  }, minutes * 60_000)
-  cronTimer.unref?.()
+      if (rateLimited) {
+        console.warn(`[CR-Notify] Rate limit (429); pausando ${Math.round(nextWaitMs / 1000)}s antes de reintentar.`)
+      }
+      schedule(nextWaitMs)
+    }, waitMs)
+    cronTimer = timer
+    timer.unref?.()
+  }
+  schedule(intervalMs)
 
   const jids = cfg.targetJids || []
-  console.log(`[CR-Notify] Cron activo → cada ${minutes} min | ${jids.length} grupo(s) configurado(s)`)
+  console.log(`[CR-Notify] Cron activo → cada ${intervalMs / 60_000} min | ${jids.length} grupo(s) configurado(s)`)
 }
 
 let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
@@ -1342,6 +1896,14 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       ? cfg.targetJids.map((j, i) => `  ${i + 1}. \`${j}\``).join('\n')
       : '  _Ninguno — usa .crset_'
     const authRotated = _credCache.source !== 'fallback' ? `✅ ${_credCache.source}` : '✅ v3.81.0 integrada'
+    const lastOk = _stats.lastSuccessAt
+      ? `${new Date(_stats.lastSuccessAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })}${_stats.lastCycleMs ? ` (${_stats.lastCycleMs}ms)` : ''}`
+      : '—'
+    const lastErrorLine = _stats.lastError
+      ? `⚠️ Último error: *${_stats.lastError}* (${_stats.lastErrorAt ? new Date(_stats.lastErrorAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})\n`
+      : ''
+    const trackCount = Object.keys(loadTrackState()).length
+    const pendingCount = Object.keys(loadPending()).length
     return conn.sendMessage(m.chat, {
       text: `📊 *CR-Notify Status*\n\n` +
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
@@ -1349,7 +1911,11 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🔁 Refresh token: *${cfg.refreshToken ? 'Sí ✅' : 'No ❌'}*\n` +
             `⏱ Cron: cada *${mins} min*\n` +
             `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
+            `🕒 Última revisión OK: *${lastOk}*\n` +
+            lastErrorLine +
             `💾 IDs caché: *${seen.length}*\n` +
+            `🈯 Episodios con pistas: *${trackCount}/${MAX_TRACKS}*\n` +
+            `📨 Reintentos pendientes: *${pendingCount}*\n` +
             `🔐 Basic Auth (login): *${authRotated}*\n` +
             `🔐 Credenciales anón.: *${_credCache.source}* (exp ${_credCache.exp ? new Date(_credCache.exp).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})*\n` +
             `⚡ Delays: JID ${SEND_JID_DELAY_MS}ms / Ep ${SEND_DELAY_MS}ms\n` +
@@ -1475,16 +2041,61 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       } catch (authErr) {
         lines.push(`❌ Auth anónima: *FALLÓ* → ${authErr.message}`)
       }
+      try {
+        const eps = await fetchBrowseEpisodes(1)
+        lines.push(`📚 API Browse: *OK* (${eps.length} episodios aceptados)`)
+      } catch (browseErr) {
+        lines.push(`❌ API Browse: *FALLÓ* → ${browseErr.message}`)
+      }
     } catch (e) {
       lines.push(`❌ Error general: ${e.message}`)
     }
     return conn.sendMessage(m.chat, { text: `🩺 *CR-Notify Diagnóstico*\n\n${lines.join('\n')}` }, { quoted: m })
   }
+
+  if (command === 'crcheck') {
+    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
+    await conn.sendMessage(m.chat, { text: '🔍 Revisión manual en curso...' }, { quoted: m })
+    try {
+      const result = await checkAndSend(conn, true)
+      if (result.skipped === 'running') return conn.sendMessage(m.chat, { text: '⏳ Ya hay una revisión en curso. Intenta de nuevo en unos segundos.' }, { quoted: m })
+      if (result.skipped === 'disconnected') return conn.sendMessage(m.chat, { text: '⚠️ WhatsApp aún no está listo.' }, { quoted: m })
+      if (result.skipped === 'no_targets') return conn.sendMessage(m.chat, { text: '⚠️ No hay destinos configurados. Usa .crset en el grupo.' }, { quoted: m })
+      const timing = Number.isFinite(result.totalMs) ? ` (${result.totalMs}ms)` : ''
+      if (!result.total) return conn.sendMessage(m.chat, { text: `✅ Revisión completada${timing}: no hay episodios ni pistas nuevas.` }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: `✅ Revisión completada${timing}: *${result.sent}/${result.total}* notificación(es) enviadas${result.partial ? ` (${result.partial} en reintento pendiente)` : ''}.` }, { quoted: m })
+    } catch (err) {
+      return conn.sendMessage(m.chat, { text: `❌ Error en la revisión: ${err.message}` }, { quoted: m })
+    }
+  }
+
+  if (command === 'crinterval') {
+    if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
+    const raw = args[0]
+    const currentMins = process.env.CR_MINUTES || loadCfg().minutes || 1
+    if (raw === undefined) {
+      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <minutos>* (1-60)\nEj: *.crinterval 5*\n⏱ Intervalo actual: cada *${currentMins} min*` }, { quoted: m })
+    }
+    const value = String(raw).trim().toLowerCase()
+    const match = value.match(/^(\d+)(m)?$/)
+    const minutes = match ? Number(match[1]) : NaN
+    if (!match || !Number.isFinite(minutes) || minutes < 1 || minutes > 60) {
+      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 1 y 60 minutos.\nEj: *.crinterval 5*' }, { quoted: m })
+    }
+    const cfg = loadCfg()
+    cfg.minutes = minutes
+    saveCfg(cfg)
+    if (!cfg.cronDisabled) startCron(conn)
+    const envNote = process.env.CR_MINUTES
+      ? '\n⚠️ CR_MINUTES está fijado en el entorno; ese valor manda sobre este ajuste.'
+      : ''
+    return conn.sendMessage(m.chat, { text: `✅ Intervalo actualizado: cada *${minutes} min*.${minutes < 5 ? '\n⚠️ Intervalos cortos pueden activar límites (429) de Crunchyroll.' : ''}${envNote}` }, { quoted: m })
+  }
 }
 
-handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag']
+handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <min>']
 handler.tags    = ['anime']
-handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag)$/i
+handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag|crcheck|crinterval)$/i
 
 if (!IS_TEST_CONTEXT) {
   ;(async () => {
