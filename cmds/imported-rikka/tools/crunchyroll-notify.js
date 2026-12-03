@@ -1940,8 +1940,8 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       const queueRaw = readFileSync(join(TMP_DIR, 'crunchyroll-autodl.json'), 'utf-8')
       const queueData = JSON.parse(queueRaw)
       const queueCount = Array.isArray(queueData) ? queueData.length : 0
-      autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: ${queueCount})\n`
-    } catch { autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: 0)\n` }
+      autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: ${queueCount}, grupos: ${(cfg.autoDlJids || []).length})\n`
+    } catch { autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: 0, grupos: ${(cfg.autoDlJids || []).length})\n` }
     return conn.sendMessage(m.chat, {
       text: `📊 *CR-Notify Status*\n\n` +
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +

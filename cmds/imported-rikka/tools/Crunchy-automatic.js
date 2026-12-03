@@ -2,12 +2,14 @@
 //
 // Cuando crunchyroll-notify avisa un episodio nuevo (y el aviso llegó a todos
 // los grupos), este plugin lo encola, lo descarga con AniDL en segundo plano
-// (uno a la vez), envía el video a los mismos grupos del notifier con la
-// misma caption, y borra el archivo para no llenar el disco.
+// (uno a la vez), lo renombra con el romaji de AniList, lo envía a los grupos
+// donde se activó con la misma caption, y borra el archivo para no llenar
+// el disco.
 //
 // El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
-// Comandos (solo dueño): crdl (estado), crdl on/off (activar o pausar),
+// Comandos (solo dueño): crdl (estado), crdl on/off (activar o pausar en el
+// grupo actual — al activar, el grupo también empieza a recibir el notifier),
 // crdl clear (vaciar la cola).
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
 import { join, dirname, basename, extname } from 'path'
@@ -44,8 +46,9 @@ function loadCfg() {
   try {
     const cfg = JSON.parse(readFileSync(CFG_PATH, 'utf-8'))
     if (!Array.isArray(cfg.targetJids)) cfg.targetJids = cfg.targetJids ? [cfg.targetJids] : []
+    if (!Array.isArray(cfg.autoDlJids)) cfg.autoDlJids = []
     return cfg
-  } catch { return { targetJids: [] } }
+  } catch { return { targetJids: [], autoDlJids: [] } }
 }
 function saveCfg(cfg) {
   try {
@@ -88,6 +91,56 @@ function fmtBytes(bytes) {
   let unit = 'B'
   for (const u of units) { value /= 1024; unit = u; if (value < 1024) break }
   return `${value.toFixed(1)} ${unit}`
+}
+
+// Nombre del archivo enviado, con el romaji de AniList (ep.series):
+//   01 🇯🇵 Shingeki no Kyojin Sub Español -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 T2 🇯🇵 Shingeki no Kyojin Sub Español -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 T4 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 T3 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (1080p) [[𝗖𝗜𝗗]].mp4
+// Temporada solo si hay (T2, T3, T4…); la T1 no lleva marca.
+const AUTO_DL_AUDIO = {
+  'ja-JP': { flag: '🇯🇵', label: 'Sub Español' },
+  'es-419': { flag: '🇲🇽', label: 'Español Latino 🇲🇽' },
+  'es-ES': { flag: '🇪🇸', label: 'Español Castellano 🇪🇸' },
+}
+const AUTO_DL_AUDIO_FALLBACK = {
+  'en-US': { flag: '🇺🇸', label: 'Inglés 🇺🇸' },
+  'en-GB': { flag: '🇬🇧', label: 'Inglés 🇬🇧' },
+  'pt-BR': { flag: '🇧🇷', label: 'Portugués BR 🇧🇷' },
+  'pt-PT': { flag: '🇵🇹', label: 'Portugués 🇵🇹' },
+  'fr-FR': { flag: '🇫🇷', label: 'Francés 🇫🇷' },
+  'de-DE': { flag: '🇩🇪', label: 'Alemán 🇩🇪' },
+  'it-IT': { flag: '🇮🇹', label: 'Italiano 🇮🇹' },
+  'ru-RU': { flag: '🇷🇺', label: 'Ruso 🇷🇺' },
+  'zh-CN': { flag: '🇨🇳', label: 'Chino 🇨🇳' },
+  'ko-KR': { flag: '🇰🇷', label: 'Coreano 🇰🇷' },
+  'ar-SA': { flag: '🇸🇦', label: 'Árabe 🇸🇦' },
+  'id-ID': { flag: '🇮🇩', label: 'Indonesio 🇮🇩' },
+  'ms-MY': { flag: '🇲🇾', label: 'Malayo 🇲🇾' },
+  'th-TH': { flag: '🇹🇭', label: 'Tailandés 🇹🇭' },
+  'vi-VN': { flag: '🇻🇳', label: 'Vietnamita 🇻🇳' },
+  'hi-IN': { flag: '🇮🇳', label: 'Hindi 🇮🇳' },
+}
+
+function sanitizeFileNamePart(text) {
+  return String(text || '')
+    .replace(/:/g, ' - ')
+    .replace(/[\\/*?"<>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function buildAutoDlFileName(ep, ext = '.mp4') {
+  const num = String(ep?.epNum ?? 0).padStart(2, '0')
+  const season = Number(ep?.seasonNumber)
+  const seasonPart = Number.isFinite(season) && season > 1 ? ` T${season}` : ''
+  const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
+  const romaji = sanitizeFileNamePart(ep?.series || ep?.seriesTitleEn || 'Sin título')
+  const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
+  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (1080p) [[𝗖𝗜𝗗]]${cleanExt}`
 }
 
 function enqueueAutoDl(notification, caption) {
@@ -151,7 +204,8 @@ async function processAutoDlQueueOnce() {
   if (!queue.length) return { processed: false, reason: 'empty' }
   const conn = getAutoDlConn()
   if (!conn) return { processed: false, reason: 'disconnected' }
-  const targetJids = (loadCfg().targetJids || []).filter(Boolean)
+  // Solo los grupos donde se activó con `crdl on` reciben las descargas.
+  const targetJids = (loadCfg().autoDlJids || []).filter(Boolean)
   if (!targetJids.length) return { processed: false, reason: 'no_targets' }
 
   const item = queue[0]
@@ -196,15 +250,26 @@ async function processAutoDlQueueOnce() {
     const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
     let sentAny = false
     for (const filePath of result.videos) {
+      // Renombra con el romaji de AniList antes de enviar.
+      const newName = buildAutoDlFileName(ep, extname(filePath))
+      let renamedPath = join(dirname(filePath), newName)
+      if (renamedPath !== filePath) {
+        let n = 2
+        while (existsSync(renamedPath)) {
+          renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
+          n++
+        }
+        try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+      }
       let sendResult
       try {
-        sendResult = await sendVideoToTargets(conn, filePath, item.caption, targetJids, maxBytes)
+        sendResult = await sendVideoToTargets(conn, renamedPath, item.caption, targetJids, maxBytes)
       } catch (err) {
-        console.error(`[Crunchy-automatic] Error enviando ${filePath}: ${err.message}`)
+        console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
         sendResult = { sent: 0, skipped: false }
       }
       if (sendResult.sent > 0) sentAny = true
-      try { unlinkSync(filePath) } catch {}
+      try { unlinkSync(renamedPath) } catch {}
     }
 
     if (!sentAny) throw new Error('No se pudo enviar el video a ningún grupo.')
@@ -254,11 +319,28 @@ async function handler(m, { conn, command, args, isOwner }) {
   if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
 
   const sub = String(args[0] || '').trim().toLowerCase()
+  const isGroup = typeof m.chat === 'string' && m.chat.endsWith('@g.us')
   if (sub === 'on' || sub === 'off') {
     const cfg = loadCfg()
+    if (isGroup) {
+      // Activación por grupo: el grupo recibe las descargas y, al activar,
+      // también empieza a recibir el notifier (crset automático).
+      if (sub === 'on') {
+        if (!cfg.autoDlJids.includes(m.chat)) cfg.autoDlJids.push(m.chat)
+        if (!cfg.targetJids.includes(m.chat)) cfg.targetJids.push(m.chat)
+      } else {
+        cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== m.chat)
+      }
+      saveCfg(cfg)
+      return conn.sendMessage(m.chat, {
+        text: sub === 'on'
+          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\nEl grupo también empezó a recibir el notifier de Crunchyroll.`
+          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl notifier sigue activo en el grupo (usa *.crrem* para quitarlo).`,
+      }, { quoted: m })
+    }
     cfg.autoDl = sub === 'on'
     saveCfg(cfg)
-    return conn.sendMessage(m.chat, { text: `📥 Auto-descarga: *${cfg.autoDl ? 'ON ✅' : 'OFF ⏸️'}*` }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: `📥 Auto-descarga global: *${cfg.autoDl ? 'ON ✅' : 'OFF ⏸️'}*` }, { quoted: m })
   }
   if (sub === 'clear') {
     const queue = loadQueue()
@@ -274,17 +356,20 @@ async function handler(m, { conn, command, args, isOwner }) {
   const cfg = loadCfg()
   const queue = loadQueue()
   const current = runtime.current
+  const groupOn = isGroup ? (cfg.autoDlJids || []).includes(m.chat) : null
   const lines = [
     '📥 *Crunchy-automatic*',
     '',
-    `Estado: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}*`,
+    isGroup
+      ? `Este grupo: *${groupOn ? 'ON ✅' : 'OFF ⏸️'}*`
+      : `Estado global: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}*`,
     `Cola: *${queue.length}* episodio(s)`,
     current
       ? `Descargando: *${current.series || current.episodeId}* (${Math.round((Date.now() - current.startedAt) / 1000)}s${current.progress?.percent != null ? `, ${current.progress.percent}%` : ''})`
       : 'Descargando: _ninguno_',
     runtime.lastError ? `⚠️ Último error: ${runtime.lastError}` : '',
     '',
-    `Grupos destino: *${(cfg.targetJids || []).length}*`,
+    `Grupos con auto-descarga: *${(cfg.autoDlJids || []).length}*`,
   ].filter(Boolean)
   if (queue.length) {
     lines.push('', '⏳ En cola:')
@@ -301,7 +386,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
