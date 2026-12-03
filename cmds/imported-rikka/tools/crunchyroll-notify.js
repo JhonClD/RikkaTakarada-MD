@@ -805,27 +805,36 @@ async function fetchRssEpisodes() {
   return parseRssItems(xml)
 }
 
-const LOCALE_DISPLAY = {
+const AUDIO_LOCALE_DISPLAY = {
   'ja-JP':['Japonés','🇯🇵'],'en-US':['Inglés','🇺🇸'],'es-419':['Español Latino','🇲🇽'],'es-LA':['Español Latino','🇲🇽'],
-  'es-ES':['Español España','🇪🇸'],'pt-BR':['Portugués BR','🇧🇷'],'pt-PT':['Portugués Portugal','🇵🇹'],
+  'es-ES':['Castellano','🇪🇸'],'pt-BR':['Portugués BR','🇧🇷'],'pt-PT':['Portugués Portugal','🇵🇹'],
   'fr-FR':['Francés','🇫🇷'],'de-DE':['Alemán','🇩🇪'],'it-IT':['Italiano','🇮🇹'],'ru-RU':['Ruso','🇷🇺'],
   'ar-SA':['Árabe','🇸🇦'],'id-ID':['Indonesio','🇮🇩'],'ms-MY':['Malayo','🇲🇾'],'th-TH':['Tailandés','🇹🇭'],
   'vi-VN':['Vietnamita','🇻🇳'],'zh-HK':['Cantonés','🇭🇰'],'zh-TW':['Chino tradicional','🇹🇼'],
   'zh-CN':['Chino simplificado','🇨🇳'],'ko-KR':['Coreano','🇰🇷'],'hi-IN':['Hindi','🇮🇳'],
 }
+const SUBTITLE_LOCALE_DISPLAY = {
+  ...AUDIO_LOCALE_DISPLAY,
+  'es-419':['Español Latino','🇲🇽'],'es-LA':['Español Latino','🇲🇽'],'es-ES':['Español Castellano','🇪🇸'],
+}
 const ROMAJI_SERIES_TITLES = {
   GT00385792: 'Jyu-Oh Mujin Dandivine',
 }
+const SPANISH_AUDIO_LOCALES = new Set(['es-419','es-LA','es-ES'])
+const SPANISH_SUBTITLE_LOCALES = new Set(['es-419','es-LA','es-ES'])
 const ALLOWED_LOCALES = new Set(['ja-JP','es-419','es-LA','es-ES'])
 
 function formatCaption(ep) {
   const englishTitle = ep.series || 'Anime Desconocido'
   const romajiTitle = ROMAJI_SERIES_TITLES[ep.seriesId] || englishTitle
-  const [audioName, audioFlag] = LOCALE_DISPLAY[ep.audioLocale] || [ep.audioLocale || 'Desconocido', '🌐']
+  const [audioName, audioFlag] = AUDIO_LOCALE_DISPLAY[ep.audioLocale] || [ep.audioLocale || 'Desconocido', '🌐']
   const episodeLine = `🎬 Episodio ${ep.epNum}${ep.epTitle ? ` - ${ep.epTitle}` : ''}`
   const season = ep.seasonNumber || ep.seasonTitle || 'No disponible'
-  const subtitles = [...new Set((ep.subtitleLocales || []).map(locale => {
-    const [name, flag] = LOCALE_DISPLAY[locale] || [locale, '🌐']
+  const availableSubtitleLocales = (ep.subtitleLocales || []).filter(locale =>
+    !SPANISH_AUDIO_LOCALES.has(ep.audioLocale) || SPANISH_SUBTITLE_LOCALES.has(locale)
+  )
+  const subtitles = [...new Set(availableSubtitleLocales.map(locale => {
+    const [name, flag] = SUBTITLE_LOCALE_DISPLAY[locale] || [locale, '🌐']
     return `${name} ${flag}`
   }))]
   const subtitleLine = subtitles.length ? subtitles.join(', ') : 'No disponible'
