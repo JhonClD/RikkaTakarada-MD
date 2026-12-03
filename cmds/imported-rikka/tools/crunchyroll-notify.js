@@ -826,6 +826,7 @@ function normalizeEpisode(p) {
     seriesId: p.series_id || meta.series_id || '',
     seasonId: p.season_id || meta.season_id || '',
     seasonNumber: Number.isFinite(seasonNumber) ? seasonNumber : null,
+    seasonTitle: seasonTitle || '',
     description: String(p.description || meta.description || '').trim(),
     subLocales,
     epTitle: p.title || '',

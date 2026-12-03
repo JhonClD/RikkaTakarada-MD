@@ -127,18 +127,108 @@ const AUTO_DL_AUDIO_FALLBACK = {
 
 function sanitizeFileNamePart(text) {
   return String(text || '')
-    .replace(/:/g, ' - ')
-    .replace(/[\\/*?"<>|]/g, '')
+    .replace(/[:\\/]/g, ' - ')
+    .replace(/[*?"<>|]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
+// Temporadas en cualquier forma: número (season_number de la API),
+// "Season 2", "2nd Season", "Temporada 3", "Segunda Temporada",
+// "T2"/"S2", romanos ("III", "XV") o "Part 2" — todo resuelto a T<n>.
+const ROMAN_RE = /^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/
+const ROMAN_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
+function romanToInt(roman) {
+  const upper = String(roman || '').toUpperCase()
+  if (!upper || !ROMAN_RE.test(upper)) return null
+  let total = 0
+  for (let i = 0; i < upper.length; i++) {
+    const value = ROMAN_VALUES[upper[i]]
+    const next = ROMAN_VALUES[upper[i + 1]] || 0
+    total += value < next ? -value : value
+  }
+  return total > 0 && total <= 30 ? total : null
+}
+
+const WORD_NUMBERS_EN = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 }
+const WORD_ORDINALS_EN = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10 }
+const WORD_ORDINALS_ES = { primera: 1, segunda: 2, tercera: 3, cuarta: 4, quinta: 5, sexta: 6, séptima: 7, octava: 8, novena: 9, décima: 10 }
+
+function cleanSeasonText(text, match) {
+  let out = String(text || '')
+  if (match?.index !== undefined && match[0]) {
+    out = out.slice(0, match.index) + out.slice(match.index + match[0].length)
+  }
+  return out
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\s+[-–—,]\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Detecta la temporada escrita en un texto. Devuelve { number, cleaned }
+// (cleaned = el texto sin la frase de temporada) o null si no hay nada.
+function parseSeasonText(text) {
+  const raw = String(text || '')
+  if (!raw.trim()) return null
+  const patterns = [
+    // "Season 2" / "Temporada 3" / "Season Two" / "Temporada Dos"
+    { re: /\b(?:Season|Temporada)\s+(\d{1,2})\b/i, number: (m) => Number(m[1]) },
+    { re: /\b(?:Season|Temporada)\s+(One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten)\b/i, number: (m) => WORD_NUMBERS_EN[m[1].toLowerCase()] },
+    // "2nd Season" / "3rd Season"
+    { re: /\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b/i, number: (m) => Number(m[1]) },
+    // "Second Season" / "Third Season"
+    { re: /\b(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth)\s+Season\b/i, number: (m) => WORD_ORDINALS_EN[m[1].toLowerCase()] },
+    // "2ª Temporada" / "Segunda Temporada"
+    { re: /\b(\d{1,2})[ªº]?\s+Temporada\b/i, number: (m) => Number(m[1]) },
+    { re: /\b(Primera|Segunda|Tercera|Cuarta|Quinta|Sexta|Séptima|Octava|Novena|Décima)\s+Temporada\b/i, number: (m) => WORD_ORDINALS_ES[m[1].toLowerCase()] },
+    // "Season III" / "Temporada XV"
+    { re: /\b(?:Season|Temporada)\s+([IVXLCDM]+)\b/i, number: (m) => romanToInt(m[1]) },
+    // "T2" / "S2" / "R2" / "T 2"
+    { re: /\b([TSR])\s?(\d{1,2})\b/i, number: (m) => Number(m[2]) },
+    // Romano suelto al final del título: "DanMachi III", "Symphogear XV"
+    { re: /\s+([IVXLCDM]+)\s*$/i, number: (m) => { const v = romanToInt(m[1]); return v !== null && v >= 2 ? v : null } },
+    // Último recurso: "Part 2" / "Cour 2" / "Parte 2"
+    { re: /\b(?:Part|Cour|Parte)\s+(\d{1,2})\b/i, number: (m) => Number(m[1]) },
+  ]
+  for (const { re, number } of patterns) {
+    const match = raw.match(re)
+    if (!match) continue
+    const value = number(match)
+    if (!Number.isFinite(value) || value < 1 || value > 30) continue
+    return { number: value, cleaned: cleanSeasonText(raw, match) }
+  }
+  return null
+}
+
+// Resuelve la temporada de un episodio y limpia el romaji.
+// Prioridad: season_number de la API, luego el texto del season_title,
+// el romaji y el título en inglés. La T solo se pone si es mayor que 1.
+function resolveSeason(ep) {
+  const romaji = String(ep?.series || ep?.seriesTitleEn || 'Sin título')
+  const num = Number(ep?.seasonNumber)
+  let number = Number.isFinite(num) && num > 0 ? num : null
+  let cleaned = romaji
+  const inRomaji = parseSeasonText(romaji)
+  if (inRomaji) {
+    cleaned = inRomaji.cleaned
+    if (number === null) number = inRomaji.number
+  }
+  if (number === null) {
+    for (const text of [ep?.seasonTitle, ep?.seriesTitleEn]) {
+      const found = text ? parseSeasonText(String(text)) : null
+      if (found) { number = found.number; break }
+    }
+  }
+  return { number, title: sanitizeFileNamePart(cleaned) || 'Sin título' }
+}
+
 function buildAutoDlFileName(ep, ext = '.mp4') {
   const num = String(ep?.epNum ?? 0).padStart(2, '0')
-  const season = Number(ep?.seasonNumber)
-  const seasonPart = Number.isFinite(season) && season > 1 ? ` T${season}` : ''
+  const { number: season, title: romaji } = resolveSeason(ep)
+  const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
-  const romaji = sanitizeFileNamePart(ep?.series || ep?.seriesTitleEn || 'Sin título')
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
   return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (1080p) [[𝗖𝗜𝗗]]${cleanExt}`
 }
@@ -386,7 +476,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
