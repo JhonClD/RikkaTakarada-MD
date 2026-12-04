@@ -329,8 +329,8 @@ async function fetchCoverBytes(url) {
   }
 }
 async function getCoverImage(ep) {
-  // AniList primero (el póster); Crunchyroll como respaldo.
-  for (const url of [ep?.coverImage, ep?.image]) {
+  // Crunchyroll primero (la imagen del episodio); AniList como respaldo.
+  for (const url of [ep?.image, ep?.coverImage]) {
     const clean = String(url || '').trim()
     if (!clean) continue
     const bytes = await fetchCoverBytes(clean)
