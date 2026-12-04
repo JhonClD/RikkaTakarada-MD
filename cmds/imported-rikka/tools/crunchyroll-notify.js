@@ -1188,7 +1188,10 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
   const hit = cache[key]
   // Entradas viejas (sin `cover`) se re-consultan una vez para traer la portada.
   const hasCover = (e) => e && 'cover' in e
-  if (hit && hasCover(hit)) {
+  // La URL en /cover/medium/ es el campo `large` de AniList (menor calidad);
+  // esas entradas se re-consultan para traer la `extraLarge` (/cover/large/).
+  const isLargeFieldCover = (e) => typeof e?.cover === 'string' && e.cover.includes('/cover/medium/')
+  if (hit && hasCover(hit) && !isLargeFieldCover(hit)) {
     // Acierto: 30 días. Sin coincidencia: solo 6 horas, para reintentarlo
     // pronto en vez de dejar el anime sin romaji un mes entero.
     const ttl = hit.romaji ? TITLE_CACHE_TTL_MS : TITLE_CACHE_NO_MATCH_TTL_MS
@@ -1198,7 +1201,7 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
   // enriqueció antes), no volver a consultar. Se compara con la clave base
   // (sin el sufijo de temporada): el romaji mismo ya trae la temporada.
   for (const entry of Object.values(cache)) {
-    if (entry?.romaji && hasCover(entry) && normalizeTitleKey(entry.romaji) === baseKey) return entry
+    if (entry?.romaji && hasCover(entry) && !isLargeFieldCover(entry) && normalizeTitleKey(entry.romaji) === baseKey) return entry
   }
   // Dedup: si otra llamada ya está buscando esta misma serie, esperar su resultado.
   if (_titleInFlight.has(key)) return _titleInFlight.get(key)
