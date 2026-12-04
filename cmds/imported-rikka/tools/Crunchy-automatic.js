@@ -329,11 +329,14 @@ async function fetchCoverBytes(url) {
   }
 }
 async function getCoverImage(ep) {
-  // Solo AniList (el póster). Sin portada de AniList, el video llega sin
-  // imagen aparte (antes caía a la imagen del episodio de Crunchyroll).
-  const clean = String(ep?.coverImage || '').trim()
-  if (!clean) return null
-  return fetchCoverBytes(clean)
+  // AniList primero (el póster); Crunchyroll como respaldo.
+  for (const url of [ep?.coverImage, ep?.image]) {
+    const clean = String(url || '').trim()
+    if (!clean) continue
+    const bytes = await fetchCoverBytes(clean)
+    if (bytes) return bytes
+  }
+  return null
 }
 
 async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes, coverImage = null, videoThumbnail = null) {
