@@ -1091,7 +1091,7 @@ async function getAnilistTitle(seriesName) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
     body: JSON.stringify({
-      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large extraLarge } } } }',
+      query: 'query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { title { romaji english native } synonyms coverImage { large } } } }',
       variables: { search: query },
     }),
     signal: AbortSignal.timeout(15_000),
@@ -1117,7 +1117,7 @@ async function getAnilistTitle(seriesName) {
   return {
     romaji: String(t.romaji || '').trim() || null,
     english: String(t.english || '').trim() || null,
-    cover: String(best.coverImage?.extraLarge || best.coverImage?.large || '').trim() || null,
+    cover: String(best.coverImage?.large || '').trim() || null,
   }
 }
 
@@ -1151,7 +1151,10 @@ async function getSeriesTitle(seriesName) {
   const hit = cache[key]
   // Entradas viejas (sin `cover`) se re-consultan una vez para traer la portada.
   const hasCover = (e) => e && 'cover' in e
-  if (hit && hasCover(hit)) {
+  // AniList extraLarge vive en /cover/large/ del CDN; las entradas guardadas
+  // con esa URL se re-consultan para traer la `large` en su lugar.
+  const isExtraLargeCover = (e) => typeof e?.cover === 'string' && e.cover.includes('/cover/large/')
+  if (hit && hasCover(hit) && !isExtraLargeCover(hit)) {
     // Acierto: 30 días. Sin coincidencia: solo 6 horas, para reintentarlo
     // pronto en vez de dejar el anime sin romaji un mes entero.
     const ttl = hit.romaji ? TITLE_CACHE_TTL_MS : TITLE_CACHE_NO_MATCH_TTL_MS
@@ -1160,7 +1163,7 @@ async function getSeriesTitle(seriesName) {
   // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
   // enriqueció antes), no volver a consultar.
   for (const entry of Object.values(cache)) {
-    if (entry?.romaji && hasCover(entry) && normalizeTitleKey(entry.romaji) === key) return entry
+    if (entry?.romaji && hasCover(entry) && !isExtraLargeCover(entry) && normalizeTitleKey(entry.romaji) === key) return entry
   }
   // Dedup: si otra llamada ya está buscando esta misma serie, esperar su resultado.
   if (_titleInFlight.has(key)) return _titleInFlight.get(key)
