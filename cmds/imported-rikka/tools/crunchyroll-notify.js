@@ -1062,9 +1062,33 @@ function titleSimilarity(a, b) {
 }
 function seasonOfTitle(s) {
   const m = String(s || '').match(/\b(?:season|temporada)\s*(\d+)\b|(\d+)(?:st|nd|rd|th)\s+season\b|\bs\s*(\d+)\b/i)
+  if (m) {
+    const n = Number(m[1] || m[2] || m[3])
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return seasonFromRoman(s)
+}
+const ROMAN_NUMERAL_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
+function romanToInt(roman) {
+  const s = String(roman || '').toUpperCase()
+  if (!/^[IVXLCDM]+$/.test(s)) return null
+  let total = 0, prev = 0
+  for (let i = s.length - 1; i >= 0; i--) {
+    const v = ROMAN_NUMERAL_VALUES[s[i]]
+    if (v < prev) total -= v
+    else { total += v; prev = v }
+  }
+  return total > 0 ? total : null
+}
+// Temporada en números romanos: "Season II", "II Season" o un romano al
+// final del título ("DanMachi III"). Una "I" suelta al final no es temporada
+// ("Fate/stay night I" queda intacto).
+function seasonFromRoman(s) {
+  const str = String(s || '')
+  const m = str.match(/\bseason\s+([ivxlcdm]+)\b/i) || str.match(/\b([ivxlcdm]+)\s+season\b/i) || str.match(/\b([ivxlcdm]+)$/i)
   if (!m) return null
-  const n = Number(m[1] || m[2] || m[3])
-  return Number.isFinite(n) && n > 0 ? n : null
+  const n = romanToInt(m[1])
+  return n !== null && n > 1 ? n : null
 }
 // Espaciado entre inicios de consultas de títulos (350 ms ≈ 3/s, el límite
 // de Jikan), serializado con una cadena de promesas para que varios
@@ -1084,9 +1108,11 @@ function cleanTitleQuery(seriesName) {
   return String(seriesName).replace(/\s*\b(season|temporada)\s*\d+\b.*$/i, '').trim() || seriesName
 }
 
-async function getAnilistTitle(seriesName) {
+async function getAnilistTitle(seriesName, seasonHint = null) {
   const query = cleanTitleQuery(seriesName)
-  const wantedSeason = seasonOfTitle(seriesName)
+  // La temporada sale del título ("Season 2", "II") o del número que trae el
+  // episodio de la API de Crunchyroll, cuando el título no la trae.
+  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
   const res = await fetch('https://graphql.anilist.co', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
@@ -1121,8 +1147,9 @@ async function getAnilistTitle(seriesName) {
   }
 }
 
-async function getMalTitle(seriesName) {
+async function getMalTitle(seriesName, seasonHint = null) {
   const query = cleanTitleQuery(seriesName)
+  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
   const res = await fetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=5&order_by=members&sort=desc`, {
     headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
     signal: AbortSignal.timeout(15_000),
@@ -1130,13 +1157,19 @@ async function getMalTitle(seriesName) {
   if (!res.ok) throw new Error(`Jikan HTTP ${res.status}`)
   const json = await res.json()
   const list = Array.isArray(json?.data) ? json.data : []
-  let best = null, bestScore = 0
+  let best = null, bestScore = -Infinity, bestDice = 0
   for (const item of list) {
     const candidates = [item?.title, item?.title_english, ...(Array.isArray(item?.title_synonyms) ? item.title_synonyms : [])]
-    const score = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
-    if (score > bestScore) { bestScore = score; best = item }
+    const dice = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
+    let score = dice
+    if (wantedSeason !== null) {
+      const candSeason = candidates.map(seasonOfTitle).find(n => n !== null) ?? null
+      if (candSeason === wantedSeason) score += 0.35
+      else if (candSeason !== null) score -= 0.5
+    }
+    if (score > bestScore) { bestScore = score; bestDice = dice; best = item }
   }
-  if (!best || bestScore < 0.34) return null
+  if (!best || bestDice < 0.34) return null
   return {
     romaji: String(best.title || '').trim() || null,
     english: String(best.title_english || '').trim() || null,
@@ -1144,9 +1177,13 @@ async function getMalTitle(seriesName) {
   }
 }
 
-async function getSeriesTitle(seriesName) {
-  const key = normalizeTitleKey(seriesName)
-  if (!key) return null
+async function getSeriesTitle(seriesName, seasonNumber = null) {
+  const baseKey = normalizeTitleKey(seriesName)
+  if (!baseKey) return null
+  const seasonHint = Number(seasonNumber) > 0 ? Number(seasonNumber) : null
+  // La temporada va en la clave: S1 y S2 del mismo título no comparten entrada
+  // (sin esto, un episodio S2 reutilizaba la portada de S1 cacheada).
+  const key = baseKey + (seasonHint && seasonHint > 1 ? `::s${seasonHint}` : '')
   const cache = loadTitleCache()
   const hit = cache[key]
   // Entradas viejas (sin `cover`) se re-consultan una vez para traer la portada.
@@ -1161,9 +1198,10 @@ async function getSeriesTitle(seriesName) {
     if (Date.now() - (hit.savedAt || 0) < ttl) return hit
   }
   // Si el nombre ya ES el romaji guardado de otra entrada (el episodio ya se
-  // enriqueció antes), no volver a consultar.
+  // enriqueció antes), no volver a consultar. Se compara con la clave base
+  // (sin el sufijo de temporada): el romaji mismo ya trae la temporada.
   for (const entry of Object.values(cache)) {
-    if (entry?.romaji && hasCover(entry) && !isExtraLargeCover(entry) && normalizeTitleKey(entry.romaji) === key) return entry
+    if (entry?.romaji && hasCover(entry) && !isExtraLargeCover(entry) && normalizeTitleKey(entry.romaji) === baseKey) return entry
   }
   // Dedup: si otra llamada ya está buscando esta misma serie, esperar su resultado.
   if (_titleInFlight.has(key)) return _titleInFlight.get(key)
@@ -1172,7 +1210,7 @@ async function getSeriesTitle(seriesName) {
     let errored = false
     try {
       await paceTitleCall()
-      result = await getAnilistTitle(seriesName)
+      result = await getAnilistTitle(seriesName, seasonHint)
     } catch (err) {
       errored = true
       console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
@@ -1180,7 +1218,7 @@ async function getSeriesTitle(seriesName) {
     if (!result?.romaji) {
       try {
         await paceTitleCall()
-        result = await getMalTitle(seriesName)
+        result = await getMalTitle(seriesName, seasonHint)
       } catch (err) {
         errored = true
         console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
@@ -1206,7 +1244,7 @@ async function enrichWithMalTitles(episodes) {
     while (next < episodes.length) {
       const ep = episodes[next++]
       try {
-        const t = await getSeriesTitle(ep.series)
+        const t = await getSeriesTitle(ep.series, ep.seasonNumber)
         if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
         if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
         // Portada de AniList (la usa Crunchy-automatic para el thumbnail del video).
@@ -2179,4 +2217,4 @@ if (!IS_TEST_CONTEXT) {
 }
 
 export default handler
-export { getLatestEpisodes }
+export { getLatestEpisodes, getSeriesTitle, seasonOfTitle }
