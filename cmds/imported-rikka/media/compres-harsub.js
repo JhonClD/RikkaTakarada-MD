@@ -1,15 +1,26 @@
 import fs from 'fs';
 import path from 'path';
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import { pipeline } from 'stream/promises';
 import { compressDw4 } from '../../../src/rikka-support/libraries/dw4-compress.js';
 
 // ─── Config global ───────────────────────────────────────────────────────────
-const TEMP_DIR          = './temp';
-const FFMPEG_TIMEOUT_MS = 20 * 60 * 1000; // ✅ mata procesos colgados a los 20 min
-const RES_MIN           = 144;
-const RES_MAX           = 2160;
-const activeChats       = new Set(); // ✅ evita que un mismo chat sature con varios jobs a la vez
+const TEMP_DIR            = './temp';
+const FFMPEG_TIMEOUT_MS   = 20 * 60 * 1000;
+const FFPROBE_TIMEOUT_MS  = 25 * 1000;
+const ORPHAN_MAX_AGE_MS   = 2 * 60 * 60 * 1000;
+const RES_MIN             = 144;
+const RES_MAX             = 2160;
+const MIN_TARGET_MB       = 1;
+const MAX_TARGET_MB       = 2000;
+const MAX_LOCAL_PROBE_MB  = 50;
+const MAX_STICKER_BYTES   = 25 * 1024 * 1024;
+const MAX_CONCURRENT_JOBS = Math.max(1, parseInt(process.env.VIDEO_MAX_JOBS || '2', 10) || 2);
+
+const activeChats = new Set();
+let activeJobs = 0;
+let lastSweepAt = 0;
+
 const MESSAGE_WRAPPERS = new Set([
     'associatedChildMessage', 'botForwardedMessage', 'botInvokeMessage', 'botPlatformRegistrationSuccessMessage',
     'botTaskMessage', 'documentWithCaptionMessage', 'editedMessage', 'ephemeralMessage', 'eventCoverImage',
@@ -19,6 +30,83 @@ const MESSAGE_WRAPPERS = new Set([
     'pollCreationOptionImageMessage', 'questionMessage', 'questionReplyMessage', 'spoilerMessage', 'statusAddYours',
     'statusMentionMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'
 ]);
+
+const MEDIA_KEYS = ['documentMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'imageMessage'];
+const DOC_FLAGS = new Set(['doc', 'documento']);
+const BITMAP_SUB_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub']);
+const MP4_COPY_AUDIO_CODECS = new Set(['aac', 'mp3']);
+const VIDEO_EXT_RE = /\.(mp4|mkv|avi|mov|webm|flv|wmv|m4v|ts|mts|m2ts|3gp|3g2|mpg|mpeg|ogv|vob|divx|rmvb|rm|asf|f4v)$/i;
+const MEDIA_EXT_RE = /\.(mp4|mkv|avi|mov|webm|flv|wmv|m4v|ts|mts|m2ts|3gp|3g2|mpg|mpeg|ogv|vob|divx|rmvb|rm|asf|f4v|mp3|m4a|aac|ogg|opus|wav|flac|webp)$/i;
+
+const PRESET = {
+    dw3: { crf: 25, audioKbps: 80, preset: 'faster' },
+    dw2: { crf: 24, audioKbps: 128, preset: 'faster' },
+    mi:  { audioKbps: 96, preset: 'fast' }
+};
+
+const FLAGS = {
+    'spa': '🇲🇽', 'es': '🇲🇽', 'es-es': '🇪🇸', 'es-mx': '🇲🇽', 'lat': '🌎', 'es-419': '🌎',
+    'eng': '🇺🇸', 'en': '🇺🇸', 'en-us': '🇺🇸', 'en-gb': '🇬🇧', 'jpn': '🇯🇵', 'ja': '🇯🇵', 'ja-jp': '🇯🇵',
+    'por': '🇧🇷', 'pt': '🇧🇷', 'pt-br': '🇧🇷', 'pt-pt': '🇵🇹', 'ara': '🇸🇦', 'ar': '🇸🇦',
+    'fre': '🇫🇷', 'fra': '🇫🇷', 'fr': '🇫🇷', 'ger': '🇩🇪', 'deu': '🇩🇪', 'de': '🇩🇪',
+    'ita': '🇮🇹', 'it': '🇮🇹', 'rus': '🇷🇺', 'ru': '🇷🇺', 'chi': '🇨🇳', 'zho': '🇨🇳',
+    'cmn': '🇨🇳', 'zh': '🇨🇳', 'zh-cn': '🇨🇳', 'zh-tw': '🇹🇼', 'kor': '🇰🇷', 'ko': '🇰🇷', 'ko-kr': '🇰🇷',
+    'dut': '🇳🇱', 'nld': '🇳🇱', 'nl': '🇳🇱', 'pol': '🇵🇱', 'pl': '🇵🇱', 'tur': '🇹🇷', 'tr': '🇹🇷',
+    'cze': '🇨🇿', 'ces': '🇨🇿', 'cs': '🇨🇿', 'hun': '🇭🇺', 'hu': '🇭🇺', 'rum': '🇷🇴', 'ron': '🇷🇴', 'ro': '🇷🇴',
+    'swe': '🇸🇪', 'sv': '🇸🇪', 'nor': '🇳🇴', 'nob': '🇳🇴', 'nb': '🇳🇴', 'no': '🇳🇴', 'dan': '🇩🇰', 'da': '🇩🇰',
+    'fin': '🇫🇮', 'fi': '🇫🇮', 'gre': '🇬🇷', 'ell': '🇬🇷', 'el': '🇬🇷', 'tha': '🇹🇭', 'th': '🇹🇭',
+    'vie': '🇻🇳', 'vi': '🇻🇳', 'ind': '🇮🇩', 'id': '🇮🇩', 'may': '🇲🇾', 'msa': '🇲🇾', 'ms': '🇲🇾',
+    'hin': '🇮🇳', 'hi': '🇮🇳', 'ukr': '🇺🇦', 'uk': '🇺🇦', 'heb': '🇮🇱', 'he': '🇮🇱',
+    'bul': '🇧🇬', 'bg': '🇧🇬', 'srp': '🇷🇸', 'sr': '🇷🇸', 'hrv': '🇭🇷', 'hr': '🇭🇷',
+    'slk': '🇸🇰', 'sk': '🇸🇰', 'slv': '🇸🇮', 'sl': '🇸🇮', 'und': '🏳️'
+};
+
+const COLORS = {
+    reset: '\x1b[0m', cyan: '\x1b[36m', green: '\x1b[32m',
+    yellow: '\x1b[33m', blue: '\x1b[34m', magenta: '\x1b[35m', red: '\x1b[31m'
+};
+
+const PAD = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
+const FONT_PATHS = [
+    process.env.WM_FONT_PATH,
+    '/data/user/0/com.agy/files/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf',
+    '/data/user/0/com.agy/files/usr/share/fonts/TTF/DejaVuSans.ttf',
+    '/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf',
+    '/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans.ttf',
+    '/data/data/com.termux/files/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+].filter(Boolean);
+
+const escapeForFilter = (p) => String(p)
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+
+const FONT_FILE = FONT_PATHS.find(p => fs.existsSync(p)) || '';
+const WM = FONT_FILE
+    ? `drawtext=fontfile='${escapeForFilter(FONT_FILE)}':text='By\\:CID':fontcolor=white:fontsize=w*0.04:x=20:y=20:borderw=2:bordercolor=black:alpha='if(lt(t,4),1,if(lt(t,5),5-t,0))'`
+    : null;
+const withWM = (vf) => WM ? `${vf},${WM}` : vf;
+
+// Cache de módulos dinámicos para no resolver imports en cada ejecución
+let cachedDownloader = null;
+const getBaileysDownloader = async () => {
+    if (cachedDownloader) return cachedDownloader;
+    for (const pkg of ['baileys', '@whiskeysockets/baileys']) {
+        try {
+            const mod = await import(pkg);
+            if (typeof mod.downloadContentFromMessage === 'function') {
+                cachedDownloader = mod.downloadContentFromMessage;
+                return cachedDownloader;
+            }
+        } catch {}
+    }
+    throw new Error('No se encontró downloadContentFromMessage en baileys.');
+};
+
 const unwrapMessage = (message) => {
     let current = message;
     for (let i = 0; i < 8 && current && typeof current === 'object'; i++) {
@@ -28,6 +116,7 @@ const unwrapMessage = (message) => {
     }
     return current;
 };
+
 const getQuotedMessage = (m) => {
     if (m.quoted) return m.quoted;
     let content = unwrapMessage(m.message);
@@ -43,508 +132,912 @@ const getQuotedMessage = (m) => {
     return null;
 };
 
-// ✅ Parámetros de codificación centralizados (antes: números mágicos sueltos)
-const PRESET = {
-    dw3:     { crf: 25, audioKbps: 80, preset: 'faster' },
-    dw2:     { crf: 24, preset: 'faster' }, // audio copy, sin bitrate propio
-    mi:      { audioKbps: 96, preset: 'fast' }
+const findMediaEntry = (msgObj) => {
+    if (!msgObj || typeof msgObj !== 'object') return null;
+    const unwrapped = unwrapMessage(msgObj);
+    if (!unwrapped || typeof unwrapped !== 'object') return null;
+    for (const key of MEDIA_KEYS) {
+        if (unwrapped[key] && typeof unwrapped[key] === 'object') {
+            return { type: key, media: unwrapped[key] };
+        }
+    }
+    const fallbackKey = Object.keys(unwrapped).find(
+        k => k.endsWith('Message') && unwrapped[k] && typeof unwrapped[k] === 'object'
+            && (unwrapped[k].mediaKey || unwrapped[k].url || unwrapped[k].directPath)
+    );
+    return fallbackKey ? { type: fallbackKey, media: unwrapped[fallbackKey] } : null;
 };
 
-let handler = async (m, { conn, text, command, args }) => {
-    const reply = (texto) => conn.sendMessage(m.chat, { text: texto }, { quoted: m });
-    const quoted = getQuotedMessage(m);
+const parseProtobufLength = (rawLen) => {
+    if (typeof rawLen === 'number') return Number.isFinite(rawLen) ? rawLen : 0;
+    if (typeof rawLen === 'string') return Number(rawLen) || 0;
+    if (rawLen && typeof rawLen.toNumber === 'function') return rawLen.toNumber() || 0;
+    if (rawLen && typeof rawLen === 'object') return Number(rawLen.low || 0);
+    return 0;
+};
 
-    if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
+const extractMediaInfo = (target) => {
+    if (!target || typeof target !== 'object') return null;
+    const candidates = [
+        target.fakeObj?.message,
+        target.vM?.message,
+        target.message,
+        target.mtype && target.msg ? { [target.mtype]: target.msg } : null,
+        target.msg,
+        target
+    ];
 
-    const flags = {
-        'spa': '🇲🇽', 'es': '🇲🇽', 'lat': '🌎', 'es-419': '🌎', 'eng': '🇺🇸', 'en': '🇺🇸', 'jpn': '🇯🇵', 'ja': '🇯🇵',
-        'por': '🇧🇷', 'pt': '🇧🇷', 'ara': '🇸🇦', 'ar': '🇸🇦', 'fre': '🇫🇷', 'fra': '🇫🇷', 'fr': '🇫🇷',
-        'ger': '🇩🇪', 'deu': '🇩🇪', 'de': '🇩🇪', 'ita': '🇮🇹', 'it': '🇮🇹', 'rus': '🇷🇺', 'ru': '🇷🇺',
-        'chi': '🇨🇳', 'zho': '🇨🇳', 'cmn': '🇨🇳', 'zh': '🇨🇳', 'kor': '🇰🇷', 'ko': '🇰🇷',
-        'dut': '🇳🇱', 'nld': '🇳🇱', 'nl': '🇳🇱', 'pol': '🇵🇱', 'pl': '🇵🇱', 'tur': '🇹🇷', 'tr': '🇹🇷',
-        'cze': '🇨🇿', 'ces': '🇨🇿', 'cs': '🇨🇿', 'hun': '🇭🇺', 'hu': '🇭🇺', 'rum': '🇷🇴', 'ron': '🇷🇴', 'ro': '🇷🇴',
-        'swe': '🇸🇪', 'sv': '🇸🇪', 'nor': '🇳🇴', 'nob': '🇳🇴', 'nb': '🇳🇴', 'no': '🇳🇴', 'dan': '🇩🇰', 'da': '🇩🇰',
-        'fin': '🇫🇮', 'fi': '🇫🇮', 'gre': '🇬🇷', 'ell': '🇬🇷', 'el': '🇬🇷', 'tha': '🇹🇭', 'th': '🇹🇭',
-        'vie': '🇻🇳', 'vi': '🇻🇳', 'ind': '🇮🇩', 'id': '🇮🇩', 'may': '🇲🇾', 'msa': '🇲🇾', 'ms': '🇲🇾',
-        'hin': '🇮🇳', 'hi': '🇮🇳', 'ukr': '🇺🇦', 'uk': '🇺🇦', 'heb': '🇮🇱', 'he': '🇮🇱',
-        'bul': '🇧🇬', 'bg': '🇧🇬', 'srp': '🇷🇸', 'sr': '🇷🇸', 'hrv': '🇭🇷', 'hr': '🇭🇷',
-        'slk': '🇸🇰', 'sk': '🇸🇰', 'slv': '🇸🇮', 'sl': '🇸🇮', 'und': '🏳️'
+    let found = null;
+    for (const cand of candidates) {
+        found = findMediaEntry(cand);
+        if (found) break;
+    }
+    if (!found) return null;
+
+    const rawFileName =
+        found.media.fileName ||
+        target.fileName ||
+        target.msg?.fileName ||
+        target.message?.documentMessage?.fileName ||
+        target.message?.documentWithCaptionMessage?.message?.documentMessage?.fileName ||
+        null;
+
+    return {
+        type: found.type,
+        mediaType: found.type.replace(/Message$/, ''),
+        media: found.media,
+        fileName: typeof rawFileName === 'string' && rawFileName.trim() ? rawFileName.trim() : null,
+        mimetype: String(found.media.mimetype || target.mimetype || '').toLowerCase(),
+        fileLength: parseProtobufLength(found.media.fileLength)
     };
+};
 
-    const downloadMediaStream = async (quoted, outputPath) => {
-        try {
-            const { downloadContentFromMessage } = await import('baileys');
-            const message = quoted.fakeObj ? quoted.fakeObj.message : (quoted.vM ? quoted.vM.message : quoted);
-            const type = Object.keys(message)[0];
-            const media = message[type];
-            if (!media || !media.mediaKey) return false;
-            const stream = await downloadContentFromMessage(media, type.replace('Message', ''));
-            await pipeline(stream, fs.createWriteStream(outputPath));
-            return true;
-        } catch (e) { return false; }
+const isVideoMedia = (info) => {
+    if (!info) return false;
+    if (info.type === 'videoMessage') return true;
+    if (info.type !== 'documentMessage') return false;
+    const { mimetype, fileName } = info;
+    if (mimetype.startsWith('video/')) return true;
+    if (fileName && VIDEO_EXT_RE.test(fileName)) return true;
+    return !mimetype || mimetype === 'application/octet-stream' || mimetype === 'binary/octet-stream' || mimetype === 'application/x-matroska' || mimetype === 'application/mp4';
+};
+
+const isInspectableMedia = (info) => {
+    if (!info) return false;
+    if (info.type === 'videoMessage' || info.type === 'audioMessage' || info.type === 'stickerMessage') return true;
+    if (info.type === 'documentMessage') {
+        if (info.mimetype.startsWith('video/') || info.mimetype.startsWith('audio/') || info.mimetype.includes('webp')) return true;
+        if (info.fileName && MEDIA_EXT_RE.test(info.fileName)) return true;
+        return !info.mimetype || info.mimetype === 'application/octet-stream' || info.mimetype === 'binary/octet-stream' || info.mimetype === 'application/x-matroska' || info.mimetype === 'application/mp4';
+    }
+    return false;
+};
+
+const buildOutputFileName = (originalName, fallbackName) => {
+    if (!originalName || typeof originalName !== 'string') return fallbackName;
+    const rawBase = originalName.split(/[\\/]/).pop() || '';
+    const cleaned = rawBase
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .replace(/[<>:"/\\|?*]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/^\.+/, '');
+    if (!cleaned) return fallbackName;
+
+    const withoutMediaExt = cleaned.replace(MEDIA_EXT_RE, '').replace(/\.+$/, '').trim();
+    const base = withoutMediaExt || cleaned.replace(/\.+$/, '').trim();
+    if (!base) return fallbackName;
+
+    const chars = Array.from(base);
+    const safeBase = (chars.length > 180 ? chars.slice(0, 180).join('') : base).trim();
+    return safeBase ? `${safeBase}.mp4` : fallbackName;
+};
+
+const stripDocFlags = (rawArgs = []) => {
+    let asDocument = false;
+    const cleanArgs = [];
+    for (const raw of rawArgs) {
+        const val = String(raw || '').trim();
+        if (!val) continue;
+        if (DOC_FLAGS.has(val.toLowerCase())) asDocument = true;
+        else cleanArgs.push(val);
+    }
+    return { asDocument, cleanArgs };
+};
+
+const validRes = (raw) => {
+    if (!raw) return null;
+    const match = String(raw).trim().match(/^(\d{3,4})p?$/i);
+    if (!match) return null;
+    const n = parseInt(match[1], 10);
+    if (!Number.isFinite(n) || n < RES_MIN || n > RES_MAX) return null;
+    return Math.floor(n / 2) * 2;
+};
+
+const parseTargetMB = (rawParts = []) => {
+    const raw = rawParts.join('').replace(/\s+/g, '').toLowerCase();
+    if (!raw) return null;
+    const match = raw.match(/^(\d+(?:[.,]\d+)?)(mb|gb|m|g)?$/i);
+    if (!match) return null;
+    const num = parseFloat(match[1].replace(',', '.'));
+    if (!Number.isFinite(num)) return null;
+    const mb = match[2]?.startsWith('g') ? num * 1024 : num;
+    return mb >= MIN_TARGET_MB && mb <= MAX_TARGET_MB ? mb : null;
+};
+
+const parseTrackNumber = (raw, defaultNum = 1) => {
+    if (raw === undefined || raw === null || raw === '') return defaultNum;
+    const trimmed = String(raw).trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = parseInt(trimmed, 10);
+    return Number.isFinite(n) && n >= 1 ? n : null;
+};
+
+const getScaleFilter = (res, width = 0, height = 0, flags = 'fast_bilinear') => {
+    const isPortrait = width > 0 && height > 0 && height > width;
+    const target = isPortrait
+        ? `${width > 0 ? Math.min(res, width) : res}:-2`
+        : `-2:${height > 0 ? Math.min(res, height) : res}`;
+    return `scale=${target}:flags=${flags},${PAD}`;
+};
+
+const calcVideoBitrate = (durationSec, targetMB, audioBitrateK = 96) => {
+    if (!durationSec || durationSec <= 0) return { videoBitrateK: 1000, audioBitrateK };
+    // Margen de ~5 % para compensar overhead del contenedor MP4 y variación de keyframes
+    const effectiveBits = targetMB * 0.95 * 8 * 1024 * 1024;
+    let selectedAudioK = audioBitrateK;
+    let videoBits = effectiveBits - selectedAudioK * 1000 * durationSec;
+    if (videoBits / durationSec / 1000 < 160 && selectedAudioK > 64) {
+        selectedAudioK = 64;
+        videoBits = effectiveBits - selectedAudioK * 1000 * durationSec;
+    }
+    if (videoBits / durationSec / 1000 < 110 && selectedAudioK > 48) {
+        selectedAudioK = 48;
+        videoBits = effectiveBits - selectedAudioK * 1000 * durationSec;
+    }
+    const videoBitrateK = Math.max(80, Math.floor(videoBits / durationSec / 1000));
+    return { videoBitrateK, audioBitrateK: selectedAudioK };
+};
+
+const formatDuration = (durationSec) => {
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return '00:00:00';
+    return new Date(durationSec * 1000).toISOString().substring(11, 19);
+};
+
+const parseFpsRatio = (ratio) => {
+    if (!ratio || typeof ratio !== 'string' || !ratio.includes('/')) return 0;
+    const [num, den] = ratio.split('/').map(Number);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return 0;
+    const fps = num / den;
+    return fps > 0 && fps <= 240 ? fps : 0;
+};
+
+const parseProbePayload = (data) => {
+    const streams = Array.isArray(data?.streams) ? data.streams : [];
+    const format = data?.format || {};
+    const vStream = streams.find(s => s.codec_type === 'video');
+    const durationSec = parseFloat(format.duration || vStream?.duration || 0) || 0;
+    const fps = parseFpsRatio(vStream?.avg_frame_rate) || parseFpsRatio(vStream?.r_frame_rate);
+
+    let totalFrames = parseInt(vStream?.nb_frames, 10) || 0;
+    if (!totalFrames && durationSec > 0 && fps > 0) {
+        totalFrames = Math.round(durationSec * fps);
+    }
+
+    const streamBr = parseInt(vStream?.bit_rate, 10);
+    const formatBr = parseInt(format.bit_rate, 10);
+    const bitrateKbps = Number.isFinite(streamBr) && streamBr > 0
+        ? Math.round(streamBr / 1000)
+        : (Number.isFinite(formatBr) && formatBr > 0 ? Math.round(formatBr / 1000) : 0);
+
+    const audios = streams
+        .filter(s => s.codec_type === 'audio')
+        .map((a, i) => ({
+            index: i,
+            codec: String(a.codec_name || 'desconocido').toLowerCase(),
+            channels: Number(a.channels) || 0,
+            language: String(a.tags?.language || 'und').toLowerCase(),
+            title: a.tags?.title ? String(a.tags.title).trim() : ''
+        }));
+
+    const subtitles = streams
+        .filter(s => s.codec_type === 'subtitle')
+        .map((s, i) => ({
+            index: i,
+            codec: String(s.codec_name || 'desconocido').toLowerCase(),
+            language: String(s.tags?.language || 'und').toLowerCase(),
+            title: s.tags?.title ? String(s.tags.title).trim() : '',
+            isBitmap: BITMAP_SUB_CODECS.has(String(s.codec_name || '').toLowerCase())
+        }));
+
+    const sizeBytes = Number(format.size);
+
+    return {
+        formatName: format.format_long_name ? String(format.format_long_name).split(' / ')[0] : 'Desconocido',
+        width: Number(vStream?.width) || 0,
+        height: Number(vStream?.height) || 0,
+        fps,
+        videoCodec: String(vStream?.codec_name || '').toLowerCase(),
+        durationSec,
+        totalFrames,
+        bitrateKbps,
+        sizeMB: Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes / 1024 / 1024 : null,
+        audios,
+        subtitles
     };
+};
 
-    // ✅ Aviso honesto: Baileys no ofrece descarga por stream vía quoted.download(),
-    // así que este fallback SIGUE cargando el buffer completo en RAM. Solo se usa
-    // cuando downloadMediaStream (100% streaming) falla.
-    const downloadFallback = async (quoted, outputPath) => {
-        if (typeof quoted?.download !== 'function') throw new Error('No fue posible descargar el medio citado por streaming.');
-        const buf = await quoted.download();
-        await fs.promises.writeFile(outputPath, buf);
-    };
+// Probe asíncrono de archivo local (no bloquea el event loop de otros chats)
+const probeMedia = (filePath) => new Promise((resolve) => {
+    const proc = spawn('ffprobe', [
+        '-v', 'error',
+        '-show_streams', '-show_format',
+        '-print_format', 'json', filePath
+    ]);
+    let stdoutData = '';
+    let settled = false;
 
-    // Colores ANSI
-    const colors = {
-        reset: '\x1b[0m', cyan: '\x1b[36m', green: '\x1b[32m',
-        yellow: '\x1b[33m', blue: '\x1b[34m', magenta: '\x1b[35m', red: '\x1b[31m'
-    };
-
-    const logFFmpegProgress = (label, data, totalFrames = 0) => {
-        const line = data.toString();
-        if (!line.includes('frame=')) return;
-        const frameMatch = line.match(/frame=\s*(\d+)/);
-        const fpsMatch   = line.match(/fps=\s*([\d.]+)/);
-        const timeMatch  = line.match(/time=\s*([\d:.]+)/);
-        const speedMatch = line.match(/speed=\s*([\d.x]+)/);
-        if (!frameMatch) return;
-        const frame = parseInt(frameMatch[1]);
-        const fps   = fpsMatch  ? parseFloat(fpsMatch[1]) : 0;
-        const time  = timeMatch ? timeMatch[1]             : '00:00:00';
-        const speed = speedMatch ? speedMatch[1]           : '0x';
-        let percentage = '000';
-        if (totalFrames > 0) percentage = ((frame / totalFrames) * 100).toFixed(0).padStart(3, '0');
-        const output = `\r${colors.cyan}[[${label}]]${colors.reset} Progreso ${colors.green}${percentage}%${colors.reset} | Frame: ${colors.yellow}${frame}${colors.reset} | FPS: ${colors.blue}${Math.round(fps)}${colors.reset} | Time: ${colors.magenta}${time}${colors.reset} | Speed: ${colors.red}${speed}${colors.reset}`;
-        process.stdout.write(output);
-    };
-
-    const calcVideoBitrate = (durationSec, targetMB, audioBitrateK = 128) => {
-        if (!durationSec || durationSec <= 0) return 1000;
-        const videoBits = targetMB * 8 * 1024 * 1024 - audioBitrateK * 1000 * durationSec;
-        return Math.max(100, Math.floor(videoBits / durationSec / 1000));
-    };
-
-    // ✅ WebP (stickers): ffprobe no sabe leer WebP animado — devuelve
-    // 0x0, sin duración y peso NaN ("piped webp sequence"). Se parsea con
-    // node-webpmux (ancho/alto reales + delay de cada frame = duración)
-    // y, si falla, con el chunk VP8X del propio archivo.
-    const parseWebpMeta = async (buffer) => {
-        const isWebp = Buffer.isBuffer(buffer) && buffer.length >= 12
-            && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
-            && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
-        if (!isWebp) return null;
-        let width = 0, height = 0, frames = 0, durationSec = 0;
-        try {
-            const { default: webp } = await import('node-webpmux');
-            const img = new webp.Image();
-            await img.load(buffer);
-            width = img.width || 0;
-            height = img.height || 0;
-            const delays = Array.isArray(img.frames) ? img.frames.map(f => Number(f?.delay) || 0) : [];
-            frames = delays.length;
-            durationSec = delays.reduce((a, b) => a + b, 0) / 1000;
-        } catch {}
-        // Fallback: canvas del chunk VP8X (offset 12: 'VP8X', tamaño, flags,
-        // ancho-1 y alto-1 en 3 bytes little-endian cada uno).
-        if ((!width || !height) && buffer.length >= 30 && buffer.subarray(12, 16).toString('ascii') === 'VP8X') {
-            width = width || (buffer.readUIntLE(24, 3) + 1);
-            height = height || (buffer.readUIntLE(27, 3) + 1);
+    const timer = setTimeout(() => {
+        if (!settled) {
+            settled = true;
+            try { proc.kill('SIGKILL'); } catch {}
+            resolve(parseProbePayload({}));
         }
-        const isAnimated = frames > 1 || buffer.includes(Buffer.from('ANIM')) || buffer.includes(Buffer.from('ANMF'));
-        return { width, height, frames, durationSec, isAnimated };
-    };
+    }, FFPROBE_TIMEOUT_MS);
 
-    const formatDuration = (durationSec) => {
-        if (!Number.isFinite(durationSec) || durationSec <= 0) return '00:00:00';
-        return new Date(durationSec * 1000).toISOString().substr(11, 8);
-    };
-
-    // ✅ Frames + duración real del vídeo con ffprobe — ahora vía spawnSync con array
-    // de argumentos (sin pasar por el shell) en vez de execSync con template string.
-    const getVideoMeta = (filePath) => {
+    proc.stdout.on('data', (chunk) => { stdoutData += chunk; });
+    proc.on('error', () => {
+        if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(parseProbePayload({}));
+        }
+    });
+    proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0 || !stdoutData) return resolve(parseProbePayload({}));
         try {
-            const proc = spawnSync('ffprobe', [
-                '-v', 'error', '-select_streams', 'v:0',
-                '-show_entries', 'stream=nb_frames,r_frame_rate',
-                '-show_entries', 'format=duration',
-                '-of', 'json', filePath
-            ], { encoding: 'utf8' });
-            const data = JSON.parse(proc.stdout);
-            const stream = data.streams?.[0] || {};
-            const durationSec = parseFloat(data.format?.duration || 0);
-            let totalFrames = parseInt(stream.nb_frames) || 0;
-            if (!totalFrames && durationSec && stream.r_frame_rate) {
-                const [num, den] = stream.r_frame_rate.split('/').map(Number);
-                const fps = den ? num / den : 0;
-                totalFrames = Math.round(durationSec * fps);
+            resolve(parseProbePayload(JSON.parse(stdoutData)));
+        } catch {
+            resolve(parseProbePayload({}));
+        }
+    });
+});
+
+// Probe en tiempo real por streaming (corta apenas ffprobe emite JSON completo)
+const probeMediaStream = async (mediaInfo) => {
+    const downloadContentFromMessage = await getBaileysDownloader();
+    const stream = await downloadContentFromMessage(mediaInfo.media, mediaInfo.mediaType);
+
+    return new Promise((resolve, reject) => {
+        const ffprobe = spawn('ffprobe', [
+            '-v', 'error', '-probesize', '2M', '-analyzeduration', '2M',
+            '-show_streams', '-show_format', '-print_format', 'json', '-i', 'pipe:0'
+        ]);
+
+        let stdoutData = '';
+        let stderrData = '';
+        let stdinClosed = false;
+        let parsedEarly = null;
+        let settled = false;
+
+        const finish = (err, data) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { stream.destroy(); } catch {}
+            try { ffprobe.stdin.destroy(); } catch {}
+            if (err) reject(err);
+            else resolve(data);
+        };
+
+        const timer = setTimeout(() => {
+            try { ffprobe.kill('SIGKILL'); } catch {}
+            finish(new Error('Tiempo de espera agotado al analizar el flujo.'));
+        }, FFPROBE_TIMEOUT_MS);
+
+        stream.on('error', (err) => {
+            if (!stdinClosed) finish(err);
+        });
+        ffprobe.stdin.on('error', (err) => {
+            if (err.code !== 'EPIPE' && !stdinClosed) console.error('[FFPROBE STDIN]', err.message);
+        });
+        ffprobe.stderr.on('data', (chunk) => {
+            stderrData += chunk;
+            if (stderrData.length > 4096) stderrData = stderrData.slice(-2048);
+        });
+        ffprobe.on('error', (err) => finish(err));
+
+        stream.pipe(ffprobe.stdin);
+
+        ffprobe.stdout.on('data', (chunk) => {
+            stdoutData += chunk;
+            if (!stdinClosed && stdoutData.includes('"format"') && stdoutData.trimEnd().endsWith('}')) {
+                try {
+                    const parsed = JSON.parse(stdoutData);
+                    if (parsed?.format && Array.isArray(parsed?.streams)) {
+                        parsedEarly = parsed;
+                        stdinClosed = true;
+                        try { stream.destroy(); ffprobe.stdin.end(); } catch {}
+                    }
+                } catch {}
             }
-            return { totalFrames, durationSec };
-        } catch { return { totalFrames: 0, durationSec: 0 }; }
-    };
+        });
 
-    // ✅ Bitrate real del stream de vídeo. Antes esta misma llamada a ffprobe estaba
-    // duplicada 3 veces con execSync + template string; ahora es un solo helper
-    // vía spawnSync (sin shell).
-    const getBitrateKbps = (filePath) => {
+        ffprobe.on('close', (code) => {
+            if (parsedEarly) return finish(null, parseProbePayload(parsedEarly));
+            if (code !== 0 || !stdoutData) {
+                return finish(new Error(stderrData.trim() || 'No se pudo analizar el flujo.'));
+            }
+            try {
+                finish(null, parseProbePayload(JSON.parse(stdoutData)));
+            } catch (err) {
+                finish(err);
+            }
+        });
+    });
+};
+
+const parseWebpMeta = async (buffer) => {
+    const isWebp = Buffer.isBuffer(buffer) && buffer.length >= 12
+        && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+        && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!isWebp) return null;
+
+    let width = 0, height = 0, frames = 0, durationSec = 0;
+    try {
+        const { default: webp } = await import('node-webpmux');
+        const img = new webp.Image();
+        await img.load(buffer);
+        width = img.width || 0;
+        height = img.height || 0;
+        const delays = Array.isArray(img.frames) ? img.frames.map(f => Number(f?.delay) || 0) : [];
+        frames = delays.length;
+        durationSec = delays.reduce((a, b) => a + b, 0) / 1000;
+    } catch {}
+
+    if ((!width || !height) && buffer.length >= 30 && buffer.subarray(12, 16).toString('ascii') === 'VP8X') {
+        width = width || (buffer.readUIntLE(24, 3) + 1);
+        height = height || (buffer.readUIntLE(27, 3) + 1);
+    }
+    const isAnimated = frames > 1 || buffer.includes(Buffer.from('ANIM')) || buffer.includes(Buffer.from('ANMF'));
+    return { width, height, frames, durationSec, isAnimated };
+};
+
+const downloadMediaStream = async (mediaInfo, outputPath) => {
+    try {
+        if (!mediaInfo?.media?.mediaKey) return false;
+        const downloadContentFromMessage = await getBaileysDownloader();
+        const stream = await downloadContentFromMessage(mediaInfo.media, mediaInfo.mediaType);
+        await pipeline(stream, fs.createWriteStream(outputPath));
+        const stat = await fs.promises.stat(outputPath).catch(() => null);
+        return Boolean(stat && stat.size > 0);
+    } catch {
+        return false;
+    }
+};
+
+// Fallback en RAM solo si falla el streaming de downloadContentFromMessage
+const downloadFallback = async (target, outputPath) => {
+    if (typeof target?.download !== 'function') {
+        throw new Error('No fue posible descargar el archivo por streaming.');
+    }
+    const buf = await target.download();
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        throw new Error('El archivo descargado está vacío.');
+    }
+    await fs.promises.writeFile(outputPath, buf);
+};
+
+const downloadMediaToFile = async (mediaInfo, target, outputPath) => {
+    const ok = await downloadMediaStream(mediaInfo, outputPath);
+    if (!ok) await downloadFallback(target, outputPath);
+    const stat = await fs.promises.stat(outputPath).catch(() => null);
+    if (!stat || stat.size === 0) throw new Error('Archivo vacío tras la descarga.');
+};
+
+const parseFFmpegTime = (timeStr) => {
+    const m = String(timeStr || '').match(/^(\d+):(\d+):(\d+(?:\.\d+)?)$/);
+    if (!m) return 0;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+};
+
+const extractFFmpegProgress = (data, totalFrames = 0, durationSec = 0) => {
+    const lines = data.toString().split(/[\r\n]+/);
+    let lastLine = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (lines[i].includes('frame=')) {
+            lastLine = lines[i];
+            break;
+        }
+    }
+    if (!lastLine) return null;
+
+    const frameMatch = lastLine.match(/frame=\s*(\d+)/);
+    if (!frameMatch) return null;
+    const fpsMatch   = lastLine.match(/fps=\s*([\d.]+)/);
+    const timeMatch  = lastLine.match(/time=\s*([\d:.]+)/);
+    const speedMatch = lastLine.match(/speed=\s*([\d.x]+)/);
+
+    const frame = parseInt(frameMatch[1], 10);
+    const fps   = fpsMatch ? parseFloat(fpsMatch[1]) : 0;
+    const time  = timeMatch ? timeMatch[1] : '00:00:00';
+    const speed = speedMatch ? speedMatch[1] : '0x';
+
+    let pct = null;
+    if (totalFrames > 0) {
+        pct = Math.min(100, Math.max(0, (frame / totalFrames) * 100));
+    } else if (durationSec > 0 && timeMatch) {
+        pct = Math.min(100, Math.max(0, (parseFFmpegTime(time) / durationSec) * 100));
+    }
+
+    return { frame, fps, time, speed, pct };
+};
+
+const logFFmpegProgress = (label, data, totalFrames = 0, durationSec = 0) => {
+    const prog = extractFFmpegProgress(data, totalFrames, durationSec);
+    if (!prog) return null;
+    const percentage = prog.pct !== null ? Math.round(prog.pct).toString().padStart(3, '0') : '---';
+    const output = `\r${COLORS.cyan}[[${label}]]${COLORS.reset} Progreso ${COLORS.green}${percentage}%${COLORS.reset} | Frame: ${COLORS.yellow}${prog.frame}${COLORS.reset} | FPS: ${COLORS.blue}${Math.round(prog.fps)}${COLORS.reset} | Time: ${COLORS.magenta}${prog.time}${COLORS.reset} | Speed: ${COLORS.red}${prog.speed}${COLORS.reset}`;
+    process.stdout.write(output);
+    return prog;
+};
+
+const createProgressReporter = (conn, chat, statusMsg, baseText, label, totalFrames, durationSec) => {
+    let lastEditAt = Date.now();
+    let lastEditPct = -1;
+    let editInFlight = false;
+
+    return (data) => {
+        const prog = logFFmpegProgress(label, data, totalFrames, durationSec);
+        if (!prog || prog.pct === null || !statusMsg?.key || editInFlight) return;
+        const pctInt = Math.round(prog.pct);
+        const now = Date.now();
+        if (pctInt < 99 && pctInt - lastEditPct >= 15 && now - lastEditAt >= 25_000) {
+            lastEditAt = now;
+            lastEditPct = pctInt;
+            editInFlight = true;
+            conn.sendMessage(chat, {
+                text: `${baseText}\n📊 Progreso: *${pctInt}%* (${prog.speed})`,
+                edit: statusMsg.key
+            }).catch(() => {}).finally(() => { editInFlight = false; });
+        }
+    };
+};
+
+const runFFmpeg = (ffmpegArgs, onProgressData) => new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', ffmpegArgs);
+    let errBuf = '';
+    let forceKillTimer = null;
+
+    const killTimer = setTimeout(() => {
+        try { proc.kill('SIGTERM'); } catch {}
+        forceKillTimer = setTimeout(() => {
+            try { proc.kill('SIGKILL'); } catch {}
+        }, 3000);
+        reject(new Error('Tiempo límite de proceso excedido (20 min).'));
+    }, FFMPEG_TIMEOUT_MS);
+
+    proc.stderr.on('data', (data) => {
+        errBuf += data;
+        if (errBuf.length > 16384) errBuf = errBuf.slice(-8192);
+        if (onProgressData) onProgressData(data);
+    });
+
+    proc.on('error', (err) => {
+        clearTimeout(killTimer);
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        reject(err);
+    });
+
+    proc.on('close', (code) => {
+        clearTimeout(killTimer);
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        process.stdout.write('\n\n');
+        if (code !== 0) {
+            const lastLines = errBuf.split('\n').filter(Boolean).slice(-6).join('\n');
+            return reject(new Error(`FFmpeg código ${code}\n${lastLines}`));
+        }
+        resolve();
+    });
+});
+
+const safeUnlink = async (...files) => {
+    await Promise.all(files.filter(Boolean).map(f => fs.promises.unlink(f).catch(() => {})));
+};
+
+const sweepOrphanTempFiles = async () => {
+    const now = Date.now();
+    if (now - lastSweepAt < 30 * 60 * 1000) return;
+    lastSweepAt = now;
+    try {
+        const entries = await fs.promises.readdir(TEMP_DIR);
+        await Promise.all(entries.map(async (name) => {
+            const fullPath = path.join(TEMP_DIR, name);
+            const stat = await fs.promises.stat(fullPath).catch(() => null);
+            if (stat?.isFile() && now - stat.mtimeMs > ORPHAN_MAX_AGE_MS) {
+                await fs.promises.unlink(fullPath).catch(() => {});
+            }
+        }));
+    } catch {}
+};
+
+const formatTrackLine = (track, idx) => {
+    const flag = FLAGS[track.language];
+    const titlePart = track.title ? ` — _${track.title}_` : '';
+    const extraPart = track.channels
+        ? ` [${track.channels}ch]`
+        : (track.isBitmap ? ' [PGS/imagen]' : '');
+    if (flag) {
+        return `- Pista ${idx + 1}: \`${track.codec}\`${extraPart} ${flag} (\`${track.language}\`)${titlePart}`;
+    }
+    return `- Pista ${idx + 1}: \`${track.codec}\`${extraPart} (\`${track.language}\`)${titlePart}`;
+};
+
+const formatMediaAnalysis = (meta, fileName) => {
+    const resolution = meta.width && meta.height ? `${meta.width}x${meta.height}` : 'Desconocida';
+    const fpsText = meta.fps ? ` @ ${meta.fps.toFixed(meta.fps % 1 === 0 ? 0 : 2)} fps` : '';
+    const codecText = meta.videoCodec ? ` (\`${meta.videoCodec}\`)` : '';
+    const duration = meta.durationSec > 0 ? formatDuration(meta.durationSec) : 'Desconocida';
+    const sizeText = meta.sizeMB !== null ? `${meta.sizeMB.toFixed(2)} MB` : 'Desconocido';
+
+    let r = '> *Información del video*\n\n';
+    if (fileName) r += `> Nombre: \`${fileName}\`\n`;
+    r += `> Formato: \`${meta.formatName}\`${codecText}\n`;
+    r += `> Resolución: \`${resolution}\`${fpsText}\n`;
+    r += `> Duración: \`${duration}\`\n`;
+    r += `> Peso: \`${sizeText}\`\n\n`;
+
+    r += '> *Audios disponibles*\n';
+    if (meta.audios.length === 0) {
+        r += '- `Ninguno`\n';
+    } else {
+        const unflagged = [];
+        meta.audios.forEach((a, i) => {
+            const line = formatTrackLine(a, i);
+            if (FLAGS[a.language]) r += `${line}\n`;
+            else unflagged.push(line);
+        });
+        if (unflagged.length) r += `${unflagged.join('\n')}\n`;
+    }
+
+    r += '\n> *Subtítulos disponibles*\n';
+    if (meta.subtitles.length === 0) {
+        r += '- `Ninguno`\n';
+    } else {
+        const unflagged = [];
+        meta.subtitles.forEach((s, i) => {
+            const line = formatTrackLine(s, i);
+            if (FLAGS[s.language]) r += `${line}\n`;
+            else unflagged.push(line);
+        });
+        if (unflagged.length) r += `${unflagged.join('\n')}\n`;
+    }
+
+    r += '\n_*.dw2 [res] (doc)*_\n_*.dw3 [res] [audio] [sub] (doc)*_\n_*.dw4 (doc)*_\n_*.mi [res] [pesoMB] (doc)*_';
+    return r;
+};
+
+const userError = (e, context) => {
+    console.error(`[${context}]`, e);
+    return `❌ Error al procesar (\`${context}\`). Probá de nuevo o con otra resolución/valores.`;
+};
+
+let handler = async (m, { conn, command, args }) => {
+    const cmd = String(command || '').toLowerCase();
+    const reply = async (texto) => {
         try {
-            const proc = spawnSync('ffprobe', [
-                '-v', 'error', '-select_streams', 'v:0',
-                '-show_entries', 'stream=bit_rate',
-                '-of', 'default=noprint_wrappers=1:nokey=1', filePath
-            ], { encoding: 'utf8' });
-            const br = parseInt(proc.stdout.trim());
-            return Number.isFinite(br) ? Math.round(br / 1000) : 0;
-        } catch { return 0; }
+            return await conn.sendMessage(m.chat, { text: texto }, { quoted: m });
+        } catch (err) {
+            console.error('[REPLY ERROR]', err);
+            return null;
+        }
     };
 
-    // ✅ Convierte un argumento 1-based del usuario (pista 1, 2, 3...) a índice
-    // 0-based seguro. Antes: `parseInt(args[1]) - 1 || 0`, que devolvía -1 cuando
-    // el usuario pasaba "0" explícitamente (porque -1 es truthy y gana el ||).
-    const safeIndex = (raw) => {
-        const n = parseInt(raw) - 1;
-        return Number.isFinite(n) && n >= 0 ? n : 0;
-    };
+    await fs.promises.mkdir(TEMP_DIR, { recursive: true });
+    sweepOrphanTempFiles().catch(() => {});
 
-    // ✅ Valida resolución dentro de un rango razonable (antes sin límites: se podía
-    // pedir `.mi -50 200mb` o `.dw2 99999`).
-    const validRes = (raw) => {
-        const n = parseInt(raw);
-        return Number.isFinite(n) && n >= RES_MIN && n <= RES_MAX ? n : null;
-    };
-
-    // ✅ Escapa una ruta para usarla dentro del filtro `subtitles=` de ffmpeg
-    // (los ':' y comillas simples rompen el parser de filtros si no se escapan).
-    const escapeForFilter = (p) => p.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
-
-    // ✅ Mensaje de error genérico hacia el usuario (sin rutas/stack internos);
-    // el detalle completo se sigue logueando en consola para debug.
-    const userError = (e, context) => {
-        console.error(`[${context}]`, e);
-        return `❌ Error al procesar (${context}). Probá de nuevo o con otra resolución/valores.`;
-    };
-
-    // ✅ Envío unificado de resultado (video o documento) — antes duplicado en
-    // 3 lugares distintos con la misma estructura de mediaOptions.
     const sendResult = async ({ file, asDocument, caption, fileName }) => {
         const mediaOptions = asDocument
-            ? { document: { url: file }, fileName, mimetype: 'video/mp4' }
+            ? { document: { url: file }, fileName, mimetype: 'video/mp4', ...(caption ? { caption } : {}) }
             : { video: { url: file }, ...(caption ? { caption } : {}), mimetype: 'video/mp4' };
         await conn.sendMessage(m.chat, mediaOptions, { quoted: m });
     };
 
-    // ✅ Corre ffmpeg con timeout (mata el proceso si se cuelga más de
-    // FFMPEG_TIMEOUT_MS) y centraliza el manejo de código de salida.
-    const runFFmpeg = (ffmpegArgs, label, totalFrames = 0) => new Promise((resolve, reject) => {
-        const proc = spawn('ffmpeg', ffmpegArgs);
-        let errBuf = '';
-        const killTimer = setTimeout(() => {
-            proc.kill('SIGKILL');
-            reject(new Error('Tiempo límite de proceso excedido (20 min)'));
-        }, FFMPEG_TIMEOUT_MS);
-        proc.stderr.on('data', (data) => { errBuf += data; logFFmpegProgress(label, data, totalFrames); });
-        proc.on('error', (err) => { clearTimeout(killTimer); reject(err); });
-        proc.on('close', (code) => {
-            clearTimeout(killTimer);
-            process.stdout.write('\n\n');
-            if (code !== 0) {
-                const lastLines = errBuf.split('\n').filter(Boolean).slice(-5).join('\n');
-                return reject(new Error(`FFmpeg código ${code}\n${lastLines}`));
-            }
-            resolve();
-        });
-    });
+    const quoted = getQuotedMessage(m);
+    const selfInfo = !quoted ? extractMediaInfo(m) : null;
+    const target = quoted || (selfInfo ? m : null);
+    const mediaInfo = quoted ? extractMediaInfo(quoted) : selfInfo;
 
-    // ─── Watermark ───────────────────────────────────────────────────────────────
-    // ✅ Ruta de fuente configurable por variable de entorno antes que las rutas
-    // hardcodeadas de Termux, para portabilidad a otros entornos/Docker.
-    const FONT_PATHS = [
-        process.env.WM_FONT_PATH,
-        '/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf',
-        '/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans.ttf',
-        '/data/data/com.termux/files/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf',
-    ].filter(Boolean);
-    const FONT_FILE = FONT_PATHS.find(p => fs.existsSync(p)) || '';
-    const WM = FONT_FILE
-        ? `drawtext=fontfile='${FONT_FILE}':text='By\\:CID':fontcolor=white:fontsize=w*0.04:x=20:y=20:borderw=2:bordercolor=black:alpha='if(lt(t,4),1,if(lt(t,5),5-t,0))'`
-        : null;
-    const withWM = (vf) => WM ? `${vf},${WM}` : vf;
-
-    // Padding par (de compressO): elimina errores "not divisible by 2" con
-    // vídeos de dimensiones impares. Va siempre después del scale.
-    const PAD = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
-
-    // Helpers de scale con pad incorporado:
-    //   - fast_bilinear → dw3/dw4/mi (velocidad en Termux)
-    //   - lanczos       → dw2 (sin hardsub: podemos subir calidad)
-    const scaleFast    = (res) => `scale=-2:${res}:flags=fast_bilinear,${PAD}`;
-    const scaleLanczos = (res) => `scale=-2:${res}:flags=lanczos,${PAD}`;
-
-    // ✅ Control de concurrencia: un chat no puede tener dos jobs pesados a la vez.
-    const isHeavyCommand = /^(dw2|dw3|dw4|mi)$/i.test(command);
-    if (isHeavyCommand) {
-        if (activeChats.has(m.chat)) {
-            return reply('⏳ Ya hay un video procesándose en este chat. Esperá a que termine antes de pedir otro.');
+    // ─────────────────────────────────────────────
+    //  DW — Analizar info del vídeo / sticker
+    // ─────────────────────────────────────────────
+    if (cmd === 'dw') {
+        if (!target || !mediaInfo) {
+            return reply('❌ No detecté ningún archivo. Responde al video, documento o sticker (o envíalo junto al comando).');
         }
-        activeChats.add(m.chat);
+        if (!mediaInfo.media?.mediaKey) {
+            return reply('❌ Error: No se encontró la clave multimedia del archivo.');
+        }
+
+        // Sticker WebP: se lee con node-webpmux porque ffprobe no lee WebP animado
+        if (mediaInfo.type === 'stickerMessage' || mediaInfo.mimetype.includes('webp')) {
+            try {
+                const downloadContentFromMessage = await getBaileysDownloader();
+                const stream = await downloadContentFromMessage(mediaInfo.media, mediaInfo.mediaType);
+                const chunks = [];
+                let totalBytes = 0;
+                for await (const chunk of stream) {
+                    totalBytes += chunk.length;
+                    if (totalBytes > MAX_STICKER_BYTES) {
+                        try { stream.destroy(); } catch {}
+                        return reply('❌ El sticker supera el tamaño máximo permitido para análisis.');
+                    }
+                    chunks.push(chunk);
+                }
+                const buffer = Buffer.concat(chunks);
+                if (!buffer.length) return reply('❌ Error: El sticker llegó vacío.');
+                const meta = await parseWebpMeta(buffer);
+                if (!meta) return reply('❌ Error: No se pudo leer el sticker WebP.');
+
+                const fps = meta.durationSec > 0 && meta.frames > 0
+                    ? (meta.frames / meta.durationSec).toFixed(1)
+                    : null;
+                let r = '> *Información del sticker*\n\n';
+                r += `> Formato: \`WebP ${meta.isAnimated ? 'animado' : 'estático'}\`\n`;
+                r += `> Resolución: \`${meta.width && meta.height ? `${meta.width}x${meta.height}` : 'Desconocida'}\`\n`;
+                r += `> Duración: \`${meta.isAnimated ? formatDuration(meta.durationSec) : '— (estático)'}\`\n`;
+                if (meta.isAnimated) r += `> Frames: \`${meta.frames}\`${fps ? ` (~${fps} fps)` : ''}\n`;
+                r += `> Peso: \`${(buffer.length / 1024 / 1024).toFixed(2)} MB\`\n\n`;
+                r += '> *Audios disponibles*\n';
+                r += mediaInfo.media.audioMessage
+                    ? '- Integrado: `opus` 🔊 (audio del sticker)\n'
+                    : '- `Ninguno`\n';
+                r += '\n> *Subtítulos disponibles*\n- `Ninguno`\n';
+                r += '\n_*.dw2 [res] (doc)*_\n_*.dw3 [res] [audio] [sub] (doc)*_\n_*.dw4 (doc)*_\n_*.mi [res] [pesoMB] (doc)*_';
+                return reply(r);
+            } catch (e) {
+                return reply(userError(e, 'dw-sticker'));
+            }
+        }
+
+        if (!isInspectableMedia(mediaInfo)) {
+            return reply(`❌ Este archivo (\`${mediaInfo.mimetype || mediaInfo.fileName || mediaInfo.type}\`) no es un video ni audio válido para analizar.`);
+        }
+
+        try {
+            const meta = await probeMediaStream(mediaInfo);
+            return reply(formatMediaAnalysis(meta, mediaInfo.fileName));
+        } catch (streamErr) {
+            // Si el MP4 tiene el átomo moov al final y pesa <= 50 MB, probar descarga local rápida
+            if (mediaInfo.fileLength > 0 && mediaInfo.fileLength <= MAX_LOCAL_PROBE_MB * 1024 * 1024) {
+                const probeTmp = path.resolve(TEMP_DIR, `dw_probe_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+                try {
+                    await downloadMediaToFile(mediaInfo, target, probeTmp);
+                    const meta = await probeMedia(probeTmp);
+                    if (meta.width || meta.durationSec || meta.audios.length) {
+                        return reply(formatMediaAnalysis(meta, mediaInfo.fileName));
+                    }
+                } catch {} finally {
+                    await safeUnlink(probeTmp);
+                }
+            }
+            console.error('[DW] Error en análisis:', streamErr);
+            const isMoovError = /moov atom not found/i.test(String(streamErr?.message || ''));
+            if (isMoovError) {
+                return reply('⚠️ El MP4 tiene los metadatos al final (`sin faststart`) y supera 50 MB para inspección rápida.');
+            }
+            return reply('❌ Error al analizar el archivo en tiempo real.');
+        }
     }
 
+    // ─────────────────────────────────────────────
+    //  Comandos pesados: MI / DW2 / DW3 / DW4
+    // ─────────────────────────────────────────────
+    if (!target || !mediaInfo) {
+        return reply('❌ No detecté el video o documento. Responde directamente al archivo (o envíalo con el comando en el pie de foto).');
+    }
+    if (!isVideoMedia(mediaInfo)) {
+        return reply(`❌ El archivo citado (\`${mediaInfo.mimetype || mediaInfo.fileName || mediaInfo.type}\`) no parece ser un video válido.`);
+    }
+
+    const { asDocument, cleanArgs } = stripDocFlags(args);
+
+    // Validación temprana de argumentos antes de bloquear chat/descargar
+    let res = 360;
+    let targetMB = null;
+    let audioNum = 1;
+    let subNum = 1;
+
+    if (cmd === 'mi') {
+        res = validRes(cleanArgs[0]);
+        targetMB = parseTargetMB(cleanArgs.slice(1));
+        if (!res) return reply(`❌ Especifica una resolución válida (${RES_MIN}-${RES_MAX}). Ej: \`.mi 720 200mb\``);
+        if (!targetMB) return reply(`❌ Especifica un peso objetivo válido (${MIN_TARGET_MB}-${MAX_TARGET_MB} MB). Ej: \`.mi 720 200mb\``);
+    } else if (cmd === 'dw2' || cmd === 'dw3') {
+        res = validRes(cleanArgs[0]);
+        if (!res) return reply(`❌ Especifica una resolución válida (${RES_MIN}-${RES_MAX}). Ej: \`.${cmd} 720\``);
+        if (cmd === 'dw3') {
+            audioNum = parseTrackNumber(cleanArgs[1], 1);
+            subNum = parseTrackNumber(cleanArgs[2], 1);
+            if (!audioNum || !subNum) {
+                return reply('❌ Los números de pista de audio y subtítulo deben empezar en 1. Ej: `.dw3 720 1 1`');
+            }
+        }
+    }
+
+    if (activeChats.has(m.chat)) {
+        return reply('⏳ Ya hay un video procesándose en este chat. Esperá a que termine antes de pedir otro.');
+    }
+    if (activeJobs >= MAX_CONCURRENT_JOBS) {
+        return reply(`⏳ El servidor está procesando el máximo de videos simultáneos (${activeJobs}/${MAX_CONCURRENT_JOBS}). Intentá en un momento.`);
+    }
+
+    const jobId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const isDw4 = cmd === 'dw4';
+    const isDw3 = cmd === 'dw3';
+    const isMi  = cmd === 'mi';
+
+    const input  = path.resolve(TEMP_DIR, `${cmd}_in_${jobId}${isDw3 ? '.mkv' : ''}`);
+    const output = path.resolve(TEMP_DIR, `${cmd}_out_${jobId}.mp4`);
+
+    activeChats.add(m.chat);
+    activeJobs += 1;
+
     try {
-        // ─────────────────────────────────────────────
-        //  DW — Analizar info del vídeo
-        // ─────────────────────────────────────────────
-        if (command === 'dw') {
-            if (!quoted) return reply('No detecté la cita. Responde directamente al archivo de video o documento.');
-            try {
-                const { downloadContentFromMessage } = await import('baileys');
-                const message = quoted.fakeObj ? quoted.fakeObj.message : (quoted.vM ? quoted.vM.message : quoted);
-                const type    = Object.keys(message)[0];
-                const media   = message[type];
-                if (!media || !media.mediaKey) return reply('Error: No se encontró el medio.');
-                const stream  = await downloadContentFromMessage(media, type.replace('Message', ''));
+        const modeText = asDocument
+            ? `Documento${mediaInfo.fileName ? ` (${buildOutputFileName(mediaInfo.fileName, 'video.mp4')})` : ''}`
+            : 'Video';
 
-                // ── Sticker WebP: ffprobe no lo sabe leer (devuelve 0x0, sin
-                // duración y peso NaN), así que se descarga completo — un sticker
-                // pesa poco — y se parsea con node-webpmux (ver parseWebpMeta).
-                const mime = String(media.mimetype || '').toLowerCase();
-                if (type === 'stickerMessage' || mime.includes('webp')) {
-                    const chunks = [];
-                    for await (const chunk of stream) chunks.push(chunk);
-                    const buffer = Buffer.concat(chunks);
-                    if (!buffer.length) return reply('Error: El sticker llegó vacío.');
-                    const meta = await parseWebpMeta(buffer);
-                    if (!meta) return reply('Error: No se pudo leer el sticker WebP.');
-                    const fps = meta.durationSec > 0 && meta.frames > 0
-                        ? (meta.frames / meta.durationSec).toFixed(1) : null;
-                    let r = '> *Información del sticker*\n\n';
-                    r += `> Formato: \`WebP ${meta.isAnimated ? 'animado' : 'estático'}\`\n`;
-                    r += `> Resolución: \`${meta.width && meta.height ? `${meta.width}x${meta.height}` : 'Desconocida'}\`\n`;
-                    r += `> Duración: \`${meta.isAnimated ? formatDuration(meta.durationSec) : '— (estático)'}\`\n`;
-                    if (meta.isAnimated) r += `> Frames: \`${meta.frames}\`${fps ? ` (~${fps} fps)` : ''}\n`;
-                    r += `> Peso: \`${(buffer.length / 1024 / 1024).toFixed(2)} MB\`\n\n`;
-                    r += '> *Audios disponibles*\n';
-                    r += media.audioMessage
-                        ? '- Integrado: `opus` 🔊 (audio del sticker)\n'
-                        : '- `Ninguno`\n';
-                    r += '\n> *Subtítulos disponibles*\n- `Ninguno`\n';
-                    r += '\n_*.dw2 [res] (doc)*_\n_*.dw3 [res] [audio] [sub] (doc)*_\n_*.dw4 (doc)*_\n_*.mi [res] [pesoMB] (doc)*_';
-                    return reply(r);
-                }
+        const statusBase = isMi
+            ? `⚙️ *Comprimiendo video*\n> Resolución: \`${res}p\`\n> Peso objetivo: \`${targetMB} MB\`\n> Modo: \`${modeText}\``
+            : `⚙️ Procesando \`${cmd}\` a \`${res}p\`...\n> Modo: \`${modeText}\``;
 
-                // -v error: suprime advertencias innecesarias
-                // probesize/analyzeduration bajos → lectura de metadata instantánea
-                const ffprobe = spawn('ffprobe', [
-                    '-v', 'error', '-probesize', '100K', '-analyzeduration', '100K',
-                    '-show_streams', '-show_format', '-print_format', 'json', '-i', 'pipe:0'
-                ]);
-                let stdoutData = '';
-                let stdinClosed = false;
-                ffprobe.stdin.on('error', (err) => { if (err.code !== 'EPIPE') console.error('[FFPROBE ERROR]', err); });
-                stream.pipe(ffprobe.stdin);
-                // Cerrar stdin en cuanto ffprobe emita el primer JSON → corta la descarga temprano
-                ffprobe.stdout.on('data', (chunk) => {
-                    stdoutData += chunk;
-                    if (!stdinClosed && stdoutData.includes('"format"')) {
-                        stdinClosed = true;
-                        try { stream.destroy(); ffprobe.stdin.end(); } catch (_) {}
-                    }
-                });
-                ffprobe.on('close', async (code) => {
-                    if (!stdinClosed && stream) stream.destroy();
-                    if (code !== 0 || !stdoutData) return reply('Error al analizar en tiempo real.');
-                    const data        = JSON.parse(stdoutData);
-                    const vStream     = data.streams.find(s => s.codec_type === 'video');
-                    // Guardas: ffprobe devuelve 0x0 / sin duración / sin peso en
-                    // formatos que no entiende (p. ej. WebP) — mejor "Desconocida"
-                    // que un 0x0 / 00:00:00 / NaN MB engañoso.
-                    const resolution  = vStream?.width && vStream?.height ? `${vStream.width}x${vStream.height}` : 'Desconocida';
-                    const durationSec = parseFloat(data.format.duration || 0);
-                    const duration    = Number.isFinite(durationSec) && durationSec > 0 ? formatDuration(durationSec) : 'Desconocida';
-                    const formatName  = data.format.format_long_name ? data.format.format_long_name.split(' / ')[0] : 'Desconocido';
-                    const sizeMB      = Number(data.format.size) / 1024 / 1024;
+        const statusMsg = await reply(`${statusBase}\n\nDescargando y procesando...`);
+        await downloadMediaToFile(mediaInfo, target, input);
 
-                    let r = '> *Información del video*\n\n';
-                    r += `> Formato: \`${formatName}\`\n`;
-                    r += `> Resolución: \`${resolution}\`\n`;
-                    r += `> Duración: \`${duration}\`\n`;
-                    r += `> Peso: \`${Number.isFinite(sizeMB) ? `${sizeMB.toFixed(2)} MB` : 'Desconocido'}\`\n\n`;
-                    const audios = data.streams.filter(s => s.codec_type === 'audio');
-                    r += '> *Audios disponibles*\n';
-                    const audiosSinBandera = [];
-                    audios.forEach((a, i) => {
-                        const lang = (a.tags?.language || 'und').toLowerCase();
-                        if (flags[lang]) {
-                            r += `- Pista ${i + 1}: \`${a.codec_name}\` ${flags[lang]} (\`${lang}\`)\n`;
-                        } else {
-                            audiosSinBandera.push(`- Pista ${i + 1}: \`${a.codec_name}\` (\`${lang}\`)`);
-                        }
-                    });
-                    if (audiosSinBandera.length) r += audiosSinBandera.join('\n') + '\n';
+        const meta = await probeMedia(input);
+        const label = isMi ? `MI ${res}p → ${targetMB}MB` : `${cmd.toUpperCase()} ${res}p`;
+        const reportProgress = createProgressReporter(
+            conn, m.chat, statusMsg, statusBase, label, meta.totalFrames, meta.durationSec
+        );
 
-                    const subs = data.streams.filter(s => s.codec_type === 'subtitle');
-                    r += '\n> *Subtítulos disponibles*\n';
-                    if (subs.length === 0) r += '- `Ninguno`\n';
-                    else {
-                        const subsSinBandera = [];
-                        subs.forEach((s, i) => {
-                            const lang = (s.tags?.language || 'und').toLowerCase();
-                            if (flags[lang]) {
-                                r += `- Pista ${i + 1}: \`${s.codec_name}\` ${flags[lang]} (\`${lang}\`)\n`;
-                            } else {
-                                subsSinBandera.push(`- Pista ${i + 1}: \`${s.codec_name}\` (\`${lang}\`)`);
-                            }
-                        });
-                        if (subsSinBandera.length) r += subsSinBandera.join('\n') + '\n';
-                    }
-                    r += '\n_*.dw2 [res] (doc)*_\n_*.dw3 [res] [audio] [sub] (doc)*_\n_*.dw4 (doc)*_\n_*.mi [res] [pesoMB] (doc)*_';
-                    reply(r);
-                });
-            } catch (e) {
-                console.error('[DW] Error crítico:', e);
-                reply('Error crítico en el análisis de flujo.');
+        if (isMi) {
+            if (!meta.durationSec || meta.durationSec <= 0) {
+                return await reply('❌ No se pudo determinar la duración del video para calcular el peso objetivo.');
             }
+            const inputSizeMB = (await fs.promises.stat(input)).size / 1024 / 1024;
+            const { videoBitrateK, audioBitrateK } = calcVideoBitrate(meta.durationSec, targetMB, PRESET.mi.audioKbps);
+            const maxrateK = Math.floor(videoBitrateK * 1.15);
+            const bufsizeK = Math.floor(videoBitrateK * 2);
+            const sf = getScaleFilter(res, meta.width, meta.height, 'fast_bilinear');
+
+            // Si el archivo original ya pesa menos que el objetivo, evitar inflarlo usando CRF con techo maxrate
+            const rateControlArgs = inputSizeMB <= targetMB * 0.98
+                ? ['-crf', '23', '-maxrate', `${videoBitrateK}k`, '-bufsize', `${bufsizeK}k`]
+                : ['-b:v', `${videoBitrateK}k`, '-maxrate', `${maxrateK}k`, '-bufsize', `${bufsizeK}k`];
+
+            const audioArgs = meta.audios.length > 0
+                ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', `${audioBitrateK}k`, '-ac', audioBitrateK <= 48 ? '1' : '2']
+                : ['-an'];
+
+            const miArgs = [
+                '-i', input,
+                '-map', '0:v:0',
+                '-vf', withWM(sf),
+                '-c:v', 'libx264', ...rateControlArgs,
+                '-pix_fmt', 'yuv420p', '-profile:v', 'main',
+                '-preset', PRESET.mi.preset,
+                '-threads', '0',
+                ...audioArgs,
+                '-movflags', '+faststart', '-y', output
+            ];
+
+            await runFFmpeg(miArgs, reportProgress);
+        } else if (isDw4) {
+            await compressDw4(input, output, {
+                durationSec: meta.durationSec,
+                onProgress: reportProgress
+            });
+        } else if (isDw3) {
+            if (meta.subtitles.length === 0) {
+                return await reply(`❌ Este video no tiene subtítulos integrados. Usá \`.dw2 ${res}${asDocument ? ' doc' : ''}\` en su lugar.`);
+            }
+            if (subNum > meta.subtitles.length) {
+                return await reply(`❌ La pista de subtítulos *${subNum}* no existe. Este video tiene *${meta.subtitles.length}* pista(s).`);
+            }
+            if (meta.audios.length > 0 && audioNum > meta.audios.length) {
+                return await reply(`❌ La pista de audio *${audioNum}* no existe. Este video tiene *${meta.audios.length}* pista(s).`);
+            }
+
+            const aIdx = audioNum - 1;
+            const sIdx = subNum - 1;
+            const selectedSub = meta.subtitles[sIdx];
+            const sf = getScaleFilter(res, meta.width, meta.height, 'fast_bilinear');
+            const audioArgs = meta.audios.length > 0
+                ? ['-map', `0:a:${aIdx}`, '-c:a', 'aac', '-b:a', `${PRESET.dw3.audioKbps}k`, '-ac', '2']
+                : ['-an'];
+
+            const dw3Args = ['-i', input];
+
+            if (selectedSub.isBitmap) {
+                // Subtítulos bitmap (PGS/VobSub/DVB): superposición en resolución original antes de escalar
+                const filterComplex = `[0:v:0][0:s:${sIdx}]overlay=eof_action=pass,${withWM(sf)}[vout]`;
+                dw3Args.push('-filter_complex', filterComplex, '-map', '[vout]');
+            } else {
+                const subFilter = `subtitles='${escapeForFilter(input)}':si=${sIdx}`;
+                dw3Args.push('-map', '0:v:0', '-vf', withWM(`${sf},${subFilter}`));
+            }
+
+            dw3Args.push(
+                ...audioArgs,
+                '-c:v', 'libx264', '-crf', String(PRESET.dw3.crf),
+                '-pix_fmt', 'yuv420p', '-profile:v', 'main',
+                '-preset', PRESET.dw3.preset,
+                '-movflags', '+faststart',
+                '-threads', '0', '-y', output
+            );
+
+            await runFFmpeg(dw3Args, reportProgress);
+        } else {
+            // DW2: sin hardsub, Lanczos + copy de audio seguro (transcodifica solo si no es compatible con MP4)
+            const sf = getScaleFilter(res, meta.width, meta.height, 'lanczos');
+            const primaryAudio = meta.audios[0];
+            const canCopyAudio = primaryAudio
+                && MP4_COPY_AUDIO_CODECS.has(primaryAudio.codec)
+                && primaryAudio.channels <= 2;
+
+            const audioArgs = !primaryAudio
+                ? ['-an']
+                : canCopyAudio
+                    ? ['-map', '0:a:0', '-c:a', 'copy']
+                    : ['-map', '0:a:0', '-c:a', 'aac', '-b:a', `${PRESET.dw2.audioKbps}k`, '-ac', '2'];
+
+            const dw2Args = [
+                '-i', input,
+                '-map', '0:v:0',
+                '-vf', withWM(sf),
+                ...audioArgs,
+                '-c:v', 'libx264', '-crf', String(PRESET.dw2.crf),
+                '-pix_fmt', 'yuv420p', '-profile:v', 'main',
+                '-preset', PRESET.dw2.preset,
+                '-movflags', '+faststart',
+                '-threads', '0', '-y', output
+            ];
+
+            await runFFmpeg(dw2Args, reportProgress);
         }
 
-        // ─────────────────────────────────────────────
-        //  MI — Comprimir a tamaño objetivo (2-pass)
-        // ─────────────────────────────────────────────
-        if (command === 'mi') {
-            if (!quoted) return reply('No detecté la cita. Responde directamente al video.\nUso: *.mi [resolución] [pesoMB]*\nEjemplo: `.mi 720 200mb`');
-            const asDocument = args[args.length - 1]?.toLowerCase() === 'doc';
-            const res        = validRes(args[0]);
-            const targetMB   = args[1] ? parseFloat(args[1].replace(/mb/i, '')) : NaN;
-            if (!res)                         return reply(`❌ Especifica una resolución válida (${RES_MIN}-${RES_MAX}). Ej: \`.mi 720 200mb\``);
-            if (!targetMB || isNaN(targetMB)) return reply('❌ Especifica el peso objetivo. Ej: `.mi 720 200mb`');
-
-            const timestamp = Date.now();
-            const input     = path.resolve(`./temp/mi_in_${timestamp}`);
-            const output    = path.resolve(`./temp/mi_out_${timestamp}.mp4`);
-            const label     = `MI ${res}p → ${targetMB}MB`;
-
-            try {
-                reply(`⚙️ *Comprimiendo video*\n> Resolución: \`${res}p\`\n> Peso objetivo: \`${targetMB} MB\`\n> Modo: \`${asDocument ? 'Documento' : 'Video'}\`\n\nProcesando...`);
-                let success = await downloadMediaStream(quoted, input);
-                if (!success) await downloadFallback(quoted, input);
-
-                // Duración real desde ffprobe (no asumir 30fps)
-                const { totalFrames, durationSec } = getVideoMeta(input);
-
-                const videoBitrateK = calcVideoBitrate(durationSec, targetMB, PRESET.mi.audioKbps);
-                const maxrateK      = Math.floor(videoBitrateK * 1.2);
-                const bufsizeK      = Math.floor(videoBitrateK * 2);
-                const sf            = scaleFast(res);
-
-                // Single-pass CBR — two-pass falla en builds Android de FFmpeg (EINVAL -22)
-                const miArgs = [
-                    '-i', input, '-vf', withWM(sf),
-                    '-c:v', 'libx264', '-b:v', `${videoBitrateK}k`, '-maxrate', `${maxrateK}k`, '-bufsize', `${bufsizeK}k`,
-                    '-pix_fmt', 'yuv420p',
-                    '-preset', PRESET.mi.preset, '-tune', 'fastdecode',
-                    '-threads', '0',
-                    '-c:a', 'aac', '-b:a', `${PRESET.mi.audioKbps}k`, '-ac', '2',
-                    '-movflags', '+faststart', '-y', output
-                ];
-                await runFFmpeg(miArgs, label, totalFrames);
-
-                const finalSizeMB = fs.statSync(output).size / 1024 / 1024;
-                await sendResult({
-                    file: output, asDocument,
-                    caption: `✅ *${res}p* | ${finalSizeMB.toFixed(1)} MB`,
-                    fileName: `video_${res}p_${targetMB}mb.mp4`
-                });
-            } catch (e) {
-                reply(userError(e, 'mi'));
-            } finally {
-                [input, output].forEach(f => {
-                    if (f && fs.existsSync(f)) fs.unlinkSync(f);
-                });
-            }
+        const outStat = await fs.promises.stat(output).catch(() => null);
+        if (!outStat || outStat.size === 0) {
+            throw new Error('El archivo de salida no se generó correctamente.');
         }
 
-        // ─────────────────────────────────────────────
-        //  DW2 / DW3 / DW4 — Reescalar / hardsub / 360p
-        // ─────────────────────────────────────────────
-        if (/^(dw2|dw3|dw4)$/i.test(command)) {
-            if (!quoted) return reply('No detecté la cita. Responde directamente al video.');
-            const isDw4      = command === 'dw4';
-            const isDw3      = command === 'dw3';
-            const asDocument = args[args.length - 1]?.toLowerCase() === 'doc';
-            let res          = isDw4 ? 360 : validRes(args[0]);
-            if (!res) return reply(`❌ Especifica una resolución válida (${RES_MIN}-${RES_MAX}). Ej: \`.dw2 720\``);
-            const timestamp  = Date.now();
-            const input      = `./temp/in_${timestamp}${isDw3 ? '.mkv' : ''}`;
-            const output     = `./temp/out_${timestamp}.mp4`;
-            const label      = `${command.toUpperCase()} ${res}p`;
+        const finalSizeMB = outStat.size / 1024 / 1024;
+        const outMeta = await probeMedia(output);
+        const bitrateKbps = outMeta.bitrateKbps;
 
-            try {
-                reply(`⚙️ Procesando \`${command}\` a \`${res}p\`...\nModo: \`${asDocument ? 'Documento' : 'Video'}\``);
-                let success = await downloadMediaStream(quoted, input);
-                if (!success) await downloadFallback(quoted, input);
+        const targetLabel = Number.isInteger(targetMB) ? String(targetMB) : String(targetMB || '').replace('.', '_');
+        const defaultFileName = isMi
+            ? `video_${res}p_${targetLabel}mb.mp4`
+            : (isDw4 ? 'Video_360p_HD.mp4' : `Video_${res}p.mp4`);
 
-                const { totalFrames, durationSec } = getVideoMeta(input);
-                let ffmpegArgs = ['-i', input];
+        // Si el origen es un documento con nombre propio, se conserva su nombre con extensión .mp4
+        const fileName = buildOutputFileName(mediaInfo.fileName, defaultFileName);
 
-                if (isDw4) {
-                    // Perfil compartido /dw4: Lanczos a 360p, libx264 CRF 26 con
-                    // preset medium, AAC 96k y fuente opcional por WM_FONT_PATH.
-                    // Sin techo de bitrate; centralizado en dw4-compress.js para igualar TioAnime.
-                    await compressDw4(input, output, {
-                        durationSec,
-                        onProgress: data => logFFmpegProgress(label, data, totalFrames)
-                    });
-                } else if (isDw3) {
-                    // DW3: hardsub. Filtro 'subtitles' (compatible con SRT/ASS/PGS)
-                    // vs el antiguo 'ass'. fast_bilinear + pad, pix_fmt yuv420p.
-                    // ✅ Ruta escapada para el filtro (evita romperse con ':' u otros
-                    // caracteres especiales en el path).
-                    const aIdx = safeIndex(args[1]);
-                    const sIdx = safeIndex(args[2]);
-                    ffmpegArgs.push(
-                        '-map', '0:v:0', '-map', `0:a:${aIdx}`,
-                        '-vf', withWM(`${scaleFast(res)},subtitles='${escapeForFilter(input)}':si=${sIdx}`),
-                        '-c:a', 'aac', '-b:a', `${PRESET.dw3.audioKbps}k`,
-                        '-c:v', 'libx264', '-crf', String(PRESET.dw3.crf),
-                        '-pix_fmt', 'yuv420p',
-                        '-preset', PRESET.dw3.preset, '-tune', 'fastdecode',
-                        '-profile:v', 'baseline', '-movflags', '+faststart'
-                    );
-                } else {
-                    // DW2: sin subtítulos, audio copy. lanczos (mejor calidad, sin
-                    // costo significativo sin hardsub). pix_fmt yuv420p + pad.
-                    ffmpegArgs.push(
-                        '-vf', withWM(scaleLanczos(res)),
-                        '-c:a', 'copy',
-                        '-c:v', 'libx264', '-crf', String(PRESET.dw2.crf),
-                        '-pix_fmt', 'yuv420p',
-                        '-preset', PRESET.dw2.preset, '-tune', 'fastdecode',
-                        '-profile:v', 'baseline', '-movflags', '+faststart'
-                    );
-                }
+        const caption = isDw4
+            ? `✅ *360p* | ${finalSizeMB.toFixed(1)} MB${bitrateKbps ? ` | ~${bitrateKbps}k` : ''}\n⚡ _El bitrate real puede variar levemente según la complejidad visual del video_`
+            : `✅ *${res}p* | ${finalSizeMB.toFixed(1)} MB${bitrateKbps ? ` | ~${bitrateKbps}k` : ''}`;
 
-                if (!isDw4) {
-                    ffmpegArgs.push('-threads', '0', '-y', output);
-                    await runFFmpeg(ffmpegArgs, label, totalFrames);
-                }
-
-                // La conversión /dw4 ya se ejecutó con el codificador compartido.
-                // Aquí solo se mide el archivo para preparar el caption.
-                const finalSizeMB = fs.statSync(output).size / 1024 / 1024;
-                const bitrateKbps = getBitrateKbps(output);
-                const caption = isDw4
-                    ? `✅ *360p* | ${finalSizeMB.toFixed(1)} MB${bitrateKbps ? ` | ~${bitrateKbps}k` : ''}\n⚡ _El bitrate real puede variar levemente según la complejidad visual del video_`
-                    : undefined;
-                await sendResult({
-                    file: output, asDocument, caption,
-                    fileName: isDw4 ? 'Video_360p_HD.mp4' : `Video_${res}p.mp4`
-                });
-            } catch (e) {
-                reply(userError(e, command));
-            } finally {
-                if (fs.existsSync(input))  fs.unlinkSync(input);
-                if (fs.existsSync(output)) fs.unlinkSync(output);
-            }
-        }
+        await sendResult({ file: output, asDocument, caption, fileName });
+    } catch (e) {
+        await reply(userError(e, cmd));
     } finally {
-        if (isHeavyCommand) activeChats.delete(m.chat);
+        activeChats.delete(m.chat);
+        activeJobs = Math.max(0, activeJobs - 1);
+        await safeUnlink(input, output);
     }
 };
 
