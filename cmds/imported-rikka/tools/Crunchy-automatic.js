@@ -24,6 +24,8 @@ import {
 } from '../../../src/rikka-support/libraries/anidl.js'
 import { getLatestEpisodes } from './crunchyroll-notify.js'
 import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
+import axios from 'axios'
+import https from 'https'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -274,6 +276,33 @@ function coverCachePath(url) {
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
   return join(COVERS_DIR, `${hash.toString(16)}.jpg`)
 }
+// Descarga de la portada como en search-animeinfo.js: axios con reintentos,
+// User-Agent de navegador y agente IPv4 (la red del bot ya ha cortado
+// handshakes TLS con fetch nativo). Devuelve { data, contentType } o null.
+const coverHttpsAgent = new https.Agent({ keepAlive: false, family: 4 })
+async function downloadCoverBytes(url, retries = 3) {
+  let lastErr
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 20000,
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        httpsAgent: coverHttpsAgent,
+        maxRedirects: 5,
+      })
+      return { data: Buffer.from(res.data), contentType: String(res.headers?.['content-type'] || '') }
+    } catch (err) {
+      lastErr = err
+      const wait = /TLS|socket|ECONNRESET|ETIMEDOUT/.test(err.message || '')
+        ? 1500 * Math.pow(2, i)
+        : 500
+      await new Promise(r => setTimeout(r, wait))
+    }
+  }
+  console.warn(`[Crunchy-automatic] No se pudo bajar la portada ${url}: ${lastErr?.message || lastErr}`)
+  return null
+}
 async function fetchCoverBytes(url) {
   try {
     if (!existsSync(COVERS_DIR)) mkdirSync(COVERS_DIR, { recursive: true })
@@ -282,13 +311,13 @@ async function fetchCoverBytes(url) {
       const bytes = readFileSync(cached)
       if (bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) return bytes
     }
-    const doFetch = globalThis.__crAutoDlCoverFetch || fetch
-    const res = await doFetch(url, { signal: AbortSignal.timeout(15_000) })
-    if (!res?.ok) return null
-    const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase()
+    const doDownload = globalThis.__crAutoDlCoverDownload || downloadCoverBytes
+    const res = await doDownload(url)
+    if (!res?.data) return null
+    const contentType = String(res.contentType || '').toLowerCase()
     const isJpeg = contentType.includes('jpeg') || contentType.includes('jpg') || /\.jpe?g(\?|$)/i.test(url)
     if (!isJpeg) return null
-    const bytes = Buffer.from(await res.arrayBuffer())
+    const bytes = Buffer.from(res.data)
     // JPEG real (FF D8 FF) y tamaño razonable para enviarlo como imagen.
     if (bytes.length < 3 || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
     if (bytes.length > MAX_COVER_BYTES) return null
