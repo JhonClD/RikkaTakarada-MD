@@ -537,7 +537,9 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES && !forceDocument
   const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
-  const captionField = typeof caption === 'string' && caption.trim() ? { caption } : {}
+  // Los documentos (360p, forceDocument) van sin caption: solo el video
+  // lleva el texto. En /cr -test el 720p conserva su caption de prueba.
+  const captionField = !forceDocument && typeof caption === 'string' && caption.trim() ? { caption } : {}
   const thumb = Buffer.isBuffer(videoThumbnail) && videoThumbnail.length ? { jpegThumbnail: videoThumbnail } : {}
   const recipients = [...new Set(targetJids.filter(Boolean))]
   const prior = Array.isArray(alreadySent) ? { video: alreadySent, cover: [] } : (alreadySent || {})
@@ -1173,7 +1175,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
