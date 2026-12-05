@@ -472,18 +472,27 @@ async function fetchCoverBytes(url) {
     if (!res?.data) return null
     const contentType = String(res.contentType || '').toLowerCase()
     const source = Buffer.from(res.data)
-    if (!source.length || source.length > MAX_COVER_SOURCE_BYTES) return null
+    if (!source.length || source.length > MAX_COVER_SOURCE_BYTES) {
+      console.warn(`[Crunchy-automatic] Portada descartada ${url}: tamaño ${source.length} bytes.`)
+      return null
+    }
     const isJpeg = source.length >= 3 && source[0] === 0xFF && source[1] === 0xD8 && source[2] === 0xFF
     const isKnownImage = isJpeg || (source.length >= 8 && source.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
       || (source.length >= 12 && source.toString('ascii', 0, 4) === 'RIFF' && source.toString('ascii', 8, 12) === 'WEBP')
       || (source.length >= 6 && /^GIF8[79]a$/.test(source.toString('ascii', 0, 6)))
-    if (!isKnownImage && !contentType.startsWith('image/')) return null
+    if (!isKnownImage && !contentType.startsWith('image/')) {
+      console.warn(`[Crunchy-automatic] Portada descartada ${url}: no es imagen (content-type ${contentType || 'vacío'}).`)
+      return null
+    }
     const encode = globalThis.__crAutoDlCoverEncode || jpegThumbnail.convertImageToJpeg
     const bytes = isJpeg && source.length <= MAX_COVER_BYTES
       ? source
       : await encode(source, { maxWidth: 720, quality: 4 })
     if (!Buffer.isBuffer(bytes) || bytes.length < 3 || bytes.length > MAX_COVER_BYTES
-      || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
+      || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) {
+      console.warn(`[Crunchy-automatic] Portada descartada ${url}: la conversión no dio un JPEG válido.`)
+      return null
+    }
     try { writeFileSync(cached, bytes) } catch {}
     return bytes
   } catch (err) {
@@ -497,11 +506,21 @@ async function getCoverImage(ep) {
     try { seriesCover = (await getSeriesTitle(ep.series, ep.seasonNumber))?.cover || null } catch {}
   }
   // La portada estable de la serie va primero; la imagen del episodio es respaldo.
-  for (const url of [seriesCover, ep?.image]) {
-    const clean = String(url || '').trim()
-    if (!clean) continue
-    const bytes = await fetchCoverBytes(clean)
-    if (bytes) return bytes
+  const candidates = [seriesCover, ep?.image].map((u) => String(u || '').trim()).filter(Boolean)
+  // Si la primera ronda falla (red, CDN o conversión), se reintenta una vez
+  // tras una espera: una falla transitoria no debe dejar el episodio sin
+  // portada para siempre. La espera se puede acortar en pruebas con
+  // globalThis.__crAutoDlCoverRetryDelayMs.
+  const retryDelayMs = globalThis.__crAutoDlCoverRetryDelayMs ?? 20000
+  for (let round = 0; round < 2; round++) {
+    for (const url of candidates) {
+      const bytes = await fetchCoverBytes(url)
+      if (bytes) return bytes
+    }
+    if (round === 0 && candidates.length) {
+      console.warn(`[Crunchy-automatic] Portada sin bajar para ${ep?.series || ep?.id || 'el episodio'}; reintentando en ${Math.round(retryDelayMs / 1000)} s.`)
+      await new Promise((r) => setTimeout(r, retryDelayMs))
+    }
   }
   console.warn(`[Crunchy-automatic] No se encontró portada para ${ep?.series || ep?.id || 'el episodio'}; se enviará solo el video.`)
   return null
