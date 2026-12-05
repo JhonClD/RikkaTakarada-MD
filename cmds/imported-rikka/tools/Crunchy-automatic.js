@@ -716,6 +716,25 @@ async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
   return renamedPath
 }
 
+// Texto del mensaje de estado de /cr -test: cabecera fija + fase actual.
+// El progreso de AniDL trae { stage, percent, completedParts, totalParts,
+// speedText }; la compresión solo trae el stage; la subida trae stage
+// 'uploading' con la variante.
+function formatTestStatus(ep, progress) {
+  const head = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})`
+  if (!progress) return `${head}\nEsto tarda unos minutos.`
+  const stage = progress.stage || ''
+  if (stage === 'uploading') return `${head}\n📤 Subiendo ${progress.variant || ''}…`
+  if (stage === 'Comprimiendo a 360p' || stage === 'compressing') return `${head}\n🔄 Recomprimiendo a 360p…`
+  if (stage === 'muxing') return `${head}\n🔧 Uniendo audio y video…`
+  if (stage === 'mp4-sync') return `${head}\n🔧 Verificando el archivo…`
+  const pct = typeof progress.percent === 'number' ? ` ${Math.round(progress.percent)}%` : ''
+  const parts = progress.completedParts != null && progress.totalParts
+    ? ` (${progress.completedParts}/${progress.totalParts} partes)` : ''
+  const speed = progress.speedText ? ` · ${progress.speedText}` : ''
+  return `${head}\n📥 Descargando 720p…${pct}${parts}${speed}`
+}
+
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
 // de setup/disco llevan `code` para no gastar intentos en la cola.
 async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onProgress, item = null }) {
@@ -779,6 +798,9 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
       } catch {}
       let sendResult
       try {
+        // Fase de subida: el envío por WhatsApp no reporta progreso, así
+        // que se anuncia la fase (el /cr -test la muestra en su mensaje).
+        try { onProgress?.({ stage: 'uploading', stageLabel: `Subiendo ${variant.label}`, variant: variant.label }) } catch {}
         sendResult = await sendVideoToTargets(
           renamedPath, caption, targetJids, maxBytes,
           index === 0 ? coverImage : null,
@@ -1099,7 +1121,28 @@ async function handler(m, { conn, command, args, isOwner }) {
     }
 
     // /cr -test limpio: los dos archivos van sin caption (solo el nombre).
-    await conn.sendMessage(m.chat, { text: `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.` }, { quoted: m })
+    // El mensaje ⏳ es el tablero del proceso: se edita con cada fase
+    // (descarga, recompresión, subida) y al final con el resultado.
+    const initialStatus = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.`
+    const statusMsg = await conn.sendMessage(m.chat, { text: initialStatus }, { quoted: m })
+    const statusKey = statusMsg?.key || null
+    let lastStatusText = initialStatus
+    let lastEditAt = 0
+    let lastStage = null
+    const editStatus = async (text, force = false) => {
+      if (!statusKey || text === lastStatusText) return
+      if (!force && Date.now() - lastEditAt < 4000) return
+      lastStatusText = text
+      lastEditAt = Date.now()
+      try { await conn.sendMessage(m.chat, { text, edit: statusKey }) } catch {}
+    }
+    // Cierre del tablero: intenta editar; si no se puede, manda mensaje nuevo.
+    const finishStatus = async (text) => {
+      if (statusKey) {
+        try { await conn.sendMessage(m.chat, { text, edit: statusKey }); return } catch {}
+      }
+      await conn.sendMessage(m.chat, { text }, { quoted: m })
+    }
 
     runtime.running = true
     runtime.current = { episodeId: ep.id, series: ep.series || '', epNum: ep.epNum, seasonNumber: ep.seasonNumber, startedAt: Date.now(), progress: null }
@@ -1111,15 +1154,23 @@ async function handler(m, { conn, command, args, isOwner }) {
         ep,
         episodeId: ep.id,
         targetJids: [m.chat],
-        onProgress: (progress) => { runtime.current.progress = progress },
+        onProgress: (progress) => {
+          runtime.current.progress = progress
+          // Cambio de fase: editar de inmediato; % dentro de la fase: cada 4 s.
+          const stageChanged = progress?.stage !== lastStage
+          lastStage = progress?.stage
+          editStatus(formatTestStatus(ep, progress), stageChanged)
+        },
       })
-      return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n${(fileNames || []).map(name => `\`${name}\``).join('\n')}` }, { quoted: m })
+      await finishStatus(`✅ *Descargado y enviado:*\n${(fileNames || []).map(name => `\`${name}\``).join('\n')}`)
+      return
     } catch (err) {
       const msg = String(err?.message || err).slice(0, 300)
       const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
         ? '\n\n💡 Puede ser el token de Crunchyroll: hay que re-hacer el login de AniDL.'
         : ''
-      return conn.sendMessage(m.chat, { text: `❌ *Falló la prueba:*\n${msg}${tokenHint}` }, { quoted: m })
+      await finishStatus(`❌ *Falló la prueba:*\n${msg}${tokenHint}`)
+      return
     } finally {
       if (global.anidlRuntime?.activeJob === testJob) global.anidlRuntime.activeJob = null
       runtime.running = false
@@ -1174,7 +1225,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode, formatTestStatus }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
