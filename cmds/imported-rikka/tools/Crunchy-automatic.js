@@ -1,9 +1,8 @@
 // Crunchy-automatic.js — Auto-descarga de episodios nuevos de Crunchyroll.
 //
-// Al detectar crunchyroll-notify un episodio nuevo, este plugin lo encola, lo
-// descarga con AniDL en segundo plano (uno a la vez), lo renombra con el romaji
-// de AniList, lo envía solo a sus propios grupos de auto-descarga y borra el
-// archivo para no llenar el disco. Sus destinos no modifican los del notifier.
+// Este plugin sondea episodios nuevos por su cuenta, los encola, los descarga
+// con AniDL, renombra con el romaji de AniList y distribuye solo a sus grupos
+// de auto-descarga. No envía avisos ni modifica los destinos del notifier.
 //
 // El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
@@ -30,17 +29,20 @@ const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
 const TMP_DIR = join(__dirname, '../../../tmp/cr-notify')
 const CFG_PATH = join(TMP_DIR, 'crunchyroll-cfg.json')
 const QUEUE_PATH = join(TMP_DIR, 'crunchyroll-autodl.json')
+const SEEN_PATH = join(TMP_DIR, 'crunchyroll-autodl-seen.json')
 
 const WORKER_INTERVAL_MS = 20_000
+const AUTO_DL_POLL_MS = Math.max(60_000, Number(process.env.CR_AUTODL_INTERVAL_MS) || 5 * 60_000)
 const MAX_QUEUE = 50
 const MAX_ATTEMPTS = 3
+const MAX_SEEN_EPISODES = 1000
 const MIN_FREE_BYTES = 2 * 1024 ** 3
 const INLINE_VIDEO_MAX_BYTES = 64 * 1024 * 1024
 
 // Estado global: sobrevive a recargas del plugin.
 const runtime = globalThis.__crAutoDl ??= {
   queue: null, running: false, current: null, lastError: null,
-  timer: null, started: false,
+  timer: null, pollTimer: null, pollRunning: false, started: false,
 }
 
 function loadCfg() {
@@ -76,6 +78,61 @@ function saveQueue() {
     writeFileSync(tmp, JSON.stringify(runtime.queue || [], null, 2))
     renameSync(tmp, QUEUE_PATH)
   } catch {}
+}
+
+function loadAutoDlSeen() {
+  try {
+    const data = JSON.parse(readFileSync(SEEN_PATH, 'utf-8'))
+    return Array.isArray(data) ? data.filter(id => typeof id === 'string') : null
+  } catch { return null }
+}
+function saveAutoDlSeen(ids) {
+  try {
+    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
+    const tmp = `${SEEN_PATH}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify([...new Set(ids)].slice(0, MAX_SEEN_EPISODES)))
+    renameSync(tmp, SEEN_PATH)
+  } catch {}
+}
+function buildAutoDlCaption(ep) {
+  const title = ep?.epTitle ? ` — ${ep.epTitle}` : ''
+  return `📺 *${ep?.series || 'Crunchyroll'}*\n🎬 Episodio ${ep?.epNum ?? '—'}${title}\n${ep?.link || ''}`
+}
+
+async function pollAutoDlEpisodes() {
+  if (runtime.pollRunning) return { skipped: 'running' }
+  if (!normalizeGroupList(loadCfg().autoDlJids).length) return { skipped: 'no_targets' }
+  runtime.pollRunning = true
+  try {
+    const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
+    const episodes = await fetchLatest(50)
+    const valid = Array.isArray(episodes) ? episodes.filter(ep => ep?.id) : []
+    const currentIds = valid.map(ep => String(ep.id))
+    const seen = loadAutoDlSeen()
+    if (seen === null) {
+      // Primer sondeo: establece referencia sin encolar de golpe el catálogo.
+      saveAutoDlSeen(currentIds)
+      return { seeded: currentIds.length }
+    }
+    const seenSet = new Set(seen)
+    const fresh = valid.filter(ep => !seenSet.has(String(ep.id)))
+      .sort((a, b) => (Date.parse(a.airTime || '') || 0) - (Date.parse(b.airTime || '') || 0))
+    const accepted = []
+    for (const ep of fresh) {
+      const added = enqueueAutoDl({ type: 'episode', key: `ep:${ep.id}`, episode: ep }, buildAutoDlCaption(ep))
+      if (added || loadQueue().some(item => item.episodeId === ep.id)) accepted.push(String(ep.id))
+    }
+    // Si la cola está llena, conservar IDs no aceptados para reintentarlos.
+    const acceptedSet = new Set(accepted)
+    const nextSeen = [...currentIds.filter(id => seenSet.has(id) || acceptedSet.has(id)), ...seen]
+    saveAutoDlSeen(nextSeen)
+    return { discovered: fresh.length, queued: accepted.length }
+  } catch (err) {
+    console.error(`[Crunchy-automatic] Error consultando episodios nuevos: ${err?.message || err}`)
+    return { error: String(err?.message || err) }
+  } finally {
+    runtime.pollRunning = false
+  }
 }
 
 function getAutoDlConn() {
@@ -537,9 +594,21 @@ function startAutoDlWorker() {
   }
   runtime.timer = setTimeout(tick, WORKER_INTERVAL_MS)
   runtime.timer.unref?.()
+
+  const poll = async () => {
+    try { await pollAutoDlEpisodes() } finally {
+      if (runtime.started) {
+        runtime.pollTimer = setTimeout(poll, AUTO_DL_POLL_MS)
+        runtime.pollTimer.unref?.()
+      }
+    }
+  }
+  runtime.pollTimer = setTimeout(poll, 1_000)
+  runtime.pollTimer.unref?.()
 }
 
-// Registro para crunchyroll-notify: lo llama al entregar un aviso completo.
+// Compatibilidad: si crunchyroll-notify detecta un episodio, la cola deduplica
+// el evento; el sondeo propio permite seguir funcionando sin destinos de aviso.
 globalThis.__crAutoDlEnqueue = enqueueAutoDl
 
 function normalizeGroupJid(jid) {
@@ -644,6 +713,7 @@ async function handler(m, { conn, command, args, isOwner }) {
         cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
       }
       saveCfg(cfg)
+      if (action === 'on') void pollAutoDlEpisodes()
       const central = getAutoDlTargets(cfg)[0]
       return conn.sendMessage(m.chat, {
         text: action === 'on'
@@ -678,6 +748,7 @@ async function handler(m, { conn, command, args, isOwner }) {
   const lines = [
     '📥 *Crunchy-automatic*',
     '',
+    `Sondeo independiente: cada *${Math.round(AUTO_DL_POLL_MS / 60_000)} min*`,
     isGroup
       ? `Este grupo: *${groupOn ? 'ON ✅' : 'OFF ⏸️'}*`
       : `Estado global: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}*`,
@@ -713,7 +784,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
+export { enqueueAutoDl, pollAutoDlEpisodes, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
