@@ -22,6 +22,7 @@ import {
 } from '../../../src/rikka-support/libraries/anidl.js'
 import { getCronIntervalMs, getLatestEpisodes, getSeriesTitle } from './crunchyroll-notify.js'
 import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
+import { compressDw4 } from '../../../src/rikka-support/libraries/dw4-compress.js'
 import axios from 'axios'
 import https from 'https'
 
@@ -375,13 +376,13 @@ function resolveSeason(ep) {
   return { number, title: sanitizeFileNamePart(cleaned) || 'Sin título' }
 }
 
-function buildAutoDlFileName(ep, ext = '.mp4') {
+function buildAutoDlFileName(ep, ext = '.mp4', quality = '1080p') {
   const num = String(ep?.epNum ?? 0).padStart(2, '0')
   const { number: season, title: romaji } = resolveSeason(ep)
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
-  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${AUTO_DL_QUALITY_LABEL}) [[𝗖𝗜𝗗]]${cleanExt}`
+  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
 }
 
 function enqueueAutoDl(notification) {
@@ -582,25 +583,118 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   return { sent: sentJids.length, sentJids, failedJids, failedCoverJids, skipped: false }
 }
 
-// Calidad de descarga: por ahora -q 1 (~240p). Para subirla, cambia solo
-// este número (0 = máxima, 5 = 1080p) y el nombre del archivo sigue solo.
-const AUTO_DL_QUALITY = 1
-const AUTO_DL_QUALITY_LABEL = { 0: '1080p', 1: '240p', 2: '360p', 3: '480p', 4: '720p', 5: '1080p' }[AUTO_DL_QUALITY] || '1080p'
+// Calidades que se envían por episodio: 1080p (-q 5) y 720p (-q 4) se
+// descargan con AniDL; la de 360p se recomprime desde la 720p con
+// dw4-compress.js (la misma compresión de /dw4, con marca By:CID).
+// El nombre de cada archivo lleva su calidad.
+const AUTO_DL_VARIANTS = [
+  { label: '1080p', quality: 5 },
+  { label: '720p', quality: 4 },
+  { label: '360p', from: '720p' },
+]
 // Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
-// latino y castellano sin hardsub; todos en -q 1 y mp4. Los
-// subtítulos siguen siendo todos (--dlsubs all, por defecto de la librería).
-// Otros audios usan el mismo patrón: su dub, -q 1 y mp4.
-const AUTO_DL_OPTIONS = {
-  'ja-JP': `mp4 -q ${AUTO_DL_QUALITY} --dubLang jpn --hslang es-419`,
-  'es-419': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-419`,
-  'es-ES': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-ES`,
-}
-function buildAutoDlOptions(ep) {
-  const text = AUTO_DL_OPTIONS[ep?.audioLocale]
+// latino y castellano sin hardsub; todos en mp4. Los subtítulos siguen
+// siendo todos (--dlsubs all, por defecto de la librería). Otros audios
+// usan el mismo patrón: su dub y mp4.
+function buildAutoDlOptions(ep, quality = 5) {
+  const q = Number(quality) || 5
+  const text = {
+    'ja-JP': `mp4 -q ${q} --dubLang jpn --hslang es-419`,
+    'es-419': `mp4 -q ${q} --dubLang spa-419`,
+    'es-ES': `mp4 -q ${q} --dubLang spa-ES`,
+  }[ep?.audioLocale]
   if (text) return parseOptions(text)
   const dub = normalizeDubLanguage(ep?.audioLocale || 'ja-JP')
-  return parseOptions(`mp4 -q ${AUTO_DL_QUALITY}`, { dubLanguage: dub })
+  return parseOptions(`mp4 -q ${q}`, { dubLanguage: dub })
 }
+// Archivos ya obtenidos para un item de la cola, por calidad
+// ({ '1080p': ruta, '720p': ruta, '360p': ruta }). Un reintento reutiliza
+// lo que ya se descargó o recomprimió en vez de volver a hacerlo todo.
+// Migra el campo viejo (un solo archivo 240p): esa calidad ya no se envía,
+// así que se borra el archivo y se empieza de cero.
+function getDownloadedFiles(item) {
+  if (!item) return {}
+  if (item.downloadedFile && !item.downloadedFiles) {
+    try { unlinkSync(item.downloadedFile) } catch {}
+    item.downloadedFile = null
+  }
+  if (!item.downloadedFiles || typeof item.downloadedFiles !== 'object' || Array.isArray(item.downloadedFiles)) item.downloadedFiles = {}
+  return item.downloadedFiles
+}
+// Estado de entrega ya guardado para una calidad ({ video: [], cover: [] }).
+// El formato viejo (plano, de un solo archivo) se ignora: era de la 240p.
+function getVariantSent(item, label) {
+  const sub = item?.alreadySent && typeof item.alreadySent === 'object' && !Array.isArray(item.alreadySent)
+    ? item.alreadySent[label]
+    : null
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) return { video: [], cover: [] }
+  return {
+    video: Array.isArray(sub.video) ? sub.video : [],
+    cover: Array.isArray(sub.cover) ? sub.cover : [],
+  }
+}
+function deleteDownloadedFiles(item) {
+  const files = item ? getDownloadedFiles(item) : {}
+  for (const path of Object.values(files)) { try { if (path) unlinkSync(path) } catch {} }
+  if (item) item.downloadedFiles = {}
+}
+
+// Descarga una calidad con AniDL y la renombra con su etiqueta.
+async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress }) {
+  const options = buildAutoDlOptions(ep, variant.quality)
+  const argv = buildCommand(setup.executable, episodeId, options)
+  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, ${variant.label}, audio ${options.dubLanguage || ''})...`)
+  const runner = globalThis.__crAutoDlRunner || runAniDLDownload
+  const result = await runner({
+    executable: setup.executable,
+    argv,
+    workDir: setup.workDir,
+    outputDir: setup.outputDir,
+    timeoutMs: (setup.timeoutSeconds || 10800) * 1000,
+    onProgress,
+  })
+  if (!result?.videos?.length) throw new Error(`AniDL no generó ningún video (${variant.label}).`)
+  // Esta configuración solicita un idioma/calidad; normalmente AniDL produce un
+  // único video. Si devuelve extras, el episodio conserva la primera salida.
+  const filePath = result.videos[0]
+  const newName = buildAutoDlFileName(ep, extname(filePath), variant.label)
+  let renamedPath = join(dirname(filePath), newName)
+  if (renamedPath !== filePath) {
+    let n = 2
+    while (existsSync(renamedPath)) {
+      renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
+      n++
+    }
+    try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+  }
+  return renamedPath
+}
+
+// Recomprime una variante ya descargada a 360p con dw4-compress.js
+// (la misma compresión de /dw4: 360p, CRF 26, marca By:CID).
+async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
+  const outPath = join(dirname(sourcePath), `${basename(sourcePath, extname(sourcePath))}-360p-tmp${extname(sourcePath) || '.mp4'}`)
+  const doCompress = globalThis.__crAutoDlCompressDw4 || compressDw4
+  console.log(`[Crunchy-automatic] Recomprimiendo a 360p ${ep.series || ''} Ep ${ep.epNum ?? ''}...`)
+  const result = await doCompress(sourcePath, outPath, {
+    label: 'DW4-360p',
+    onProgress: onProgress ? () => { try { onProgress({ stage: 'Comprimiendo a 360p' }) } catch {} } : undefined,
+  })
+  const produced = result?.filePath || outPath
+  if (!existsSync(produced)) throw new Error('La compresión a 360p no generó archivo.')
+  const newName = buildAutoDlFileName(ep, extname(produced), '360p')
+  let renamedPath = join(dirname(produced), newName)
+  if (renamedPath !== produced) {
+    let n = 2
+    while (existsSync(renamedPath)) {
+      renamedPath = join(dirname(produced), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
+      n++
+    }
+    try { renameSync(produced, renamedPath) } catch { renamedPath = produced }
+  }
+  return renamedPath
+}
+
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
 // de setup/disco llevan `code` para no gastar intentos en la cola.
 async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onProgress, item = null }) {
@@ -623,90 +717,94 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
     throw err
   }
 
-  let downloadPaths = item?.downloadedFile && existsSync(item.downloadedFile) ? [item.downloadedFile] : []
-  if (!downloadPaths.length) {
-    if (item) item.downloadedFile = null
-    const options = buildAutoDlOptions(ep)
-    const argv = buildCommand(setup.executable, episodeId, options)
-    console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, audio ${options.dubLanguage || ''})...`)
-    const runner = globalThis.__crAutoDlRunner || runAniDLDownload
-    const result = await runner({
-      executable: setup.executable,
-      argv,
-      workDir: setup.workDir,
-      outputDir: setup.outputDir,
-      timeoutMs: (setup.timeoutSeconds || 10800) * 1000,
-      onProgress,
-    })
-    if (!result?.videos?.length) throw new Error('AniDL no generó ningún video.')
-    // Esta configuración solicita un idioma/calidad; normalmente AniDL produce un
-    // único video. Si devuelve extras, el episodio conserva la primera salida.
-    const filePath = result.videos[0]
-    const newName = buildAutoDlFileName(ep, extname(filePath))
-    let renamedPath = join(dirname(filePath), newName)
-    if (renamedPath !== filePath) {
-      let n = 2
-      while (existsSync(renamedPath)) {
-        renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
-        n++
-      }
-      try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+  const downloadedFiles = getDownloadedFiles(item)
+  const producedPaths = []
+  const ensureVariant = async (variant) => {
+    const existing = downloadedFiles[variant.label]
+    if (existing && existsSync(existing)) return existing
+    let produced
+    if (variant.from) {
+      const sourceVariant = AUTO_DL_VARIANTS.find(v => v.label === variant.from)
+      const sourcePath = await ensureVariant(sourceVariant)
+      produced = await compressAutoDlVariant({ sourcePath, ep, onProgress })
+    } else {
+      produced = await downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress })
     }
-    downloadPaths = [renamedPath]
-    if (item) {
-      item.downloadedFile = renamedPath
-      saveQueue()
-    }
+    downloadedFiles[variant.label] = produced
+    producedPaths.push(produced)
+    if (item) saveQueue()
+    return produced
+  }
+  // Las 3 variantes en orden: 1080p y 720p descargadas, 360p recomprimida
+  // desde la 720p. Un reintento reutiliza las que ya existen.
+  const variantPaths = []
+  for (const variant of AUTO_DL_VARIANTS) {
+    variantPaths.push({ variant, path: await ensureVariant(variant) })
   }
   const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
   const coverImage = await getCoverImage(ep)
+  const fileNames = []
   let sentJids = []
-  let fileName = basename(downloadPaths[0])
-  for (const renamedPath of downloadPaths) {
-    fileName = basename(renamedPath)
-    // Miniatura del propio video (primer fotograma con ffmpeg); si falla,
-    // el video se envía igual y WhatsApp genera la miniatura solo.
-    let videoThumbnail = null
-    try {
-      const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
-      videoThumbnail = await createThumb(renamedPath)
-    } catch {}
-    let sendResult
-    try {
-      sendResult = await sendVideoToTargets(
-        renamedPath, caption, targetJids, maxBytes, coverImage, videoThumbnail,
-        item?.alreadySent || {},
-        delivered => { if (item) { item.alreadySent = delivered; saveQueue() } },
-      )
-    } catch (err) {
-      console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
-      const sendError = err instanceof Error ? err : new Error(String(err))
-      if (item?.alreadySent) sendError.crAutoDlAlreadySent = { ...item.alreadySent }
-      if (!item) { try { unlinkSync(renamedPath) } catch {} }
-      throw sendError
-    }
-    sentJids = sendResult.sentJids || []
-    if (sendResult.failedJids?.length || sendResult.failedCoverJids?.length || sendResult.skipped || sendResult.sent === 0) {
-      const failureDetails = [
-        sendResult.failedJids?.length ? `faltó enviar a ${sendResult.failedJids.length} grupo(s)` : '',
-        sendResult.failedCoverJids?.length ? `falló la portada en ${sendResult.failedCoverJids.length} grupo(s)` : '',
-      ].filter(Boolean).join('; ')
-      const err = new Error(sendResult.skipped
-        ? 'El video supera el tamaño máximo permitido por WhatsApp.'
-        : `Entrega parcial: ${failureDetails || `faltó enviar a ${targetJids.length} grupo(s)`}.`)
-      err.code = sendResult.skipped ? 'FILE_TOO_LARGE' : 'PARTIAL_DELIVERY'
-      err.crAutoDlAlreadySent = {
-        ...(item?.alreadySent || {}),
-        video: [...sentJids],
-        cover: [...(item?.alreadySent?.cover || [])],
+  try {
+    for (let index = 0; index < variantPaths.length; index++) {
+      const { variant, path: renamedPath } = variantPaths[index]
+      fileNames.push(basename(renamedPath))
+      // Miniatura del propio video (primer fotograma con ffmpeg); si falla,
+      // el video se envía igual y WhatsApp genera la miniatura solo.
+      let videoThumbnail = null
+      try {
+        const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
+        videoThumbnail = await createThumb(renamedPath)
+      } catch {}
+      let sendResult
+      try {
+        sendResult = await sendVideoToTargets(
+          renamedPath, caption, targetJids, maxBytes,
+          index === 0 ? coverImage : null,
+          videoThumbnail,
+          getVariantSent(item, variant.label),
+          delivered => {
+            if (item) {
+              if (!item.alreadySent || typeof item.alreadySent !== 'object' || Array.isArray(item.alreadySent)) item.alreadySent = {}
+              item.alreadySent[variant.label] = delivered
+              saveQueue()
+            }
+          },
+        )
+      } catch (err) {
+        console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
+        const sendError = err instanceof Error ? err : new Error(String(err))
+        if (item?.alreadySent) sendError.crAutoDlAlreadySent = { ...item.alreadySent }
+        throw sendError
       }
-      if (!item) { try { unlinkSync(renamedPath) } catch {} }
-      throw err
+      sentJids = sendResult.sentJids || []
+      if (sendResult.failedJids?.length || sendResult.failedCoverJids?.length || sendResult.skipped || sendResult.sent === 0) {
+        const failureDetails = [
+          sendResult.failedJids?.length ? `faltó enviar a ${sendResult.failedJids.length} grupo(s)` : '',
+          sendResult.failedCoverJids?.length ? `falló la portada en ${sendResult.failedCoverJids.length} grupo(s)` : '',
+        ].filter(Boolean).join('; ')
+        const err = new Error(sendResult.skipped
+          ? 'El video supera el tamaño máximo permitido por WhatsApp.'
+          : `Entrega parcial (${variant.label}): ${failureDetails || `faltó enviar a ${targetJids.length} grupo(s)`}.`)
+        err.code = sendResult.skipped ? 'FILE_TOO_LARGE' : 'PARTIAL_DELIVERY'
+        err.crAutoDlAlreadySent = {
+          ...(item?.alreadySent || {}),
+          [variant.label]: {
+            video: [...sentJids],
+            cover: [...getVariantSent(item, variant.label).cover],
+          },
+        }
+        throw err
+      }
     }
-    if (!item) { try { unlinkSync(renamedPath) } catch {} }
+  } finally {
+    // Sin item (prueba manual): borrar lo que se produjo en este intento.
+    if (!item) {
+      for (const path of producedPaths) { try { unlinkSync(path) } catch {} }
+    }
   }
   console.log(`[Crunchy-automatic] Entrega completa ${episodeId} a ${sentJids.length} grupo(s).`)
-  return { fileName, sentJids }
+  return { fileNames, fileName: fileNames[0] || '', sentJids }
 }
 
 async function processAutoDlQueueOnce() {
@@ -730,7 +828,7 @@ async function processAutoDlQueueOnce() {
       onProgress: (progress) => { runtime.current.progress = progress },
     })
     queue.shift()
-    if (item.downloadedFile) { try { unlinkSync(item.downloadedFile) } catch {} }
+    deleteDownloadedFiles(item)
     clearAutoDlCooldown(item.episodeId)
     recordAutoDlSuccess(item.episode, result.sentJids?.length || targetJids.length, Date.now() - startedAt)
     saveQueue()
@@ -751,7 +849,7 @@ async function processAutoDlQueueOnce() {
       queue.shift()
       setAutoDlCooldown(item.episodeId, err)
       forgetAutoDlSeen(item.episodeId)
-      if (item.downloadedFile) { try { unlinkSync(item.downloadedFile) } catch {} }
+      deleteDownloadedFiles(item)
       console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${MAX_ATTEMPTS} intentos.`)
     }
     saveQueue()
@@ -987,14 +1085,14 @@ async function handler(m, { conn, command, args, isOwner }) {
     const testJob = { target: { id: ep.id }, startedAt: Date.now(), chat: m.chat, sender: m.sender }
     global.anidlRuntime.activeJob = testJob
     try {
-      const { fileName } = await downloadAndSendEpisode({
+      const { fileNames } = await downloadAndSendEpisode({
         ep,
         episodeId: ep.id,
         targetJids: [m.chat],
         caption,
         onProgress: (progress) => { runtime.current.progress = progress },
       })
-      return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n\`${fileName}\`` }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n${(fileNames || []).map(name => `\`${name}\``).join('\n')}` }, { quoted: m })
     } catch (err) {
       const msg = String(err?.message || err).slice(0, 300)
       const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
@@ -1037,7 +1135,7 @@ async function handler(m, { conn, command, args, isOwner }) {
   if (command === 'crdl' && action === 'clear') {
     const queue = loadQueue()
     const n = queue.length
-    for (const item of queue) if (item.downloadedFile) { try { unlinkSync(item.downloadedFile) } catch {} }
+    for (const item of queue) deleteDownloadedFiles(item)
     runtime.queue = []
     saveQueue()
     return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
@@ -1055,7 +1153,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
