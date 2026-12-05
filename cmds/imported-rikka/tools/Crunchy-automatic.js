@@ -50,6 +50,7 @@ const runtime = globalThis.__crAutoDl ??= {
   queue: null, running: false, current: null, lastError: null,
   timer: null, watchdogTimer: null,
   started: false, lastDetected: null, connection: null,
+  lastErrorNotice: null, lastErrorNoticeAt: 0,
 }
 runtime.watchdogTimer ??= null
 runtime.lastDetected ??= null
@@ -162,6 +163,21 @@ function recordAutoDlError(ep, error) {
     at: Date.now(),
   }
   writeJsonAtomic(STATS_PATH, stats)
+}
+
+// Errores: solo al primer grupo configurado (el central). Los demás grupos
+// quedan limpios: nunca reciben avisos de error.
+async function notifyCentralError(text) {
+  const targets = getAutoDlTargets(loadCfg())
+  const central = targets[0]
+  if (!central) return false
+  try {
+    await withLiveSocket(live => live.sendMessage(central, { text }))
+    return true
+  } catch (err) {
+    console.error(`[Crunchy-automatic] No se pudo avisar el error al grupo central: ${err.message}`)
+    return false
+  }
 }
 function loadAutoDlFailures() {
   const value = readJsonFile(FAILED_PATH, {})
@@ -895,6 +911,16 @@ async function processAutoDlQueueOnce() {
       forgetAutoDlSeen(item.episodeId)
       deleteDownloadedFiles(item)
       console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${MAX_ATTEMPTS} intentos.`)
+      // Aviso de error: solo al grupo central; los demás quedan limpios.
+      // Un mismo error no se vuelve a avisar en 1 h (ej: token caído).
+      const noticeKey = item.lastError || ''
+      if (noticeKey !== runtime.lastErrorNotice || Date.now() - (runtime.lastErrorNoticeAt || 0) >= 3600_000) {
+        runtime.lastErrorNotice = noticeKey
+        runtime.lastErrorNoticeAt = Date.now()
+        const ep = item.episode || {}
+        const epLabel = `Episodio ${ep.epNum ?? ''}${ep.seasonNumber > 1 ? ` (T${ep.seasonNumber})` : ''}`
+        void notifyCentralError(`❌ *Error en Crunchy-automatic*\n\n📺 *${ep.series || 'Sin título'}* — ${epLabel}\n💬 ${String(item.lastError || '').slice(0, 300)}\n🗑 Descartado tras ${MAX_ATTEMPTS} intentos.`)
+      }
     }
     saveQueue()
     return { processed: false, reason: 'error', error: item.lastError }
