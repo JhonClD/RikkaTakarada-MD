@@ -11,7 +11,6 @@
 // crdl [on|off|clear|test] se mantiene como compatibilidad con el comando anterior.
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
 import { join, dirname, basename, extname } from 'path'
-import { spawn } from 'child_process'
 import { fileURLToPath } from 'url'
 import {
   parseOptions,
@@ -279,13 +278,13 @@ function resolveSeason(ep) {
   return { number, title: sanitizeFileNamePart(cleaned) || 'Sin título' }
 }
 
-function buildAutoDlFileName(ep, ext = '.mp4', quality = '1080p') {
+function buildAutoDlFileName(ep, ext = '.mp4') {
   const num = String(ep?.epNum ?? 0).padStart(2, '0')
   const { number: season, title: romaji } = resolveSeason(ep)
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
-  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${AUTO_DL_QUALITY_LABEL}) [[𝗖𝗜𝗗]]${cleanExt}`
 }
 
 function enqueueAutoDl(notification) {
@@ -430,57 +429,24 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   return { sent, skipped: false }
 }
 
-// AniDL descarga una fuente 1080p; FFmpeg crea y envía tres versiones recomprimidas.
-const AUTO_DL_SOURCE_QUALITY = 5
-const AUTO_DL_VARIANTS = [
-  { label: '1080p', height: 1080 },
-  { label: '720p', height: 720 },
-  { label: '360p', height: 360 },
-]
-const AUTO_DL_TRANSCODE_TIMEOUT_MS = Math.max(60_000, Number(process.env.CR_AUTODL_TRANSCODE_TIMEOUT_MS) || 6 * 60 * 60_000)
+// Calidad de descarga: por ahora -q 1 (~240p). Para subirla, cambia solo
+// este número (0 = máxima, 5 = 1080p) y el nombre del archivo sigue solo.
+const AUTO_DL_QUALITY = 1
+const AUTO_DL_QUALITY_LABEL = { 0: '1080p', 1: '240p', 2: '360p', 3: '480p', 4: '720p', 5: '1080p' }[AUTO_DL_QUALITY] || '1080p'
 // Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
-// latino y castellano sin hardsub; todos descargan la fuente en 1080p.
+// latino y castellano sin hardsub; todos en -q 1 y mp4. Los
+// subtítulos siguen siendo todos (--dlsubs all, por defecto de la librería).
+// Otros audios usan el mismo patrón: su dub, -q 1 y mp4.
 const AUTO_DL_OPTIONS = {
-  'ja-JP': `mp4 -q ${AUTO_DL_SOURCE_QUALITY} --dubLang jpn --hslang es-419`,
-  'es-419': `mp4 -q ${AUTO_DL_SOURCE_QUALITY} --dubLang spa-419`,
-  'es-ES': `mp4 -q ${AUTO_DL_SOURCE_QUALITY} --dubLang spa-ES`,
+  'ja-JP': `mp4 -q ${AUTO_DL_QUALITY} --dubLang jpn --hslang es-419`,
+  'es-419': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-419`,
+  'es-ES': `mp4 -q ${AUTO_DL_QUALITY} --dubLang spa-ES`,
 }
 function buildAutoDlOptions(ep) {
   const text = AUTO_DL_OPTIONS[ep?.audioLocale]
   if (text) return parseOptions(text)
   const dub = normalizeDubLanguage(ep?.audioLocale || 'ja-JP')
-  return parseOptions(`mp4 -q ${AUTO_DL_SOURCE_QUALITY}`, { dubLanguage: dub })
-}
-
-function transcodeAutoDlVariant(inputPath, outputPath, variant) {
-  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg'
-  const args = [
-    '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', inputPath,
-    '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
-    '-vf', `scale=-2:min(ih\\,${variant.height})`,
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '128k', '-c:s', 'mov_text',
-    '-map_metadata', '0', '-map_chapters', '0', '-movflags', '+faststart',
-    '-max_muxing_queue_size', '2048', outputPath,
-  ]
-  return new Promise((resolve, reject) => {
-    let stderr = ''
-    let timedOut = false
-    let child
-    try { child = spawn(ffmpeg, args, { stdio: ['ignore', 'ignore', 'pipe'] }) } catch (err) { reject(err); return }
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM') }, AUTO_DL_TRANSCODE_TIMEOUT_MS)
-    child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-6000) })
-    child.once('error', (err) => { clearTimeout(timer); reject(err) })
-    child.once('close', (code) => {
-      clearTimeout(timer)
-      if (timedOut) return reject(new Error(`FFmpeg excedió el límite de ${Math.round(AUTO_DL_TRANSCODE_TIMEOUT_MS / 60_000)} minutos al crear ${variant.label}.`))
-      if (code !== 0) return reject(new Error(`FFmpeg no pudo crear ${variant.label} (código ${code}): ${stderr.trim().slice(-1200)}`))
-      try {
-        if (!statSync(outputPath).size) throw new Error('archivo vacío')
-        resolve(outputPath)
-      } catch (err) { reject(new Error(`FFmpeg no generó ${variant.label}: ${err.message}`)) }
-    })
-  })
+  return parseOptions(`mp4 -q ${AUTO_DL_QUALITY}`, { dubLanguage: dub })
 }
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
 // de setup/disco llevan `code` para no gastar intentos en la cola.
@@ -488,11 +454,6 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
   const setup = resolveAniDLSetup()
   if (!setup.ready || !setup.workDir || !setup.outputDir || !setup.executable) {
     const err = new Error('AniDL no está listo en este servidor.')
-    err.code = 'NOT_READY'
-    throw err
-  }
-  if (setup.muxers?.ffmpeg === false && !process.env.FFMPEG_PATH) {
-    const err = new Error('FFmpeg no está instalado o no está disponible en PATH; se necesita para crear 1080p, 720p y 360p.')
     err.code = 'NOT_READY'
     throw err
   }
@@ -531,44 +492,39 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
   const coverImage = await getCoverImage(ep)
   let sentAny = false
   let fileName = ''
-  for (const sourcePath of result.videos) {
-    try {
-      for (const [index, variant] of AUTO_DL_VARIANTS.entries()) {
-        const desiredName = buildAutoDlFileName(ep, '.mp4', variant.label)
-        const ext = extname(desiredName)
-        const stem = desiredName.slice(0, -ext.length)
-        let outputPath = join(dirname(sourcePath), desiredName)
-        let duplicate = 2
-        while (existsSync(outputPath)) outputPath = join(dirname(sourcePath), `${stem} (${duplicate++})${ext}`)
-        console.log(`[Crunchy-automatic] Recomprimiendo ${basename(sourcePath)} a ${variant.label}...`)
-        try {
-          await transcodeAutoDlVariant(sourcePath, outputPath, variant)
-          // Miniatura del propio video; si falla, WhatsApp genera una automáticamente.
-          let videoThumbnail = null
-          try {
-            const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
-            videoThumbnail = await createThumb(outputPath)
-          } catch {}
-          const sendResult = await sendVideoToTargets(
-            conn, outputPath, caption, targetJids, maxBytes,
-            index === 0 ? coverImage : null, videoThumbnail,
-          )
-          if (sendResult.sent > 0) {
-            sentAny = true
-            if (!fileName) fileName = basename(outputPath)
-          }
-        } finally {
-          try { unlinkSync(outputPath) } catch {}
-        }
+  for (const filePath of result.videos) {
+    // Renombra con el romaji de AniList antes de enviar.
+    const newName = buildAutoDlFileName(ep, extname(filePath))
+    let renamedPath = join(dirname(filePath), newName)
+    if (renamedPath !== filePath) {
+      let n = 2
+      while (existsSync(renamedPath)) {
+        renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
+        n++
       }
-    } finally {
-      // El fuente 1080p solo se conserva mientras se generan secuencialmente las variantes.
-      try { unlinkSync(sourcePath) } catch {}
+      try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
     }
+    fileName = basename(renamedPath)
+    // Miniatura del propio video (primer fotograma con ffmpeg); si falla,
+    // el video se envía igual y WhatsApp genera la miniatura solo.
+    let videoThumbnail = null
+    try {
+      const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
+      videoThumbnail = await createThumb(renamedPath)
+    } catch {}
+    let sendResult
+    try {
+      sendResult = await sendVideoToTargets(conn, renamedPath, caption, targetJids, maxBytes, coverImage, videoThumbnail)
+    } catch (err) {
+      console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
+      sendResult = { sent: 0, skipped: false }
+    }
+    if (sendResult.sent > 0) sentAny = true
+    try { unlinkSync(renamedPath) } catch {}
   }
 
   if (!sentAny) throw new Error('No se pudo enviar el video a ningún grupo.')
-  console.log(`[Crunchy-automatic] Enviadas variantes ${AUTO_DL_VARIANTS.map(v => v.label).join(', ')} y limpiados los temporales de ${episodeId}.`)
+  console.log(`[Crunchy-automatic] Enviado y limpiado ${episodeId}.`)
   return { fileName }
 }
 
