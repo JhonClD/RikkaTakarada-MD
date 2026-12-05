@@ -526,7 +526,7 @@ async function getCoverImage(ep) {
   return null
 }
 
-async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, coverImage = null, videoThumbnail = null, alreadySent = {}, onDelivered = null) {
+async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, coverImage = null, videoThumbnail = null, alreadySent = {}, onDelivered = null, forceDocument = false) {
   const stat = statSync(filePath)
   const fileName = basename(filePath)
   const ext = extname(fileName).toLowerCase()
@@ -535,7 +535,7 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
     return { sent: 0, skipped: true }
   }
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
-  const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
+  const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES && !forceDocument
   const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
   const captionField = typeof caption === 'string' && caption.trim() ? { caption } : {}
   const thumb = Buffer.isBuffer(videoThumbnail) && videoThumbnail.length ? { jpegThumbnail: videoThumbnail } : {}
@@ -548,7 +548,7 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   const failedJids = []
   const failedCoverJids = []
   let centralVideoMessage = null
-  const videoPayload = () => inlineVideo
+  const filePayload = () => inlineVideo
     ? { video: { url: filePath }, mimetype, fileName, ...captionField, ...thumb }
     : { document: { stream: createReadStream(filePath) }, mimetype, fileName, ...captionField, ...thumb }
 
@@ -582,13 +582,13 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
         } catch (forwardError) {
           if (CONNECTION_ERROR_RE.test(forwardError.message)) throw forwardError
           console.warn(`[Crunchy-automatic] Reenvío central no disponible para ${jid}; envío directo: ${forwardError.message}`)
-          message = await withLiveSocket(live => live.sendMessage(jid, videoPayload()))
+          message = await withLiveSocket(live => live.sendMessage(jid, filePayload()))
         }
       } else {
         if (index > 0 && !centralVideoMessage) {
           console.warn(`[Crunchy-automatic] No hay mensaje central disponible para ${jid} (reintento parcial); envío directo para completar la entrega.`)
         }
-        message = await withLiveSocket(live => live.sendMessage(jid, videoPayload()))
+        message = await withLiveSocket(live => live.sendMessage(jid, filePayload()))
       }
       if (index === 0) centralVideoMessage = message || null
       sentJids.push(jid)
@@ -604,11 +604,12 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
 
 // Calidades que se envían por episodio: la 720p (-q 3) se descarga con
 // AniDL; la de 360p se recomprime desde la 720p con dw4-compress.js
-// (la misma compresión de /dw4, con marca By:CID).
+// (la misma compresión de /dw4, con marca By:CID). La 360p se envía como
+// documento (no como video), con su nombre (360p).
 // El nombre de cada archivo lleva su calidad.
 const AUTO_DL_VARIANTS = [
   { label: '720p', quality: 3 },
-  { label: '360p', from: '720p' },
+  { label: '360p', from: '720p', asDocument: true },
 ]
 // Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
 // latino y castellano sin hardsub; todos en mp4. Los subtítulos siguen
@@ -788,6 +789,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
               saveQueue()
             }
           },
+          variant.asDocument === true,
         )
       } catch (err) {
         console.error(`[Crunchy-automatic] Error enviando ${renamedPath}: ${err.message}`)
