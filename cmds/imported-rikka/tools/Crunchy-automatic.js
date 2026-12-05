@@ -4,7 +4,8 @@
 // con AniDL, renombra con el romaji de AniList y distribuye solo a sus grupos
 // de auto-descarga. No envía avisos ni modifica los destinos del notifier.
 //
-// Estado propio en tmp/cr-auto; las preferencias antiguas se migran al leerlas.
+// El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
+// (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
 // Comandos (solo dueño): cr -dl (estado, cola y grupos; el primero es central),
 // cr -on/-off (agregar o quitar el grupo actual), cr -test [ID] (prueba manual).
 // crdl [on|off|clear|test] se mantiene como compatibilidad con el comando anterior.
@@ -18,21 +19,17 @@ import {
   resolveAniDLSetup,
   runAniDLDownload,
 } from '../../../src/rikka-support/libraries/anidl.js'
-import { getLatestEpisodes } from '../../../src/rikka-support/libraries/crunchyroll-service.js'
+import { getLatestEpisodes } from './crunchyroll-notify.js'
 import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import axios from 'axios'
 import https from 'https'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
-const TMP_DIR = join(__dirname, '../../../tmp/cr-auto')
-const LEGACY_TMP_DIR = join(__dirname, '../../../tmp/cr-notify')
-const CFG_PATH = join(TMP_DIR, 'crunchyroll-autodl-cfg.json')
-const LEGACY_CFG_PATH = join(LEGACY_TMP_DIR, 'crunchyroll-cfg.json')
+const TMP_DIR = join(__dirname, '../../../tmp/cr-notify')
+const CFG_PATH = join(TMP_DIR, 'crunchyroll-cfg.json')
 const QUEUE_PATH = join(TMP_DIR, 'crunchyroll-autodl.json')
-const LEGACY_QUEUE_PATH = join(LEGACY_TMP_DIR, 'crunchyroll-autodl.json')
 const SEEN_PATH = join(TMP_DIR, 'crunchyroll-autodl-seen.json')
-const LEGACY_SEEN_PATH = join(LEGACY_TMP_DIR, 'crunchyroll-autodl-seen.json')
 
 const WORKER_INTERVAL_MS = 20_000
 const AUTO_DL_POLL_MS = Math.max(60_000, Number(process.env.CR_AUTODL_INTERVAL_MS) || 5 * 60_000)
@@ -51,30 +48,17 @@ const runtime = globalThis.__crAutoDl ??= {
 function loadCfg() {
   try {
     const cfg = JSON.parse(readFileSync(CFG_PATH, 'utf-8'))
+    if (!Array.isArray(cfg.targetJids)) cfg.targetJids = cfg.targetJids ? [cfg.targetJids] : []
     if (!Array.isArray(cfg.autoDlJids)) cfg.autoDlJids = []
     return cfg
-  } catch {
-    // Migración única desde el archivo compartido anterior, sin copiar tokens.
-    try {
-      const oldCfg = JSON.parse(readFileSync(LEGACY_CFG_PATH, 'utf-8'))
-      const cfg = {
-        autoDlJids: Array.isArray(oldCfg.autoDlJids) ? oldCfg.autoDlJids : [],
-        ...(typeof oldCfg.autoDl === 'boolean' ? { autoDl: oldCfg.autoDl } : {}),
-      }
-      saveCfg(cfg)
-      return cfg
-    } catch { return { autoDlJids: [] } }
-  }
+  } catch { return { targetJids: [], autoDlJids: [] } }
 }
 function saveCfg(cfg) {
   try {
     if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
     const tmp = `${CFG_PATH}.tmp-${process.pid}-${Date.now()}`
-    const ownCfg = {
-      autoDlJids: normalizeGroupList(cfg.autoDlJids),
-      ...(typeof cfg.autoDl === 'boolean' ? { autoDl: cfg.autoDl } : {}),
-    }
-    writeFileSync(tmp, JSON.stringify(ownCfg, null, 2), { mode: 0o600 })
+    // El notifier comparte este archivo y guarda aquí tokens OAuth.
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 })
     renameSync(tmp, CFG_PATH)
   } catch {}
 }
@@ -84,13 +68,7 @@ function loadQueue() {
   try {
     const data = JSON.parse(readFileSync(QUEUE_PATH, 'utf-8'))
     runtime.queue = Array.isArray(data) ? data : []
-  } catch {
-    try {
-      const legacy = JSON.parse(readFileSync(LEGACY_QUEUE_PATH, 'utf-8'))
-      runtime.queue = Array.isArray(legacy) ? legacy : []
-      if (runtime.queue.length) saveQueue()
-    } catch { runtime.queue = [] }
-  }
+  } catch { runtime.queue = [] }
   return runtime.queue
 }
 function saveQueue() {
@@ -106,15 +84,7 @@ function loadAutoDlSeen() {
   try {
     const data = JSON.parse(readFileSync(SEEN_PATH, 'utf-8'))
     return Array.isArray(data) ? data.filter(id => typeof id === 'string') : null
-  } catch {
-    try {
-      const legacy = JSON.parse(readFileSync(LEGACY_SEEN_PATH, 'utf-8'))
-      if (!Array.isArray(legacy)) return null
-      const ids = legacy.filter(id => typeof id === 'string')
-      saveAutoDlSeen(ids)
-      return ids
-    } catch { return null }
-  }
+  } catch { return null }
 }
 function saveAutoDlSeen(ids) {
   try {
@@ -134,7 +104,8 @@ async function pollAutoDlEpisodes() {
   if (!normalizeGroupList(loadCfg().autoDlJids).length) return { skipped: 'no_targets' }
   runtime.pollRunning = true
   try {
-    const episodes = await getLatestEpisodes(50)
+    const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
+    const episodes = await fetchLatest(50)
     const valid = Array.isArray(episodes) ? episodes.filter(ep => ep?.id) : []
     const currentIds = valid.map(ep => String(ep.id))
     const seen = loadAutoDlSeen()
@@ -636,6 +607,10 @@ function startAutoDlWorker() {
   runtime.pollTimer.unref?.()
 }
 
+// Compatibilidad: si crunchyroll-notify detecta un episodio, la cola deduplica
+// el evento; el sondeo propio permite seguir funcionando sin destinos de aviso.
+globalThis.__crAutoDlEnqueue = enqueueAutoDl
+
 function normalizeGroupJid(jid) {
   if (typeof jid !== 'string') return ''
   const clean = jid.trim().replace(/:\d+(?=@g\.us$)/, '')
@@ -679,8 +654,9 @@ async function handler(m, { conn, command, args, isOwner }) {
     const rawId = String(args[1] || '').replace(/[`'"]/g, '').trim()
     let ep = null
     try {
+      const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
       if (rawId) {
-        const list = await getLatestEpisodes(50)
+        const list = await fetchLatest(50)
         ep = list.find((e) => String(e.id).toLowerCase() === rawId.toLowerCase()) || null
         if (!ep) {
           return conn.sendMessage(m.chat, { text: `❌ No encontré \`${rawId}\` entre los últimos 50 episodios.\nCopia el ID de *crlist* (ej: *.cr -test GE00389708JAJP*).` }, { quoted: m })
@@ -732,7 +708,6 @@ async function handler(m, { conn, command, args, isOwner }) {
       // Activación independiente: solo modifica los destinos de descargas.
       // La lista targetJids pertenece exclusivamente a crunchyroll-notify.
       if (action === 'on') {
-        cfg.autoDl = true
         if (!cfg.autoDlJids.includes(groupJid)) cfg.autoDlJids.push(groupJid)
       } else {
         cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
@@ -789,6 +764,10 @@ async function handler(m, { conn, command, args, isOwner }) {
   if (autoDlJids.length) {
     lines.push('', '📨 Destinos en orden:')
     autoDlJids.forEach((jid, index) => lines.push(`${index === 0 ? '🏠 Central' : `${index}. Destino`}: \`${jid}\``))
+  }
+  const notifyOnlyJids = normalizeGroupList(cfg.targetJids).filter(jid => !autoDlJids.includes(jid))
+  if (notifyOnlyJids.length) {
+    lines.push('', `🔔 Solo notifier: ${notifyOnlyJids.map(jid => `\`${jid}\``).join(', ')}`)
   }
   if (queue.length) {
     lines.push('', '⏳ En cola:')

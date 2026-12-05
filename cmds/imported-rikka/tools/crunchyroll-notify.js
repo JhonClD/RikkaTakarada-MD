@@ -3,7 +3,6 @@ import os from 'os'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { randomUUID } from 'crypto'
-import { getLatestEpisodes as getServiceLatestEpisodes } from '../../../src/rikka-support/libraries/crunchyroll-service.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -1248,7 +1247,7 @@ async function enrichWithMalTitles(episodes) {
         const t = await getSeriesTitle(ep.series, ep.seasonNumber)
         if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
         if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
-        // Portada de AniList como respaldo visual para el episodio.
+        // Portada de AniList (la usa Crunchy-automatic para el thumbnail del video).
         if (t?.cover) ep.coverImage = t.cover
       } catch {}
     }
@@ -1584,9 +1583,10 @@ function commitNotificationState(notification) {
 }
 
 async function getLatestEpisodes(limit = 10) {
-  const episodes = await getServiceLatestEpisodes(limit)
-  await enrichWithMalTitles(episodes.filter(ep => !ep.coverImage && !ep.seriesTitleEn))
-  return episodes
+  const episodes = await fetchBrowseEpisodes()
+  const sliced = episodes.slice(0, limit)
+  await enrichWithMalTitles(sliced)
+  return sliced
 }
 
 const ES_ERROR_CONEXION_CR = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
@@ -1749,6 +1749,11 @@ async function checkAndSend(conn, manual = false) {
         const failedJids = currentJids.filter(jid => !deliveredSet.has(jid))
         if (failedJids.length === 0) {
           commitNotificationState(notification)
+          // Auto-descarga (Crunchy-automatic.js): solo episodios nuevos
+          // con el aviso ya entregado a todos los grupos.
+          if (notification.type === 'episode') {
+            try { globalThis.__crAutoDlEnqueue?.(notification, caption) } catch {}
+          }
           if (pending[notification.key]) {
             delete pending[notification.key]
             savePending(pending)
@@ -1992,6 +1997,13 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       : ''
     const trackCount = Object.keys(loadTrackState()).length
     const pendingCount = Object.keys(loadPending()).length
+    let autoDlLine = ''
+    try {
+      const queueRaw = readFileSync(join(TMP_DIR, 'crunchyroll-autodl.json'), 'utf-8')
+      const queueData = JSON.parse(queueRaw)
+      const queueCount = Array.isArray(queueData) ? queueData.length : 0
+      autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: ${queueCount}, grupos: ${(cfg.autoDlJids || []).length})\n`
+    } catch { autoDlLine = `📥 Auto-descarga: *${cfg.autoDl === false ? 'OFF ⏸️' : 'ON ✅'}* (cola: 0, grupos: ${(cfg.autoDlJids || []).length})\n` }
     return conn.sendMessage(m.chat, {
       text: `📊 *CR-Notify Status*\n\n` +
             `🔑 Modo: *${cfg.loggedIn ? '👤 Cuenta real ✅' : '👻 Anónimo'}*\n` +
@@ -1999,6 +2011,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🔁 Refresh token: *${cfg.refreshToken ? 'Sí ✅' : 'No ❌'}*\n` +
             `⏱ Cron: cada *${mins}*\n` +
             `🔄 Cron activo: *${cronTimer ? 'Sí ✅' : (cfg.cronDisabled ? 'Detenido ⏸️' : 'No ❌')}*\n` +
+            autoDlLine +
             `🕒 Última revisión OK: *${lastOk}*\n` +
             `🔍 Último deep scan: *${lastDeep}*\n` +
             lastErrorLine +
