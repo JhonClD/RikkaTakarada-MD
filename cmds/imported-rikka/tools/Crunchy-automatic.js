@@ -1098,7 +1098,7 @@ async function handler(m, { conn, command, args, isOwner }) {
       return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
     }
 
-    const caption = `🧪 *Prueba Crunchy-automatic*\n\n📺 ${ep.series || ''}\n🎬 Episodio ${ep.epNum ?? ''}${ep.seasonNumber ? ` (T${ep.seasonNumber})` : ''}`
+    // /cr -test limpio: los dos archivos van sin caption (solo el nombre).
     await conn.sendMessage(m.chat, { text: `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.` }, { quoted: m })
 
     runtime.running = true
@@ -1111,7 +1111,6 @@ async function handler(m, { conn, command, args, isOwner }) {
         ep,
         episodeId: ep.id,
         targetJids: [m.chat],
-        caption,
         onProgress: (progress) => { runtime.current.progress = progress },
       })
       return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n${(fileNames || []).map(name => `\`${name}\``).join('\n')}` }, { quoted: m })
