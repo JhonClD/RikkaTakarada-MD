@@ -1017,9 +1017,11 @@ const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
 const DEEP_SCAN_PAGES = 4
 
 // Títulos en romaji: primero AniList (su TLS sí funciona desde la máquina),
-// con Kitsu de respaldo (gratis, sin clave; Jikan se quitó porque su
-// handshake TLS falla desde la máquina: "fetch failed" / curl 35,
-// verificado 2026-12-03 y corroborado por un test de oct 2026).
+// luego Kitsu (gratis, sin clave) y por último la API oficial de
+// MyAnimeList (Client ID en tmp/cr-notify/mal-client-id.txt, cuenta
+// JhonCID_Two). Jikan se quitó porque su handshake TLS falla desde la
+// máquina: "fetch failed" / curl 35, verificado 2026-12-03 y corroborado
+// por un test de oct 2026).
 // Se cachean por serie 30 días en tmp/cr-notify/titles-cache.json para no
 // consultar en cada revisión; si ninguna fuente resuelve, queda el título del browse.
 const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
@@ -1148,6 +1150,69 @@ async function getAnilistTitle(seriesName, seasonHint = null) {
   }
 }
 
+// Client ID de la API oficial de MyAnimeList (app "RikkaTakarada-MD",
+// cuenta JhonCID_Two). Vive SOLO en el host, en
+// tmp/cr-notify/mal-client-id.txt — nunca en el repo público. Sin él, la
+// tercera fuente se salta en silencio y la cadena queda en AniList → Kitsu.
+const MAL_CLIENT_ID_PATH = join(TMP_DIR, 'mal-client-id.txt')
+let _malClientId = undefined
+function getMalClientId() {
+  if (typeof globalThis.__crMalClientId === 'string') return globalThis.__crMalClientId.trim() || null
+  if (_malClientId !== undefined) return _malClientId
+  try { _malClientId = readFileSync(MAL_CLIENT_ID_PATH, 'utf-8').trim() || null }
+  catch { _malClientId = null }
+  return _malClientId
+}
+// MAL sugiere no pasar de ~1 petición/s: su propio espaciado (1000 ms),
+// aparte del de AniList/Kitsu (350 ms).
+let _malPace = Promise.resolve()
+let _malLastCall = 0
+async function paceMalCall() {
+  const prev = _malPace
+  let release
+  _malPace = new Promise(r => { release = r })
+  await prev
+  const wait = 1000 - (Date.now() - _malLastCall)
+  if (wait > 0) await delay(wait)
+  _malLastCall = Date.now()
+  release()
+}
+
+async function getMalOfficialTitle(seriesName, seasonHint = null) {
+  const clientId = getMalClientId()
+  if (!clientId) return null
+  const query = cleanTitleQuery(seriesName)
+  const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
+  const res = await fetch(`https://api.myanimelist.net/v2/anime?q=${encodeURIComponent(query)}&limit=5&fields=title,alternative_titles,main_picture`, {
+    headers: { Accept: 'application/json', 'X-MAL-CLIENT-ID': clientId, 'User-Agent': CR_WEB_UA },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) throw new Error(`MAL HTTP ${res.status}`)
+  const json = await res.json()
+  const list = (Array.isArray(json?.data) ? json.data : []).map(d => d?.node).filter(Boolean)
+  let best = null, bestScore = -Infinity, bestDice = 0
+  for (const item of list) {
+    const alt = item?.alternative_titles || {}
+    const candidates = [item?.title, alt.en, ...(Array.isArray(alt.synonyms) ? alt.synonyms : []), alt.ja]
+    const dice = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
+    let score = dice
+    if (wantedSeason !== null) {
+      const candSeason = candidates.map(seasonOfTitle).find(n => n !== null) ?? null
+      if (candSeason === wantedSeason) score += 0.35
+      else if (candSeason !== null) score -= 0.5
+    }
+    if (score > bestScore) { bestScore = score; bestDice = dice; best = item }
+  }
+  if (!best || bestDice < 0.34) return null
+  const alt = best.alternative_titles || {}
+  const pic = best.main_picture || {}
+  return {
+    romaji: String(best.title || '').trim() || null,
+    english: String(alt.en || '').trim() || null,
+    cover: String(pic.large || pic.medium || '').trim() || null,
+  }
+}
+
 async function getKitsuTitle(seriesName, seasonHint = null) {
   const query = cleanTitleQuery(seriesName)
   const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
@@ -1229,6 +1294,15 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
       } catch (err) {
         errored = true
         console.warn(`[CR-Notify] Kitsu no disponible para "${seriesName}": ${err.message}`)
+      }
+    }
+    if (!result?.romaji) {
+      try {
+        await paceMalCall()
+        result = await getMalOfficialTitle(seriesName, seasonHint)
+      } catch (err) {
+        errored = true
+        console.warn(`[CR-Notify] MAL no disponible para "${seriesName}": ${err.message}`)
       }
     }
     // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
