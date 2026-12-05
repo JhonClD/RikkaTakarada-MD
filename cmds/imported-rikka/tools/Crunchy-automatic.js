@@ -430,8 +430,9 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   return { sent, skipped: false }
 }
 
-// AniDL descarga una fuente 1080p; FFmpeg crea y envía tres versiones recomprimidas.
-const AUTO_DL_SOURCE_QUALITY = 5
+// AniDL usa -q 0 / 1080p para pedir la calidad máxima disponible (hasta 1080p).
+// FFmpeg crea y envía tres versiones recomprimidas desde esa fuente.
+const AUTO_DL_SOURCE_QUALITY = 0
 const AUTO_DL_VARIANTS = [
   { label: '1080p', height: 1080 },
   { label: '720p', height: 720 },
@@ -524,7 +525,10 @@ async function downloadAndSendEpisode({ conn, ep, episodeId, targetJids, caption
   })
 
   if (!result?.videos?.length) {
-    throw new Error('AniDL no generó ningún video.')
+    const recent = Array.isArray(result?.recentLogLines)
+      ? result.recentLogLines.slice(-6).join('\n').slice(-900)
+      : ''
+    throw new Error(`AniDL no generó ningún video.${recent ? `\nÚltimas líneas de AniDL:\n${recent}` : ''}`)
   }
 
   const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
@@ -727,7 +731,8 @@ async function handler(m, { conn, command, args, isOwner }) {
       })
       return conn.sendMessage(m.chat, { text: `✅ *Descargado y enviado:*\n\`${fileName}\`` }, { quoted: m })
     } catch (err) {
-      const msg = String(err?.message || err).slice(0, 300)
+      const rawMsg = String(err?.message || err)
+      const msg = rawMsg.length > 850 ? `…${rawMsg.slice(-850)}` : rawMsg
       const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
         ? '\n\n💡 Puede ser el token de Crunchyroll: hay que re-hacer el login de AniDL.'
         : ''
