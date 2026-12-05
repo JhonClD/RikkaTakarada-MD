@@ -1017,8 +1017,9 @@ const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
 const DEEP_SCAN_PAGES = 4
 
 // Títulos en romaji: primero AniList (su TLS sí funciona desde la máquina),
-// con MyAnimeList/Jikan de respaldo (su handshake TLS falla desde la máquina:
-// "fetch failed" / curl 35, verificado 2026-12-03).
+// con Kitsu de respaldo (gratis, sin clave; Jikan se quitó porque su
+// handshake TLS falla desde la máquina: "fetch failed" / curl 35,
+// verificado 2026-12-03 y corroborado por un test de oct 2026).
 // Se cachean por serie 30 días en tmp/cr-notify/titles-cache.json para no
 // consultar en cada revisión; si ninguna fuente resuelve, queda el título del browse.
 const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
@@ -1089,9 +1090,10 @@ function seasonFromRoman(s) {
   const n = romanToInt(m[1])
   return n !== null && n > 1 ? n : null
 }
-// Espaciado entre inicios de consultas de títulos (350 ms ≈ 3/s, el límite
-// de Jikan), serializado con una cadena de promesas para que varios
-// trabajadores concurrentes no arranquen a la vez.
+// Espaciado entre inicios de consultas de títulos (350 ms), serializado con
+// una cadena de promesas para que varios trabajadores concurrentes no
+// arranquen a la vez. Kitsu no publica un límite (uso justo); 350 ms es
+// conservador para ambas fuentes.
 let _titlePace = Promise.resolve()
 async function paceTitleCall() {
   const prev = _titlePace
@@ -1146,19 +1148,22 @@ async function getAnilistTitle(seriesName, seasonHint = null) {
   }
 }
 
-async function getMalTitle(seriesName, seasonHint = null) {
+async function getKitsuTitle(seriesName, seasonHint = null) {
   const query = cleanTitleQuery(seriesName)
   const wantedSeason = seasonOfTitle(seriesName) ?? (Number(seasonHint) > 0 ? Number(seasonHint) : null)
-  const res = await fetch(`https://api.jikan.moe/v4/anime?q=${encodeURIComponent(query)}&limit=5&order_by=members&sort=desc`, {
-    headers: { Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+  // Los corchetes de filter[]/page[] van codificados; page[limit] máx 20.
+  const res = await fetch(`https://kitsu.app/api/edge/anime?filter%5Btext%5D=${encodeURIComponent(query)}&page%5Blimit%5D=5`, {
+    headers: { Accept: 'application/vnd.api+json', 'User-Agent': CR_WEB_UA },
     signal: AbortSignal.timeout(15_000),
   })
-  if (!res.ok) throw new Error(`Jikan HTTP ${res.status}`)
+  if (!res.ok) throw new Error(`Kitsu HTTP ${res.status}`)
   const json = await res.json()
   const list = Array.isArray(json?.data) ? json.data : []
   let best = null, bestScore = -Infinity, bestDice = 0
   for (const item of list) {
-    const candidates = [item?.title, item?.title_english, ...(Array.isArray(item?.title_synonyms) ? item.title_synonyms : [])]
+    const attrs = item?.attributes || {}
+    const titles = attrs.titles || {}
+    const candidates = [titles.en_jp, attrs.canonicalTitle, titles.en, titles.ja_jp]
     const dice = Math.max(0, ...candidates.map(c => titleSimilarity(seriesName, c || '')))
     let score = dice
     if (wantedSeason !== null) {
@@ -1169,10 +1174,13 @@ async function getMalTitle(seriesName, seasonHint = null) {
     if (score > bestScore) { bestScore = score; bestDice = dice; best = item }
   }
   if (!best || bestDice < 0.34) return null
+  const attrs = best.attributes || {}
+  const titles = attrs.titles || {}
+  const poster = attrs.posterImage || {}
   return {
-    romaji: String(best.title || '').trim() || null,
-    english: String(best.title_english || '').trim() || null,
-    cover: String(best.images?.jpg?.large_image_url || '').trim() || null,
+    romaji: String(titles.en_jp || attrs.canonicalTitle || '').trim() || null,
+    english: String(titles.en || '').trim() || null,
+    cover: String(poster.original || poster.large || '').trim() || null,
   }
 }
 
@@ -1217,10 +1225,10 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
     if (!result?.romaji) {
       try {
         await paceTitleCall()
-        result = await getMalTitle(seriesName, seasonHint)
+        result = await getKitsuTitle(seriesName, seasonHint)
       } catch (err) {
         errored = true
-        console.warn(`[CR-Notify] MAL (Jikan) no disponible para "${seriesName}": ${err.message}`)
+        console.warn(`[CR-Notify] Kitsu no disponible para "${seriesName}": ${err.message}`)
       }
     }
     // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
@@ -1235,7 +1243,7 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
   return task
 }
 
-async function enrichWithMalTitles(episodes) {
+async function enrichWithSeriesTitles(episodes) {
   // 4 trabajadores en paralelo: los títulos de varios episodios nuevos se
   // resuelven a la vez en vez de uno por uno (el espaciado lo marca paceTitleCall).
   let next = 0
@@ -1538,7 +1546,7 @@ async function fetchNewEpisodes(deep = false) {
   _stats.lastNewCount = notifications.filter(n => n.type === 'episode').length
   _stats.lastTrackCount = trackUpdates
   console.log(`[CR-Notify] Revisión: ${valid.length} válidos | ${_stats.lastNewCount} episodios nuevos (${versionUpdates} por versión) | ${trackUpdates} actualización(es) de idioma | ${seen.length} registrados.`)
-  await enrichWithMalTitles(notifications.map(n => n.episode))
+  await enrichWithSeriesTitles(notifications.map(n => n.episode))
   return notifications
 }
 
@@ -1594,7 +1602,7 @@ function commitNotificationState(notification) {
 async function getLatestEpisodes(limit = 10) {
   const episodes = await fetchBrowseEpisodes()
   const sliced = episodes.slice(0, limit)
-  await enrichWithMalTitles(sliced)
+  await enrichWithSeriesTitles(sliced)
   return sliced
 }
 
