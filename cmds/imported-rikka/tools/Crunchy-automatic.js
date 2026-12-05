@@ -1122,7 +1122,8 @@ async function handler(m, { conn, command, args, isOwner }) {
 
     // /cr -test limpio: los dos archivos van sin caption (solo el nombre).
     // El mensaje ⏳ es el tablero del proceso: se edita con cada fase
-    // (descarga, recompresión, subida) y al final con el resultado.
+    // (descarga, recompresión, subida); al final se borra si todo salió
+    // bien, o se edita con el error si falla. Sin texto ✅.
     const initialStatus = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.`
     const statusMsg = await conn.sendMessage(m.chat, { text: initialStatus }, { quoted: m })
     const statusKey = statusMsg?.key || null
@@ -1136,7 +1137,7 @@ async function handler(m, { conn, command, args, isOwner }) {
       lastEditAt = Date.now()
       try { await conn.sendMessage(m.chat, { text, edit: statusKey }) } catch {}
     }
-    // Cierre del tablero: intenta editar; si no se puede, manda mensaje nuevo.
+    // Error: intenta editar el tablero con el fallo; si no se puede, manda mensaje nuevo.
     const finishStatus = async (text) => {
       if (statusKey) {
         try { await conn.sendMessage(m.chat, { text, edit: statusKey }); return } catch {}
@@ -1150,7 +1151,7 @@ async function handler(m, { conn, command, args, isOwner }) {
     const testJob = { target: { id: ep.id }, startedAt: Date.now(), chat: m.chat, sender: m.sender }
     global.anidlRuntime.activeJob = testJob
     try {
-      const { fileNames } = await downloadAndSendEpisode({
+      await downloadAndSendEpisode({
         ep,
         episodeId: ep.id,
         targetJids: [m.chat],
@@ -1162,7 +1163,8 @@ async function handler(m, { conn, command, args, isOwner }) {
           editStatus(formatTestStatus(ep, progress), stageChanged)
         },
       })
-      await finishStatus(`✅ *Descargado y enviado:*\n${(fileNames || []).map(name => `\`${name}\``).join('\n')}`)
+      // Sin texto ✅: los archivos son la confirmación; se borra el tablero.
+      if (statusKey) await conn.sendMessage(m.chat, { delete: statusKey }).catch(() => {})
       return
     } catch (err) {
       const msg = String(err?.message || err).slice(0, 300)
