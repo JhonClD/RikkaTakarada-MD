@@ -76,7 +76,6 @@ const MAX_TRACKS = 2500
 const MAX_PENDING_ENTRIES = 300
 const MAX_DELIVERY_ATTEMPTS = 5
 const MAX_ALL_FAILED_ATTEMPTS = 24
-const PENDING_MAX_AGE_MS = 24 * 60 * 60_000
 const CREDENTIAL_CACHE_MS = 6 * 60 * 60_000
 const CREDENTIAL_RETRY_MS = 15 * 60_000
 const COOKIE_TTL = 6 * 60 * 60_000
@@ -1269,19 +1268,41 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
   // Ambas locales se disparan a la vez (antes iban en serie, una tras otra).
   const esPromise = Promise.allSettled(browseReq('es-419'))
   const enPromise = Promise.allSettled(browseReq('en-US'))
-  const results = await esPromise
-  const allRows = []
-  results.forEach((r, idx) => {
-    if (r.status === 'fulfilled') {
-      const rows = Array.isArray(r.value?.data) ? r.value.data
-                 : Array.isArray(r.value?.items) ? r.value.items
-                 : []
-      allRows.push(...rows)
-    } else {
-      if (idx === 0) throw r.reason
-      console.warn(`[CR-Notify] Página ${idx} de browse falló: ${r.reason?.message || r.reason}`)
-    }
-  })
+  const [esResults, enResults] = await Promise.all([esPromise, enPromise])
+  const readPages = (results, locale) => {
+    const rows = []
+    let successfulPages = 0
+    const errors = []
+    results.forEach((result, index) => {
+      if (result.status !== 'fulfilled') {
+        console.warn(`[CR-Notify] Página ${index + 1} de browse (${locale}) falló: ${result.reason?.message || result.reason}`)
+        errors.push(result.reason)
+        return
+      }
+      const data = Array.isArray(result.value?.data) ? result.value.data
+        : Array.isArray(result.value?.items) ? result.value.items
+          : null
+      if (!data) {
+        console.warn(`[CR-Notify] Página ${index + 1} de browse (${locale}) devolvió un formato inesperado.`)
+        errors.push(new Error(`Página ${index + 1} de browse (${locale}) sin data/items.`))
+        return
+      }
+      successfulPages++
+      rows.push(...data)
+    })
+    return { rows, successfulPages, errors }
+  }
+  const esPageData = readPages(esResults, 'es-419')
+  const enPageData = readPages(enResults, 'en-US')
+  if (esPageData.successfulPages !== pageCount || enPageData.successfulPages !== pageCount) {
+    const errors = [...esPageData.errors, ...enPageData.errors]
+    const failure = errors.find(error => error?.status === 429) || errors[0]
+    throw failure || new Error(`Crunchyroll browse incompleto: es-419 ${esPageData.successfulPages}/${pageCount}, en-US ${enPageData.successfulPages}/${pageCount} páginas.`)
+  }
+  // Mantener la fila es-419 como fuente preferida, pero sumar los IDs que solo
+  // aparezcan en en-US para no perder lanzamientos ausentes en el browse latino.
+  const esIds = new Set(esPageData.rows.map(row => row?.id).filter(Boolean))
+  const allRows = [...esPageData.rows, ...enPageData.rows.filter(row => row?.id && !esIds.has(row.id))]
 
   const episodes = [...new Map(allRows.map(normalizeEpisode)
     .filter(i => {
@@ -1294,27 +1315,16 @@ async function fetchBrowseEpisodes(pageCount = getPageCount()) {
     })
     .map(i => [i.id, i])).values()]
 
-  // Título en inglés: segunda consulta del browse con locale en-US y se cruza por ID.
-  // Si falla o el título es el mismo que el de es-419, la caption muestra una sola línea 📺.
-  try {
-    const enResults = await enPromise
-    const enTitles = new Map()
-    for (const r of enResults) {
-      if (r.status !== 'fulfilled') continue
-      const rows = Array.isArray(r.value?.data) ? r.value.data
-                 : Array.isArray(r.value?.items) ? r.value.items
-                 : []
-      for (const row of rows) {
-        const title = String(row?.series_title || row?.episode_metadata?.series_title || '').trim()
-        if (row?.id && title) enTitles.set(row.id, title)
-      }
-    }
-    for (const ep of episodes) {
-      const en = enTitles.get(ep.id)
-      if (en && en !== ep.series) ep.seriesTitleEn = en
-    }
-  } catch (err) {
-    console.warn(`[CR-Notify] Título en inglés no disponible: ${err.message}`)
+  // La consulta en-US aporta títulos y episodios cuyos IDs no aparecieron en es-419.
+  // Si el título coincide con es-419, la caption muestra una sola línea 📺.
+  const enTitles = new Map()
+  for (const row of enPageData.rows) {
+    const title = String(row?.series_title || row?.episode_metadata?.series_title || '').trim()
+    if (row?.id && title) enTitles.set(row.id, title)
+  }
+  for (const ep of episodes) {
+    const en = enTitles.get(ep.id)
+    if (en && en !== ep.series) ep.seriesTitleEn = en
   }
 
   return episodes
@@ -1493,11 +1503,10 @@ async function fetchNewEpisodes(deep = false) {
     if (deep) console.log(`[CR-Notify] Deep scan: revisando ${DEEP_SCAN_PAGES} páginas...`)
     valid = await fetchBrowseEpisodes(deep ? DEEP_SCAN_PAGES : getPageCount())
   } catch (err) {
-    // Un 429 se propaga para que el cron aplique backoff; otros errores
-    // simplemente dejan la revisión vacía hasta el siguiente ciclo.
-    if (err?.status === 429) throw err
     console.error(`[CR-Notify] API browse no disponible: ${err.message}`)
-    return []
+    // Un fallo no equivale a “sin novedades”: dejar que checkAndSend lo registre
+    // como error para que el siguiente ciclo no borre el estado de salud.
+    throw err
   }
 
   if (!valid.length) return []
@@ -1649,18 +1658,15 @@ let storedConn = null
 let cronRunning = false
 let cronGen = 0
 
-// Entregas pendientes: notificaciones que no llegaron a todos los destinos.
-// Se reintentan en los siguientes ciclos (solo a los JIDs que faltan) hasta
-// 5 intentos si alguien recibió, 24 intentos si nadie recibió, o 24 h de edad.
+// Entregas pendientes: se conservan hasta que todos los destinos actuales
+// reciban el aviso; tras varios fallos se espacian los reintentos.
 function loadPending() {
   try {
     const raw = JSON.parse(readFileSync(PENDING_PATH, 'utf-8'))
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const now = Date.now()
     const entries = Object.entries(raw).filter(([, entry]) => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
-      const last = Number(entry.lastAttemptAt || entry.firstFailedAt || 0)
-      return !last || now - last < PENDING_MAX_AGE_MS
+      return true
     })
     return Object.fromEntries(entries.slice(-MAX_PENDING_ENTRIES))
   } catch { return {} }
@@ -1694,10 +1700,10 @@ async function checkAndSend(conn, manual = false) {
   _stats.lastCheckAt = cycleStartedAt
   // Deep scan: en manual siempre; en el cron, cada 10 minutos.
   const deep = manual || (cycleStartedAt - (_stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
-  if (deep) _stats.lastDeepScanAt = cycleStartedAt
   try {
     return await withGlobalLock(async () => {
       const notifications = await fetchNewEpisodes(deep)
+      if (deep) _stats.lastDeepScanAt = cycleStartedAt
       const detectMs = Date.now() - cycleStartedAt
       _stats.lastSuccessAt = Date.now()
       _stats.lastError = null
@@ -1739,6 +1745,10 @@ async function checkAndSend(conn, manual = false) {
         const existingPending = pending[notification.key] || {
           deliveredJids: [], attempts: 0, firstFailedAt: 0, lastAttemptAt: 0,
         }
+        if (Number(existingPending.nextAttemptAt) > Date.now()) {
+          partial++
+          continue
+        }
         const deliveredSet = new Set(Array.isArray(existingPending.deliveredJids) ? existingPending.deliveredJids : [])
         const remainingJids = currentJids.filter(jid => !deliveredSet.has(jid))
         let sentNow = 0
@@ -1776,11 +1786,17 @@ async function checkAndSend(conn, manual = false) {
           const attempts = (existingPending.attempts || 0) + 1
           const maxAttempts = anyDelivered ? MAX_DELIVERY_ATTEMPTS : MAX_ALL_FAILED_ATTEMPTS
           if (attempts >= maxAttempts) {
-            console.warn(`[CR-Notify] Descartando reintentos de ${ep.id} tras ${attempts} intentos; falló en: ${failedJids.join(', ')}`)
-            commitNotificationState(notification)
-            delete pending[notification.key]
+            const nextAttemptAt = Date.now() + 5 * 60_000
+            console.warn(`[CR-Notify] ${ep.id} sigue pendiente tras ${attempts} intentos; no se marca visto. Próximo reintento en 5 min para: ${failedJids.join(', ')}`)
+            pending[notification.key] = {
+              deliveredJids: [...deliveredSet],
+              attempts,
+              firstFailedAt: existingPending.firstFailedAt || Date.now(),
+              lastAttemptAt: Date.now(),
+              nextAttemptAt,
+            }
             savePending(pending)
-            if (anyDelivered) sent++
+            partial++
           } else {
             pending[notification.key] = {
               deliveredJids: [...deliveredSet],
