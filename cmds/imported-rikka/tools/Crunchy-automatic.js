@@ -8,10 +8,9 @@
 //
 // El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
-// Comandos (solo dueño): crdl (estado), crdl on/off (activar o pausar en el
-// grupo actual — al activar, el grupo también empieza a recibir el notifier),
-// crdl clear (vaciar la cola), cr -test [ID] (prueba manual: descarga el
-// último episodio o el ID dado y lo envía a este chat).
+// Comandos (solo dueño): cr -dl (estado, cola y grupos; el primero es central),
+// cr -on/-off (agregar o quitar el grupo actual), cr -test [ID] (prueba manual).
+// crdl [on|off|clear|test] se mantiene como compatibilidad con el comando anterior.
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
 import { join, dirname, basename, extname } from 'path'
 import { fileURLToPath } from 'url'
@@ -39,8 +38,6 @@ const MAX_ATTEMPTS = 3
 const MIN_FREE_BYTES = 2 * 1024 ** 3
 const INLINE_VIDEO_MAX_BYTES = 64 * 1024 * 1024
 
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
 // Estado global: sobrevive a recargas del plugin.
 const runtime = globalThis.__crAutoDl ??= {
   queue: null, running: false, current: null, lastError: null,
@@ -59,7 +56,8 @@ function saveCfg(cfg) {
   try {
     if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
     const tmp = `${CFG_PATH}.tmp-${process.pid}-${Date.now()}`
-    writeFileSync(tmp, JSON.stringify(cfg, null, 2))
+    // El notifier comparte este archivo y guarda aquí tokens OAuth.
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 })
     renameSync(tmp, CFG_PATH)
   } catch {}
 }
@@ -545,17 +543,40 @@ function startAutoDlWorker() {
 // Registro para crunchyroll-notify: lo llama al entregar un aviso completo.
 globalThis.__crAutoDlEnqueue = enqueueAutoDl
 
+function normalizeGroupJid(jid) {
+  if (typeof jid !== 'string') return ''
+  const clean = jid.trim().replace(/:\d+(?=@g\.us$)/, '')
+  return clean.endsWith('@g.us') ? clean : ''
+}
+
+function getCurrentGroupJid(m) {
+  return [m?.chat, m?.key?.remoteJid, m?.msg?.key?.remoteJid]
+    .map(normalizeGroupJid)
+    .find(Boolean) || ''
+}
+
+function normalizeGroupList(jids) {
+  return [...new Set((Array.isArray(jids) ? jids : []).map(normalizeGroupJid).filter(Boolean))]
+}
+
+function getAutoDlTargets(cfg) {
+  // El primer grupo agregado es el central y recibe el episodio primero.
+  return normalizeGroupList(cfg.autoDlJids)
+}
+
 async function handler(m, { conn, command, args, isOwner }) {
   if (command !== 'crdl' && command !== 'cr') return
   if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
 
   const sub = String(args[0] || '').trim().toLowerCase()
-  const isGroup = typeof m.chat === 'string' && m.chat.endsWith('@g.us')
+  const action = sub.replace(/^-/, '')
+  const groupJid = getCurrentGroupJid(m)
+  const isGroup = Boolean(groupJid)
 
   // Prueba manual: `cr -test [ID]` — descarga el último episodio (o el ID
   // que le pases, buscado entre los últimos 50) y lo envía a este chat,
   // con el mismo renombre del worker. Sirve para ver si AniDL descarga.
-  if (sub === 'test' || sub === '-test') {
+  if (action === 'test') {
     if (runtime.running) {
       return conn.sendMessage(m.chat, { text: '⏳ Ya hay una descarga en curso (worker). Espera a que termine y prueba de nuevo.' }, { quoted: m })
     }
@@ -612,47 +633,52 @@ async function handler(m, { conn, command, args, isOwner }) {
     }
   }
 
-  if (command === 'cr') {
-    return conn.sendMessage(m.chat, { text: '💡 Uso: *.cr -test [ID]* — descarga el último episodio (o el ID que le pases) y lo envía a este chat.' }, { quoted: m })
-  }
-
-  if (sub === 'on' || sub === 'off') {
+  if (action === 'on' || action === 'off') {
     const cfg = loadCfg()
     if (isGroup) {
+      cfg.autoDlJids = normalizeGroupList(cfg.autoDlJids)
+      cfg.targetJids = normalizeGroupList(cfg.targetJids)
       // Activación por grupo: el grupo recibe las descargas y, al activar,
-      // también empieza a recibir el notifier (crset automático).
-      if (sub === 'on') {
-        if (!cfg.autoDlJids.includes(m.chat)) cfg.autoDlJids.push(m.chat)
-        if (!cfg.targetJids.includes(m.chat)) cfg.targetJids.push(m.chat)
+      // también empieza a recibir el notifier. El primero queda como central.
+      if (action === 'on') {
+        if (!cfg.autoDlJids.includes(groupJid)) cfg.autoDlJids.push(groupJid)
+        if (!cfg.targetJids.includes(groupJid)) cfg.targetJids.push(groupJid)
       } else {
-        cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== m.chat)
+        cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
+        cfg.targetJids = cfg.targetJids.filter(j => j !== groupJid)
       }
       saveCfg(cfg)
+      const central = getAutoDlTargets(cfg)[0]
       return conn.sendMessage(m.chat, {
-        text: sub === 'on'
-          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\nEl grupo también empezó a recibir el notifier de Crunchyroll.`
-          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl notifier sigue activo en el grupo (usa *.crrem* para quitarlo).`,
+        text: action === 'on'
+          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nEl grupo también recibirá el notifier de Crunchyroll.`
+          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl grupo se quitó de la lista del notifier y de auto-descarga.${central ? `\nGrupo central actual: ${central}` : ''}`,
       }, { quoted: m })
     }
-    cfg.autoDl = sub === 'on'
+    if (command === 'cr') {
+      return conn.sendMessage(m.chat, { text: '⛔ Usa *.cr -on* o *.cr -off* dentro del grupo que quieras agregar o quitar.' }, { quoted: m })
+    }
+    cfg.autoDl = action === 'on'
     saveCfg(cfg)
     return conn.sendMessage(m.chat, { text: `📥 Auto-descarga global: *${cfg.autoDl ? 'ON ✅' : 'OFF ⏸️'}*` }, { quoted: m })
   }
-  if (sub === 'clear') {
+  if (command === 'crdl' && action === 'clear') {
     const queue = loadQueue()
     const n = queue.length
     runtime.queue = []
     saveQueue()
     return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
   }
-  if (sub) {
-    return conn.sendMessage(m.chat, { text: '💡 Uso: *.crdl* (estado), *.crdl on*, *.crdl off*, *.crdl clear*, *.crdl test [ID]*' }, { quoted: m })
+  if (sub && !(action === 'dl' && command === 'cr')) {
+    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on*, *.cr -off*, *.cr -test [ID]*.' }, { quoted: m })
   }
 
   const cfg = loadCfg()
   const queue = loadQueue()
+  const autoDlJids = getAutoDlTargets(cfg)
   const current = runtime.current
-  const groupOn = isGroup ? (cfg.autoDlJids || []).includes(m.chat) : null
+  const groupOn = isGroup ? autoDlJids.includes(groupJid) : null
+  const central = autoDlJids[0] || ''
   const lines = [
     '📥 *Crunchy-automatic*',
     '',
@@ -665,8 +691,17 @@ async function handler(m, { conn, command, args, isOwner }) {
       : 'Descargando: _ninguno_',
     runtime.lastError ? `⚠️ Último error: ${runtime.lastError}` : '',
     '',
-    `Grupos con auto-descarga: *${(cfg.autoDlJids || []).length}*`,
+    `Grupos con auto-descarga: *${autoDlJids.length}*`,
+    central ? `Grupo central (primero): \`${central}\`` : 'Grupo central: _sin configurar — usa /cr -on dentro de un grupo_',
   ].filter(Boolean)
+  if (autoDlJids.length) {
+    lines.push('', '📨 Destinos en orden:')
+    autoDlJids.forEach((jid, index) => lines.push(`${index === 0 ? '🏠 Central' : `${index}. Destino`}: \`${jid}\``))
+  }
+  const notifyOnlyJids = normalizeGroupList(cfg.targetJids).filter(jid => !autoDlJids.includes(jid))
+  if (notifyOnlyJids.length) {
+    lines.push('', `🔔 Solo notifier: ${notifyOnlyJids.map(jid => `\`${jid}\``).join(', ')}`)
+  }
   if (queue.length) {
     lines.push('', '⏳ En cola:')
     for (const item of queue.slice(0, 5)) {
@@ -677,7 +712,7 @@ async function handler(m, { conn, command, args, isOwner }) {
   return conn.sendMessage(m.chat, { text: lines.join('\n') }, { quoted: m })
 }
 
-handler.help = ['crdl [on|off|clear|test [id]]', 'cr -test [id]']
+handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'crdl [on|off|clear|test [id]]']
 handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
