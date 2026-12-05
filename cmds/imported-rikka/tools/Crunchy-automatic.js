@@ -246,12 +246,12 @@ function fmtBytes(bytes) {
 }
 
 // Nombre del archivo enviado, con el romaji de AniList (ep.series):
-//   01 🇯🇵 Shingeki no Kyojin Sub Español -CR (1080p) [[𝗖𝗜𝗗]].mp4
-//   01 T2 🇯🇵 Shingeki no Kyojin Sub Español -CR (1080p) [[𝗖𝗜𝗗]].mp4
-//   01 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (1080p) [[𝗖𝗜𝗗]].mp4
-//   01 T4 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (1080p) [[𝗖𝗜𝗗]].mp4
-//   01 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (1080p) [[𝗖𝗜𝗗]].mp4
-//   01 T3 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (1080p) [[𝗖𝗜𝗗]].mp4
+//   01 🇯🇵 Shingeki no Kyojin Sub Español -CR (720p) [[𝗖𝗜𝗗]].mp4
+//   01 T2 🇯🇵 Shingeki no Kyojin Sub Español -CR (720p) [[𝗖𝗜𝗗]].mp4
+//   01 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (720p) [[𝗖𝗜𝗗]].mp4
+//   01 T4 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (720p) [[𝗖𝗜𝗗]].mp4
+//   01 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (720p) [[𝗖𝗜𝗗]].mp4
+//   01 T3 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (720p) [[𝗖𝗜𝗗]].mp4
 // Temporada solo si hay (T2, T3, T4…); la T1 no lleva marca.
 const AUTO_DL_AUDIO = {
   'ja-JP': { flag: '🇯🇵', label: 'Sub Español' },
@@ -376,7 +376,7 @@ function resolveSeason(ep) {
   return { number, title: sanitizeFileNamePart(cleaned) || 'Sin título' }
 }
 
-function buildAutoDlFileName(ep, ext = '.mp4', quality = '1080p') {
+function buildAutoDlFileName(ep, ext = '.mp4', quality = '720p') {
   const num = String(ep?.epNum ?? 0).padStart(2, '0')
   const { number: season, title: romaji } = resolveSeason(ep)
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
@@ -602,21 +602,20 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   return { sent: sentJids.length, sentJids, failedJids, failedCoverJids, skipped: false }
 }
 
-// Calidades que se envían por episodio: 1080p (-q 5) y 720p (-q 4) se
-// descargan con AniDL; la de 360p se recomprime desde la 720p con
-// dw4-compress.js (la misma compresión de /dw4, con marca By:CID).
+// Calidades que se envían por episodio: la 720p (-q 3) se descarga con
+// AniDL; la de 360p se recomprime desde la 720p con dw4-compress.js
+// (la misma compresión de /dw4, con marca By:CID).
 // El nombre de cada archivo lleva su calidad.
 const AUTO_DL_VARIANTS = [
-  { label: '1080p', quality: 5 },
-  { label: '720p', quality: 4 },
+  { label: '720p', quality: 3 },
   { label: '360p', from: '720p' },
 ]
 // Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
 // latino y castellano sin hardsub; todos en mp4. Los subtítulos siguen
 // siendo todos (--dlsubs all, por defecto de la librería). Otros audios
 // usan el mismo patrón: su dub y mp4.
-function buildAutoDlOptions(ep, quality = 5) {
-  const q = Number(quality) || 5
+function buildAutoDlOptions(ep, quality = 3) {
+  const q = Number(quality) || 3
   const text = {
     'ja-JP': `mp4 -q ${q} --dubLang jpn --hslang es-419`,
     'es-419': `mp4 -q ${q} --dubLang spa-419`,
@@ -627,7 +626,7 @@ function buildAutoDlOptions(ep, quality = 5) {
   return parseOptions(`mp4 -q ${q}`, { dubLanguage: dub })
 }
 // Archivos ya obtenidos para un item de la cola, por calidad
-// ({ '1080p': ruta, '720p': ruta, '360p': ruta }). Un reintento reutiliza
+// ({ '720p': ruta, '360p': ruta }). Un reintento reutiliza
 // lo que ya se descargó o recomprimió en vez de volver a hacerlo todo.
 // Migra el campo viejo (un solo archivo 240p): esa calidad ya no se envía,
 // así que se borra el archivo y se empieza de cero.
@@ -754,7 +753,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
     if (item) saveQueue()
     return produced
   }
-  // Las 3 variantes en orden: 1080p y 720p descargadas, 360p recomprimida
+  // Las 2 variantes en orden: 720p descargada, 360p recomprimida
   // desde la 720p. Un reintento reutiliza las que ya existen.
   const variantPaths = []
   for (const variant of AUTO_DL_VARIANTS) {
