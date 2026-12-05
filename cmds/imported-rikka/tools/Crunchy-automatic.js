@@ -20,7 +20,7 @@ import {
   resolveAniDLSetup,
   runAniDLDownload,
 } from '../../../src/rikka-support/libraries/anidl.js'
-import { getCronIntervalMs, getLatestEpisodes } from './crunchyroll-notify.js'
+import { getCronIntervalMs, getLatestEpisodes, getSeriesTitle } from './crunchyroll-notify.js'
 import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import axios from 'axios'
 import https from 'https'
@@ -425,6 +425,7 @@ function enqueueAutoDl(notification) {
 // Nunca lanza: sin portada el video se envía igual, sin imagen.
 const COVERS_DIR = join(TMP_DIR, 'covers')
 const MAX_COVER_BYTES = 1024 * 1024
+const MAX_COVER_SOURCE_BYTES = 15 * 1024 * 1024
 function coverCachePath(url) {
   let hash = 5381
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
@@ -463,18 +464,25 @@ async function fetchCoverBytes(url) {
     const cached = coverCachePath(url)
     if (existsSync(cached)) {
       const bytes = readFileSync(cached)
-      if (bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) return bytes
+      if (bytes.length >= 3 && bytes.length <= MAX_COVER_BYTES && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return bytes
     }
     const doDownload = globalThis.__crAutoDlCoverDownload || downloadCoverBytes
     const res = await doDownload(url)
     if (!res?.data) return null
     const contentType = String(res.contentType || '').toLowerCase()
-    const isJpeg = contentType.includes('jpeg') || contentType.includes('jpg') || /\.jpe?g(\?|$)/i.test(url)
-    if (!isJpeg) return null
-    const bytes = Buffer.from(res.data)
-    // JPEG real (FF D8 FF) y tamaño razonable para enviarlo como imagen.
-    if (bytes.length < 3 || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
-    if (bytes.length > MAX_COVER_BYTES) return null
+    const source = Buffer.from(res.data)
+    if (!source.length || source.length > MAX_COVER_SOURCE_BYTES) return null
+    const isJpeg = source.length >= 3 && source[0] === 0xFF && source[1] === 0xD8 && source[2] === 0xFF
+    const isKnownImage = isJpeg || (source.length >= 8 && source.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
+      || (source.length >= 12 && source.toString('ascii', 0, 4) === 'RIFF' && source.toString('ascii', 8, 12) === 'WEBP')
+      || (source.length >= 6 && /^GIF8[79]a$/.test(source.toString('ascii', 0, 6)))
+    if (!isKnownImage && !contentType.startsWith('image/')) return null
+    const encode = globalThis.__crAutoDlCoverEncode || jpegThumbnail.convertImageToJpeg
+    const bytes = isJpeg && source.length <= MAX_COVER_BYTES
+      ? source
+      : await encode(source, { maxWidth: 720, quality: 4 })
+    if (!Buffer.isBuffer(bytes) || bytes.length < 3 || bytes.length > MAX_COVER_BYTES
+      || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) return null
     try { writeFileSync(cached, bytes) } catch {}
     return bytes
   } catch (err) {
@@ -483,13 +491,18 @@ async function fetchCoverBytes(url) {
   }
 }
 async function getCoverImage(ep) {
-  // Crunchyroll primero (la imagen del episodio); AniList como respaldo.
-  for (const url of [ep?.image, ep?.coverImage]) {
+  let seriesCover = ep?.coverImage
+  if (!seriesCover && ep?.series) {
+    try { seriesCover = (await getSeriesTitle(ep.series, ep.seasonNumber))?.cover || null } catch {}
+  }
+  // La portada estable de la serie va primero; la imagen del episodio es respaldo.
+  for (const url of [seriesCover, ep?.image]) {
     const clean = String(url || '').trim()
     if (!clean) continue
     const bytes = await fetchCoverBytes(clean)
     if (bytes) return bytes
   }
+  console.warn(`[Crunchy-automatic] No se encontró portada para ${ep?.series || ep?.id || 'el episodio'}; se enviará solo el video.`)
   return null
 }
 
@@ -513,13 +526,14 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   const alreadySet = new Set(sentJids)
   const coverAlreadySet = new Set(coverSentJids)
   const failedJids = []
+  const failedCoverJids = []
   let centralVideoMessage = null
   const videoPayload = () => inlineVideo
     ? { video: { url: filePath }, mimetype, fileName, ...captionField, ...thumb }
     : { document: { stream: createReadStream(filePath) }, mimetype, fileName, ...captionField, ...thumb }
 
   for (const [index, jid] of recipients.entries()) {
-    if (alreadySet.has(jid)) continue
+    if (alreadySet.has(jid) && (!hasCover || coverAlreadySet.has(jid))) continue
     try {
       // Las portadas se mantienen como imágenes separadas y no llevan caption.
       if (hasCover && !coverAlreadySet.has(jid)) {
@@ -530,8 +544,13 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
           if (typeof onDelivered === 'function') onDelivered({ video: [...sentJids], cover: [...coverSentJids] })
         } catch (err) {
           console.error(`[Crunchy-automatic] Error enviando la portada a ${jid}: ${err.message}`)
+          failedCoverJids.push(jid)
         }
       }
+
+      // En un reintento parcial puede faltar solo la portada: si el video ya
+      // llegó, no se vuelve a enviar mientras se intenta completar la imagen.
+      if (alreadySet.has(jid)) continue
 
       let message
       if (index > 0 && centralVideoMessage) {
@@ -560,7 +579,7 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
       failedJids.push(jid)
     }
   }
-  return { sent: sentJids.length, sentJids, failedJids, skipped: false }
+  return { sent: sentJids.length, sentJids, failedJids, failedCoverJids, skipped: false }
 }
 
 // Calidad de descarga: por ahora -q 1 (~240p). Para subirla, cambia solo
@@ -667,12 +686,20 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
       throw sendError
     }
     sentJids = sendResult.sentJids || []
-    if (sendResult.failedJids?.length || sendResult.skipped || sendResult.sent === 0) {
+    if (sendResult.failedJids?.length || sendResult.failedCoverJids?.length || sendResult.skipped || sendResult.sent === 0) {
+      const failureDetails = [
+        sendResult.failedJids?.length ? `faltó enviar a ${sendResult.failedJids.length} grupo(s)` : '',
+        sendResult.failedCoverJids?.length ? `falló la portada en ${sendResult.failedCoverJids.length} grupo(s)` : '',
+      ].filter(Boolean).join('; ')
       const err = new Error(sendResult.skipped
         ? 'El video supera el tamaño máximo permitido por WhatsApp.'
-        : `Entrega parcial: faltó enviar a ${sendResult.failedJids?.length || targetJids.length} grupo(s).`)
+        : `Entrega parcial: ${failureDetails || `faltó enviar a ${targetJids.length} grupo(s)`}.`)
       err.code = sendResult.skipped ? 'FILE_TOO_LARGE' : 'PARTIAL_DELIVERY'
-      err.crAutoDlAlreadySent = { ...(item?.alreadySent || {}), video: [...sentJids] }
+      err.crAutoDlAlreadySent = {
+        ...(item?.alreadySent || {}),
+        video: [...sentJids],
+        cover: [...(item?.alreadySent?.cover || [])],
+      }
       if (!item) { try { unlinkSync(renamedPath) } catch {} }
       throw err
     }

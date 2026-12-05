@@ -65,4 +65,46 @@ async function createJpegThumbnail(filePath, { seekSeconds = 1, timeoutMs = 15_0
   return extractFrame(filePath, 0, timeoutMs)
 }
 
-module.exports = { createJpegThumbnail }
+function convertImageToJpeg(imageBuffer, { maxWidth = 720, timeoutMs = 15_000, quality = 4 } = {}) {
+  if (!Buffer.isBuffer(imageBuffer) || !imageBuffer.length) return Promise.resolve(null)
+  return new Promise(resolve => {
+    let child
+    try {
+      child = spawn(getFfmpegPath(), [
+        '-hide_banner', '-loglevel', 'error',
+        '-i', 'pipe:0',
+        '-frames:v', '1',
+        '-vf', `scale='min(${maxWidth},iw)':-2`,
+        '-q:v', String(quality),
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        'pipe:1',
+      ], { stdio: ['pipe', 'pipe', 'ignore'] })
+    } catch (_) {
+      return resolve(null)
+    }
+
+    const chunks = []
+    let settled = false
+    const done = result => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      done(null)
+    }, timeoutMs)
+
+    child.stdout.on('data', chunk => chunks.push(chunk))
+    child.stdin.on('error', () => done(null))
+    child.once('error', () => done(null))
+    child.once('close', code => {
+      done(code === 0 && chunks.length ? Buffer.concat(chunks) : null)
+    })
+    child.stdin.end(imageBuffer)
+  })
+}
+
+module.exports = { createJpegThumbnail, convertImageToJpeg }
