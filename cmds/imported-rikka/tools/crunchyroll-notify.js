@@ -1752,7 +1752,7 @@ async function checkAndSend(conn, manual = false) {
           // Auto-descarga (Crunchy-automatic.js): solo episodios nuevos
           // con el aviso ya entregado a todos los grupos.
           if (notification.type === 'episode') {
-            try { globalThis.__crAutoDlEnqueue?.(notification, caption) } catch {}
+            try { globalThis.__crAutoDlEnqueue?.(notification) } catch {}
           }
           if (pending[notification.key]) {
             delete pending[notification.key]

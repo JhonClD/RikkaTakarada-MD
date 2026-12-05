@@ -119,7 +119,7 @@ async function pollAutoDlEpisodes() {
       .sort((a, b) => (Date.parse(a.airTime || '') || 0) - (Date.parse(b.airTime || '') || 0))
     const accepted = []
     for (const ep of fresh) {
-      const added = enqueueAutoDl({ type: 'episode', key: `ep:${ep.id}`, episode: ep }, buildAutoDlCaption(ep))
+      const added = enqueueAutoDl({ type: 'episode', key: `ep:${ep.id}`, episode: ep })
       if (added || loadQueue().some(item => item.episodeId === ep.id)) accepted.push(String(ep.id))
     }
     // Si la cola está llena, conservar IDs no aceptados para reintentarlos.
@@ -292,7 +292,7 @@ function buildAutoDlFileName(ep, ext = '.mp4') {
   return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${AUTO_DL_QUALITY_LABEL}) [[𝗖𝗜𝗗]]${cleanExt}`
 }
 
-function enqueueAutoDl(notification, caption) {
+function enqueueAutoDl(notification) {
   if (!notification || notification.type !== 'episode') return false
   const cfg = loadCfg()
   if (cfg.autoDl === false) return false
@@ -308,7 +308,6 @@ function enqueueAutoDl(notification, caption) {
     key: notification.key,
     episodeId: ep.id,
     episode: ep,
-    caption: typeof caption === 'string' ? caption : '',
     enqueuedAt: Date.now(),
     attempts: 0,
     lastError: null,
@@ -552,7 +551,7 @@ async function processAutoDlQueueOnce() {
       ep: item.episode,
       episodeId: item.episodeId,
       targetJids,
-      caption: item.caption,
+      caption: buildAutoDlCaption(item.episode),
       onProgress: (progress) => { runtime.current.progress = progress },
     })
     queue.shift()
