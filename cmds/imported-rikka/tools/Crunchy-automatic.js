@@ -94,11 +94,6 @@ function saveAutoDlSeen(ids) {
     renameSync(tmp, SEEN_PATH)
   } catch {}
 }
-function buildAutoDlCaption(ep) {
-  const title = ep?.epTitle ? ` — ${ep.epTitle}` : ''
-  return `📺 *${ep?.series || 'Crunchyroll'}*\n🎬 Episodio ${ep?.epNum ?? '—'}${title}\n${ep?.link || ''}`
-}
-
 async function pollAutoDlEpisodes() {
   if (runtime.pollRunning) return { skipped: 'running' }
   if (!normalizeGroupList(loadCfg().autoDlJids).length) return { skipped: 'no_targets' }
@@ -403,6 +398,7 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES
   const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
+  const captionField = typeof caption === 'string' && caption.trim() ? { caption } : {}
   // Miniatura del propio video (primer fotograma, como los demás comandos
   // de descarga del bot); la portada va aparte, no aquí.
   const thumb = Buffer.isBuffer(videoThumbnail) && videoThumbnail.length ? { jpegThumbnail: videoThumbnail } : {}
@@ -418,11 +414,11 @@ async function sendVideoToTargets(conn, filePath, caption, targetJids, maxBytes,
         }
       }
       if (inlineVideo) {
-        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, caption, ...thumb })
+        await conn.sendMessage(jid, { video: { url: filePath }, mimetype, fileName, ...captionField, ...thumb })
       } else {
         await conn.sendMessage(jid, {
           document: { stream: createReadStream(filePath) },
-          mimetype, fileName, caption, ...thumb,
+          mimetype, fileName, ...captionField, ...thumb,
         })
       }
       sent++
@@ -551,7 +547,6 @@ async function processAutoDlQueueOnce() {
       ep: item.episode,
       episodeId: item.episodeId,
       targetJids,
-      caption: buildAutoDlCaption(item.episode),
       onProgress: (progress) => { runtime.current.progress = progress },
     })
     queue.shift()
