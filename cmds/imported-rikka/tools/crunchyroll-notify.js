@@ -1802,11 +1802,15 @@ function formatIntervalMs(ms) {
   return ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${+(ms / 60_000).toFixed(2)} min`
 }
 
+const MIN_CRON_INTERVAL_MINUTES = 10 / 60
+
 function getCronIntervalMs() {
   const cfg = loadCfg()
-  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || 0.5
+  const rawMinutes = process.env.CR_MINUTES || cfg.minutes || MIN_CRON_INTERVAL_MINUTES
   const parsedMinutes = Number(rawMinutes)
-  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0 ? Math.max(0.5, parsedMinutes) : 0.5
+  const minutes = Number.isFinite(parsedMinutes) && parsedMinutes > 0
+    ? Math.max(MIN_CRON_INTERVAL_MINUTES, parsedMinutes)
+    : MIN_CRON_INTERVAL_MINUTES
   return minutes * 60_000
 }
 
@@ -2175,7 +2179,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     if (!isOwner) return conn.sendMessage(m.chat, { text: '⛔ Solo el dueño.' }, { quoted: m })
     const raw = args[0]
     if (raw === undefined) {
-      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <tiempo>*\nEj: *.crinterval 30s* o *.crinterval 5*\n⏱ Intervalo actual: cada *${formatIntervalMs(getCronIntervalMs())}*` }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: `💡 Uso: *.crinterval <tiempo>*\nEj: *.crinterval 10s* o *.crinterval 5*\n⏱ Intervalo actual: cada *${formatIntervalMs(getCronIntervalMs())}*` }, { quoted: m })
     }
     const value = String(raw).trim().toLowerCase()
     const match = value.match(/^(\d+(?:\.\d+)?)(s|m)?$/)
@@ -2184,8 +2188,8 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       const n = Number(match[1])
       minutes = match[2] === 's' ? n / 60 : n
     }
-    if (!match || !Number.isFinite(minutes) || minutes < 0.5 || minutes > 60) {
-      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 30s y 60 min.\nEj: *.crinterval 30s* o *.crinterval 5*' }, { quoted: m })
+    if (!match || !Number.isFinite(minutes) || minutes < MIN_CRON_INTERVAL_MINUTES || minutes > 60) {
+      return conn.sendMessage(m.chat, { text: '⛔ Intervalo no válido. Usa entre 10s y 60 min.\nEj: *.crinterval 10s* o *.crinterval 5*' }, { quoted: m })
     }
     const cfg = loadCfg()
     cfg.minutes = minutes
@@ -2198,7 +2202,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
   }
 }
 
-handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <30s|5>']
+handler.help    = ['crlogin <etp_rt|email pass>', 'crlogout', 'crset', 'crrem', 'crstatus', 'crlist [n]', 'crnotify <n>', 'crstop', 'crstart', 'crdiag', 'crcheck', 'crinterval <10s|5>']
 handler.tags    = ['anime']
 handler.command = /^(crlogin|crlogout|crset|crrem|crstatus|crlist|crnotify|crstop|crstart|crdiag|crcheck|crinterval)$/i
 
