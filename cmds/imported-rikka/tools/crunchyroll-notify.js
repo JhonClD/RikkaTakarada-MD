@@ -1016,12 +1016,11 @@ function getPageCount() {
 const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
 const DEEP_SCAN_PAGES = 4
 
-// Títulos en romaji: primero AniList (su TLS sí funciona desde la máquina),
-// luego Kitsu (gratis, sin clave) y por último la API oficial de
-// MyAnimeList (Client ID en tmp/cr-notify/mal-client-id.txt, cuenta
-// JhonCID_Two). Jikan se quitó porque su handshake TLS falla desde la
-// máquina: "fetch failed" / curl 35, verificado 2026-12-03 y corroborado
-// por un test de oct 2026).
+// Títulos en romaji: primero la API oficial de MyAnimeList (Client ID en
+// tmp/cr-notify/mal-client-id.txt, cuenta JhonCID_Two), luego AniList y por
+// último Kitsu (gratis, sin clave). Jikan se quitó porque su handshake TLS
+// falla desde la máquina: "fetch failed" / curl 35, verificado 2026-12-03
+// y corroborado por un test de oct 2026.
 // Se cachean por serie 30 días en tmp/cr-notify/titles-cache.json para no
 // consultar en cada revisión; si ninguna fuente resuelve, queda el título del browse.
 const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
@@ -1281,11 +1280,20 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
     let result = null
     let errored = false
     try {
-      await paceTitleCall()
-      result = await getAnilistTitle(seriesName, seasonHint)
+      await paceMalCall()
+      result = await getMalOfficialTitle(seriesName, seasonHint)
     } catch (err) {
       errored = true
-      console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
+      console.warn(`[CR-Notify] MAL no disponible para "${seriesName}": ${err.message}`)
+    }
+    if (!result?.romaji) {
+      try {
+        await paceTitleCall()
+        result = await getAnilistTitle(seriesName, seasonHint)
+      } catch (err) {
+        errored = true
+        console.warn(`[CR-Notify] AniList no disponible para "${seriesName}": ${err.message}`)
+      }
     }
     if (!result?.romaji) {
       try {
@@ -1294,15 +1302,6 @@ async function getSeriesTitle(seriesName, seasonNumber = null) {
       } catch (err) {
         errored = true
         console.warn(`[CR-Notify] Kitsu no disponible para "${seriesName}": ${err.message}`)
-      }
-    }
-    if (!result?.romaji) {
-      try {
-        await paceMalCall()
-        result = await getMalOfficialTitle(seriesName, seasonHint)
-      } catch (err) {
-        errored = true
-        console.warn(`[CR-Notify] MAL no disponible para "${seriesName}": ${err.message}`)
       }
     }
     // Si alguna fuente falló por error (no por "sin coincidencia"), no cachear el
