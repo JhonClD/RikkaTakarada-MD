@@ -1,10 +1,9 @@
 // Crunchy-automatic.js — Auto-descarga de episodios nuevos de Crunchyroll.
 //
-// Cuando crunchyroll-notify avisa un episodio nuevo (y el aviso llegó a todos
-// los grupos), este plugin lo encola, lo descarga con AniDL en segundo plano
-// (uno a la vez), lo renombra con el romaji de AniList, lo envía a los grupos
-// donde se activó con la misma caption, y borra el archivo para no llenar
-// el disco.
+// Al detectar crunchyroll-notify un episodio nuevo, este plugin lo encola, lo
+// descarga con AniDL en segundo plano (uno a la vez), lo renombra con el romaji
+// de AniList, lo envía solo a sus propios grupos de auto-descarga y borra el
+// archivo para no llenar el disco. Sus destinos no modifican los del notifier.
 //
 // El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
@@ -637,22 +636,19 @@ async function handler(m, { conn, command, args, isOwner }) {
     const cfg = loadCfg()
     if (isGroup) {
       cfg.autoDlJids = normalizeGroupList(cfg.autoDlJids)
-      cfg.targetJids = normalizeGroupList(cfg.targetJids)
-      // Activación por grupo: el grupo recibe las descargas y, al activar,
-      // también empieza a recibir el notifier. El primero queda como central.
+      // Activación independiente: solo modifica los destinos de descargas.
+      // La lista targetJids pertenece exclusivamente a crunchyroll-notify.
       if (action === 'on') {
         if (!cfg.autoDlJids.includes(groupJid)) cfg.autoDlJids.push(groupJid)
-        if (!cfg.targetJids.includes(groupJid)) cfg.targetJids.push(groupJid)
       } else {
         cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
-        cfg.targetJids = cfg.targetJids.filter(j => j !== groupJid)
       }
       saveCfg(cfg)
       const central = getAutoDlTargets(cfg)[0]
       return conn.sendMessage(m.chat, {
         text: action === 'on'
-          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nEl grupo también recibirá el notifier de Crunchyroll.`
-          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl grupo se quitó de la lista del notifier y de auto-descarga.${central ? `\nGrupo central actual: ${central}` : ''}`,
+          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nLos avisos de Crunchyroll no se activan; se configuran aparte.`
+          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl grupo se quitó de la lista de auto-descarga; la configuración del notifier no se modificó.${central ? `\nGrupo central actual: ${central}` : ''}`,
       }, { quoted: m })
     }
     if (command === 'cr') {
