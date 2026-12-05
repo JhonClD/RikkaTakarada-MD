@@ -1682,7 +1682,9 @@ async function checkAndSend(conn, manual = false) {
     return { sent: 0, total: 0, skipped: 'disconnected' }
   }
   const initialJids = loadCfg().targetJids || []
-  if (!initialJids.length) {
+  let autoDlEnabled = false
+  try { autoDlEnabled = globalThis.__crAutoDlIsEnabled?.() === true } catch {}
+  if (!initialJids.length && !autoDlEnabled) {
     if (manual) console.log('[CR-Notify] Revisión manual omitida: no hay destinos configurados.')
     return { sent: 0, total: 0, skipped: 'no_targets' }
   }
@@ -1703,10 +1705,25 @@ async function checkAndSend(conn, manual = false) {
       _stats.consecutiveErrors = 0
       _stats.consecutiveRateLimits = 0
 
+      // AutoDL consume exactamente este resultado de detección, sin realizar
+      // una consulta paralela ni esperar a que terminen los envíos de avisos.
+      if (typeof globalThis.__crAutoDlEnqueue === 'function') {
+        for (const notification of notifications) {
+          if (notification.type !== 'episode') continue
+          try { globalThis.__crAutoDlEnqueue(notification) }
+          catch (err) { console.error(`[CR-Notify] Hook AutoDL: ${err?.message || err}`) }
+        }
+      }
+
       if (!notifications.length) {
         _stats.lastCycleMs = detectMs
         console.log(`[CR-Notify] Revisión sin novedades en ${detectMs}ms.`)
         return { sent: 0, total: 0, skipped: null, detectMs, totalMs: detectMs }
+      }
+
+      if (!initialJids.length) {
+        _stats.lastCycleMs = detectMs
+        return { sent: 0, total: notifications.length, skipped: 'no_targets', detectMs, totalMs: detectMs }
       }
 
       const pending = loadPending()
@@ -1749,11 +1766,6 @@ async function checkAndSend(conn, manual = false) {
         const failedJids = currentJids.filter(jid => !deliveredSet.has(jid))
         if (failedJids.length === 0) {
           commitNotificationState(notification)
-          // Auto-descarga (Crunchy-automatic.js): solo episodios nuevos
-          // con el aviso ya entregado a todos los grupos.
-          if (notification.type === 'episode') {
-            try { globalThis.__crAutoDlEnqueue?.(notification) } catch {}
-          }
           if (pending[notification.key]) {
             delete pending[notification.key]
             savePending(pending)
@@ -2221,4 +2233,4 @@ if (!IS_TEST_CONTEXT) {
 }
 
 export default handler
-export { getLatestEpisodes, getSeriesTitle, seasonOfTitle }
+export { getCronIntervalMs, getLatestEpisodes, getSeriesTitle, seasonOfTitle }

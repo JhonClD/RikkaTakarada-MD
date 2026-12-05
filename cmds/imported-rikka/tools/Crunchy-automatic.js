@@ -1,8 +1,8 @@
 // Crunchy-automatic.js — Auto-descarga de episodios nuevos de Crunchyroll.
 //
-// Este plugin sondea episodios nuevos por su cuenta, los encola, los descarga
-// con AniDL, renombra con el romaji de AniList y distribuye solo a sus grupos
-// de auto-descarga. No envía avisos ni modifica los destinos del notifier.
+// Este plugin consume episodios nuevos del sondeo de Crunchyroll-notify, los
+// encola, descarga con AniDL, renombra con el romaji de AniList y distribuye
+// solo a sus grupos de auto-descarga. No envía avisos ni cambia sus destinos.
 //
 // El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
 // (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
@@ -20,7 +20,7 @@ import {
   resolveAniDLSetup,
   runAniDLDownload,
 } from '../../../src/rikka-support/libraries/anidl.js'
-import { getLatestEpisodes } from './crunchyroll-notify.js'
+import { getCronIntervalMs, getLatestEpisodes } from './crunchyroll-notify.js'
 import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import axios from 'axios'
 import https from 'https'
@@ -35,7 +35,6 @@ const STATS_PATH = join(TMP_DIR, 'crunchyroll-autodl-stats.json')
 const FAILED_PATH = join(TMP_DIR, 'crunchyroll-autodl-failed.json')
 
 const WORKER_INTERVAL_MS = 20_000
-const AUTO_DL_POLL_MS = Math.max(60_000, Number(process.env.CR_AUTODL_INTERVAL_MS) || 5 * 60_000)
 const WATCHDOG_INTERVAL_MS = 60_000
 const MAX_QUEUE = 50
 const MAX_ATTEMPTS = 3
@@ -48,15 +47,12 @@ const INLINE_VIDEO_MAX_BYTES = 64 * 1024 * 1024
 // Estado global: sobrevive a recargas del plugin.
 const runtime = globalThis.__crAutoDl ??= {
   queue: null, running: false, current: null, lastError: null,
-  timer: null, pollTimer: null, watchdogTimer: null,
-  pollRunning: false, started: false, lastDetected: null, connection: null,
+  timer: null, watchdogTimer: null,
+  started: false, lastDetected: null, connection: null,
 }
 runtime.watchdogTimer ??= null
 runtime.lastDetected ??= null
 runtime.lastErrorAt ??= 0
-runtime.lastPollAt ??= 0
-runtime.lastPollSuccessAt ??= 0
-runtime.lastPollError ??= null
 
 function loadCfg() {
   try {
@@ -134,7 +130,7 @@ function loadDeliveryStats() {
   }
 }
 function recordAutoDlDetection(ep) {
-  const detected = { title: String(ep?.series || 'Sin título'), episode: ep?.epNum ?? '', season: ep?.seasonNumber ?? null, at: Date.now() }
+  const detected = { episodeId: String(ep?.id || ''), title: String(ep?.series || 'Sin título'), episode: ep?.epNum ?? '', season: ep?.seasonNumber ?? null, at: Date.now() }
   runtime.lastDetected = { episode: ep, at: detected.at }
   const stats = loadDeliveryStats()
   stats.lastDetected = detected
@@ -199,50 +195,6 @@ function forgetAutoDlSeen(id) {
   const seen = loadAutoDlSeen() || []
   const next = seen.filter(value => value !== String(id))
   if (next.length !== seen.length) saveAutoDlSeen(next)
-}
-
-async function pollAutoDlEpisodes() {
-  if (runtime.pollRunning) return { skipped: 'running' }
-  if (!normalizeGroupList(loadCfg().autoDlJids).length) return { skipped: 'no_targets' }
-  runtime.pollRunning = true
-  try {
-    const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
-    const episodes = await fetchLatest(50)
-    const valid = Array.isArray(episodes) ? episodes.filter(ep => ep?.id) : []
-    const currentIds = valid.map(ep => String(ep.id))
-    const seen = loadAutoDlSeen()
-    runtime.lastPollSuccessAt = Date.now()
-    runtime.lastPollError = null
-    if (seen === null) {
-      // Primer sondeo: establece referencia sin encolar de golpe el catálogo.
-      saveAutoDlSeen(currentIds)
-      return { seeded: currentIds.length }
-    }
-    const seenSet = new Set(seen)
-    const fresh = valid.filter(ep => !seenSet.has(String(ep.id)))
-      .sort((a, b) => (Date.parse(a.airTime || '') || 0) - (Date.parse(b.airTime || '') || 0))
-    const accepted = []
-    const cooldowns = getAutoDlCooldowns()
-    for (const ep of fresh) {
-      const episodeId = String(ep.id)
-      if (cooldowns[episodeId]) continue
-      const added = enqueueAutoDl({ type: 'episode', key: `ep:${ep.id}`, episode: ep })
-      if (added || loadQueue().some(item => String(item.episodeId) === episodeId)) accepted.push(episodeId)
-    }
-    // Si la cola está llena, conservar IDs no aceptados para reintentarlos.
-    const acceptedSet = new Set(accepted)
-    const nextSeen = [...currentIds.filter(id => seenSet.has(id) || acceptedSet.has(id)), ...seen]
-    saveAutoDlSeen(nextSeen)
-    return { discovered: fresh.length, queued: accepted.length }
-  } catch (err) {
-    runtime.lastPollError = String(err?.message || err).slice(0, 300)
-    recordAutoDlError(null, err)
-    console.error(`[Crunchy-automatic] Error consultando episodios nuevos: ${err?.message || err}`)
-    return { error: String(err?.message || err) }
-  } finally {
-    runtime.lastPollAt = Date.now()
-    runtime.pollRunning = false
-  }
 }
 
 function socketSirve(sock) {
@@ -434,13 +386,20 @@ function buildAutoDlFileName(ep, ext = '.mp4') {
 
 function enqueueAutoDl(notification) {
   if (!notification || notification.type !== 'episode') return false
-  const cfg = loadCfg()
-  if (cfg.autoDl === false) return false
   const ep = notification.episode
   if (!ep?.id) return false
-  if (getAutoDlCooldowns()[String(ep.id)]) return false
+  if (String(loadDeliveryStats().lastDetected?.episodeId || '') !== String(ep.id)) recordAutoDlDetection(ep)
+  const cfg = loadCfg()
+  if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return false
+  const episodeId = String(ep.id)
+  if (getAutoDlCooldowns()[episodeId]) return false
   const queue = loadQueue()
-  if (queue.some((item) => item.key === notification.key || item.episodeId === ep.id)) return false
+  const seen = loadAutoDlSeen() || []
+  if (queue.some(item => item.key === notification.key || String(item.episodeId) === episodeId)) {
+    saveAutoDlSeen([...seen, episodeId])
+    return false
+  }
+  if (seen.includes(episodeId)) return false
   if (queue.length >= MAX_QUEUE) {
     console.warn(`[Crunchy-automatic] Cola llena (${MAX_QUEUE}); no se encoló ${ep.id}.`)
     return false
@@ -454,8 +413,8 @@ function enqueueAutoDl(notification) {
     lastError: null,
   })
   saveQueue()
+  saveAutoDlSeen([...seen, episodeId])
   console.log(`[Crunchy-automatic] Encolado ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}) — cola: ${queue.length}.`)
-  recordAutoDlDetection(ep)
   return true
 }
 
@@ -791,17 +750,7 @@ function startAutoDlWorker() {
     }, delay)
     runtime.timer.unref?.()
   }
-  const schedulePoll = (delay = AUTO_DL_POLL_MS) => {
-    if (!runtime.started || runtime.pollRunning || runtime.pollTimer) return
-    runtime.pollTimer = setTimeout(async () => {
-      runtime.pollTimer = null
-      try { await pollAutoDlEpisodes() } finally { schedulePoll(AUTO_DL_POLL_MS) }
-    }, delay)
-    runtime.pollTimer.unref?.()
-  }
-
   scheduleWorker()
-  schedulePoll(1_000)
   if (!runtime.watchdogTimer) {
     runtime.watchdogTimer = setInterval(() => {
       if (!runtime.started) return
@@ -809,18 +758,17 @@ function startAutoDlWorker() {
         console.warn('[Crunchy-automatic] Watchdog: restaurando el temporizador de cola.')
         scheduleWorker(1_000)
       }
-      if (!runtime.pollTimer && !runtime.pollRunning) {
-        console.warn('[Crunchy-automatic] Watchdog: restaurando el temporizador de sondeo.')
-        schedulePoll(1_000)
-      }
     }, WATCHDOG_INTERVAL_MS)
     runtime.watchdogTimer.unref?.()
   }
 }
 
-// Compatibilidad: si crunchyroll-notify detecta un episodio, la cola deduplica
-// el evento; el sondeo propio permite seguir funcionando sin destinos de aviso.
+// Crunchyroll-notify comparte sus episodios recién detectados con esta cola.
 globalThis.__crAutoDlEnqueue = enqueueAutoDl
+globalThis.__crAutoDlIsEnabled = () => {
+  const cfg = loadCfg()
+  return cfg.autoDl !== false && getAutoDlTargets(cfg).length > 0
+}
 
 function normalizeGroupJid(jid) {
   if (typeof jid !== 'string') return ''
@@ -859,6 +807,10 @@ function formatDuration(ms) {
   const minutes = Math.floor(seconds / 60)
   const rest = seconds % 60
   return minutes < 60 ? `${minutes}m ${String(rest).padStart(2, '0')}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}
+function formatPollInterval(ms) {
+  const seconds = Math.max(1, Math.round(Number(ms || 0) / 1000))
+  return seconds % 60 === 0 ? `${seconds / 60} min (${seconds}s)` : `${seconds}s`
 }
 function formatEpisodeSummary(ep) {
   if (!ep) return 'Sin episodios registrados'
@@ -909,8 +861,10 @@ async function buildAutoDlStatus(m, conn) {
     ? { ...runtime.lastDetected.episode, at: runtime.lastDetected.at }
     : stats.lastDetected
   const active = runtime.started && cfg.autoDl !== false && groups.length > 0
+  const notifierActive = cfg.cronDisabled !== true
   const statusText = !active
     ? (runtime.started ? '⏸️ Pausado / sin grupos activos' : '🔴 Inactivo')
+    : !notifierActive ? '⚠️ Esperando: cron de Crunchyroll-notify detenido'
     : runtime.current ? '✅ Activo (descargando)' : '✅ Activo (en espera)'
   const recent = stats.deliveries.filter(item => Date.now() - Number(item.at) <= 24 * 60 * 60_000)
   const durations = stats.deliveries.slice(-20).map(item => Number(item.durationMs)).filter(Number.isFinite)
@@ -922,11 +876,12 @@ async function buildAutoDlStatus(m, conn) {
   const sessionLabel = getAniDLSessionLabel()
 
   const lines = [
-    `📡 *Estado Crunchy-automatic ${active ? '🟢' : cfg.autoDl === false ? '🟠' : '🔴'}*`,
+    `📡 *Estado Crunchy-automatic ${active && notifierActive ? '🟢' : cfg.autoDl === false ? '🟠' : '🔴'}*`,
     '',
     '*⚙️ SONDEO CENTRAL*',
     `• *Estado:* ${statusText}`,
-    `• *Intervalo:* \`${AUTO_DL_POLL_MS % 60_000 === 0 ? `${AUTO_DL_POLL_MS / 60_000} min` : `${AUTO_DL_POLL_MS / 1000}s`}\` (${Math.round(AUTO_DL_POLL_MS / 1000)}s) │ *Watchdog timers:* ${runtime.watchdogTimer ? '✅' : '❌'}`,
+    '• *Fuente:* Sondeo compartido de Crunchyroll-notify',
+    `• *Intervalo:* \`${formatPollInterval(getCronIntervalMs())}\` │ *Watchdog de cola:* ${runtime.watchdogTimer ? '✅' : '❌'}`,
     `• *Último episodio detectado:* ${latestDetected ? `${formatEpisodeSummary(latestDetected)} · ${formatAgo(latestDetected.at)}` : '—'}`,
     '',
     '*📦 COLA Y PROCESO*',
@@ -954,7 +909,6 @@ async function buildAutoDlStatus(m, conn) {
     lines.push(`${index + 1}. ${index === 0 ? '🎯' : '📨'} *${name}*`)
     lines.push(`   ID: \`${jid}\``)
   }
-  if (runtime.lastPollError) lines.push('', `⚠️ *Error del sondeo:* ${runtime.lastPollError}`)
   return lines.join('\n')
 }
 
@@ -1039,11 +993,10 @@ async function handler(m, { conn, command, args, isOwner }) {
         cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
       }
       saveCfg(cfg)
-      if (action === 'on') void pollAutoDlEpisodes()
       const central = getAutoDlTargets(cfg)[0]
       return conn.sendMessage(m.chat, {
         text: action === 'on'
-          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nLos avisos de Crunchyroll no se activan; se configuran aparte.`
+          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nLa detección usa el sondeo compartido de Crunchyroll-notify. El cron de ese notifier debe estar activo; sus avisos y destinos siguen configurándose aparte.`
           : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl grupo se quitó de la lista de auto-descarga; la configuración del notifier no se modificó.${central ? `\nGrupo central actual: ${central}` : ''}`,
       }, { quoted: m })
     }
@@ -1075,7 +1028,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, pollAutoDlEpisodes, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
