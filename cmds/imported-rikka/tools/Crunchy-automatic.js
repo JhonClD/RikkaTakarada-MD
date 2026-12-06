@@ -600,9 +600,11 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
             // proto por sendMessage y este lo vuelve a preparar, tirando
             // "Invalid media type" en cada intento (16 veces en el log).
             // Reenvío manual: se toma el contenido ya subido del central,
-            // se marca como reenviado y se entrega con relayMessage,
-            // sin volver a subir el archivo a WhatsApp.
-            const forwarded = generateForwardMessageContent(centralVideoMessage, true)
+            // se entrega con relayMessage, sin volver a subir el archivo
+            // a WhatsApp. forceForward=false: el mensaje es del propio
+            // bot, así que no se marca como reenviado (sin la etiqueta
+            // "Reenviado" en el grupo); el archivo sigue sin re-subirse.
+            const forwarded = generateForwardMessageContent(centralVideoMessage, false)
             const userJid = live.user?.jid || live.user?.id
             if (!userJid) throw new Error('FORWARD_UNAVAILABLE')
             const waMsg = generateWAMessageFromContent(jid, forwarded, { userJid })
