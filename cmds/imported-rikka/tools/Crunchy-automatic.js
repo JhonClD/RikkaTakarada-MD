@@ -25,6 +25,7 @@ import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.c
 import { compressDw4 } from '../../../src/rikka-support/libraries/dw4-compress.js'
 import axios from 'axios'
 import https from 'https'
+import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -594,8 +595,18 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
       if (index > 0 && centralVideoMessage) {
         try {
           message = await withLiveSocket(live => {
-            if (typeof live.copyNForward !== 'function') throw new Error('FORWARD_UNAVAILABLE')
-            return live.copyNForward(jid, centralVideoMessage, true)
+            if (typeof live.relayMessage !== 'function') throw new Error('FORWARD_UNAVAILABLE')
+            // copyNForward del fork está roto para media: pasa el contenido
+            // proto por sendMessage y este lo vuelve a preparar, tirando
+            // "Invalid media type" en cada intento (16 veces en el log).
+            // Reenvío manual: se toma el contenido ya subido del central,
+            // se marca como reenviado y se entrega con relayMessage,
+            // sin volver a subir el archivo a WhatsApp.
+            const forwarded = generateForwardMessageContent(centralVideoMessage, true)
+            const userJid = live.user?.jid || live.user?.id
+            if (!userJid) throw new Error('FORWARD_UNAVAILABLE')
+            const waMsg = generateWAMessageFromContent(jid, forwarded, { userJid })
+            return live.relayMessage(jid, waMsg.message, { messageId: waMsg.key.id }).then(() => waMsg)
           })
         } catch (forwardError) {
           if (CONNECTION_ERROR_RE.test(forwardError.message)) throw forwardError
