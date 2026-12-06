@@ -3,7 +3,7 @@
 // Notificador automático de nuevos episodios — TioAnime (SUB) + LatAnime (LAT/ESP)
 
 import axios        from 'axios'
-import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys';
+import { generateWAMessageFromContent, getDevice } from 'baileys';
 import * as cheerio from 'cheerio'
 import fs           from 'fs'
 import path         from 'path'
@@ -153,37 +153,6 @@ async function enviarConReintento(chatId, contenido, opts) {
       return await live.sendMessage(chatId, contenido, opts)
     } catch (e) {
       ultimoError = e instanceof Error ? e : new Error(String(e))
-      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
-    }
-  }
-  throw ultimoError || new Error('Connection Closed')
-}
-
-// Reenvía el mensaje ya publicado en el grupo central. Se usa relayMessage
-// manual porque copyNForward del fork falla al preparar medios; no se vuelve
-// a subir el archivo como respaldo.
-async function reenviarConReintento(chatId, mensajeCentral) {
-  if (!mensajeCentral) throw new Error('No hay mensaje central para reenviar')
-  let ultimoError = null
-  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
-    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
-    const live = socketVivo()
-    if (!live) {
-      ultimoError = new Error('Connection Closed')
-      continue
-    }
-    if (typeof live.relayMessage !== 'function') {
-      throw new Error('relayMessage no está disponible; no se subirá el archivo directamente al grupo receptor')
-    }
-    try {
-      const forwarded = generateForwardMessageContent(mensajeCentral, true)
-      const userJid = live.user?.jid || live.user?.id
-      if (!userJid) throw new Error('No se pudo resolver el JID del bot para reenviar el mensaje')
-      const waMsg = generateWAMessageFromContent(chatId, forwarded, { userJid })
-      await live.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id })
-      return waMsg
-    } catch (error) {
-      ultimoError = error instanceof Error ? error : new Error(String(error))
       if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
     }
   }
@@ -1421,17 +1390,11 @@ function getSupportedServers(servers, fuente) {
 
 async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
   const { titulo, epNum, epUrl, imgUrl, slug = '', fuente = 'tioanime', idioma = 'latino' } = ep
-  let recipients = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))]
-  // En una distribución a varios grupos, el central siempre publica primero.
-  if (recipients.length > 1 && !recipients.includes(CENTRAL_CHAT_ID)) recipients.unshift(CENTRAL_CHAT_ID)
-  if (recipients.includes(CENTRAL_CHAT_ID)) {
-    recipients = [CENTRAL_CHAT_ID, ...recipients.filter(chatId => chatId !== CENTRAL_CHAT_ID)]
-  }
+  const recipients = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))]
   if (!recipients.length) throw new Error('No hay grupos receptores configurados')
   // Reintento de la cola tras un fallo de conexión: no reenviar lo que ya
   // llegó (evita duplicados) y enviar solo lo que falta.
   const yaEnviado = opts.alreadySent || {}
-  const centralMessages = opts.centralMessages || {}
   const originalYa = new Set(yaEnviado.original || [])
   const enviado360Ya = new Set(yaEnviado['360'] || [])
   const fileName = buildFileName(titulo, epNum, fuente, idioma, slug)
@@ -1445,8 +1408,7 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
 
   try {
     let coverBuffer = null
-    let centralCoverMessage = centralMessages.cover || null
-    let centralCoverSent = Boolean(centralCoverMessage)
+    let centralCoverSent = false
 
     console.log(`[tioanime-notify] 🔎 Buscando servidores para "${titulo}" ep ${epNum}...`)
     const discovered = fuente === 'latanime' ? await scrapeServidoresLatAnime(epUrl) : await scrapeServidores(epUrl)
@@ -1486,13 +1448,12 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
           coverBuffer = Buffer.from(imgRes.data)
         }
       }
-      if (coverBuffer && recipients.includes(CENTRAL_CHAT_ID) && !centralCoverMessage) {
+      if (coverBuffer && recipients.includes(CENTRAL_CHAT_ID)) {
         try {
-          centralCoverMessage = await enviarConReintento(CENTRAL_CHAT_ID, {
+          await enviarConReintento(CENTRAL_CHAT_ID, {
             image: coverBuffer,
             hd: true,
           })
-          centralMessages.cover = centralCoverMessage
           centralCoverSent = true
         } catch (error) {
           console.error(`[tioanime-notify] No se pudo enviar la portada inicial al grupo central: ${error.message}`)
@@ -1563,60 +1524,31 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
       }
 
       // Envío por destinatario: un grupo que falle no cancela a los demás ni
-      // fuerza un reenvío completo (evita duplicados). El central sube cada
-      // archivo una vez; los demás grupos reciben ese mismo mensaje reenviado.
+      // fuerza un reenvío completo (evita duplicados). Stream nuevo por envío:
+      // la ruta se entrega como { url } para que Baileys abra un stream nuevo.
       const enviadosOriginal = []
-      const fallidosOriginal = []
-      let centralVideoMessage = centralMessages.original || null
       for (const chatId of recipients) {
         try {
           if (originalYa.has(chatId)) { enviadosOriginal.push(chatId); continue }
           if (coverBuffer && !(chatId === CENTRAL_CHAT_ID && centralCoverSent)) {
             try {
-              if (chatId === CENTRAL_CHAT_ID) {
-                centralCoverMessage = await enviarConReintento(chatId, { image: coverBuffer, hd: true })
-                centralCoverSent = true
-              } else if (centralCoverMessage) {
-                await reenviarConReintento(chatId, centralCoverMessage)
-              } else if (recipients.length === 1) {
-                // Prueba manual dirigida a un solo grupo: no hay distribución
-                // intergrupal, así que se conserva el envío local.
-                await enviarConReintento(chatId, { image: coverBuffer, hd: true })
-              }
+              await enviarConReintento(chatId, { image: coverBuffer, hd: true })
             } catch (coverError) {
               console.error(`[tioanime-notify] No se pudo enviar la portada a ${chatId}: ${coverError.message}`)
             }
           }
-          const videoPayload = {
+          await enviarConReintento(chatId, {
             document   : { url: videoPath },
             fileLength : videoSize,
             fileName,
             mimetype   : 'video/mp4',
             jpegThumbnail,
-          }
-          if (chatId === CENTRAL_CHAT_ID || recipients.length === 1) {
-            const sentMessage = await enviarConReintento(chatId, videoPayload)
-            if (chatId === CENTRAL_CHAT_ID) {
-              centralVideoMessage = sentMessage
-              centralMessages.original = sentMessage
-            }
-          } else {
-            await reenviarConReintento(chatId, centralVideoMessage)
-          }
+          })
           enviadosOriginal.push(chatId)
         } catch (sendError) {
-          fallidosOriginal.push({ chatId, error: sendError })
           console.error(`[tioanime-notify] No se pudo enviar el original a ${chatId}: ${sendError.message}`)
           void reportTioError(conn, `Envío del original a ${chatId} — ${titulo} ep. ${epNum}`, sendError)
         }
-      }
-      if (fallidosOriginal.length > 0) {
-        const connectionFailure = fallidosOriginal.find(item => ES_ERROR_CONEXION.test(item.error?.message || ''))
-        const failure = connectionFailure?.error || new Error(
-          `No se pudo reenviar el original a ${fallidosOriginal.length} grupo(s)`,
-        )
-        failure.tioAlreadySent = { original: [...enviadosOriginal], '360': [...enviado360Ya] }
-        throw failure
       }
       if (enviadosOriginal.length === 0) {
         throw new Error('No se pudo enviar el video original a ningún destinatario')
@@ -1626,28 +1558,18 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
 
       const fallidos360 = []
       const enviados360 = []
-      let central360Message = centralMessages['360'] || null
       // Solo a los grupos que recibieron el original: sin original, el 360p
       // solo no sirve y el reintento entregaría todo junto.
       for (const chatId of enviadosOriginal) {
         if (enviado360Ya.has(chatId)) continue
         try {
-          const video360Payload = {
+          await enviarConReintento(chatId, {
             document   : { url: video360Path },
             fileLength : video360Size,
             fileName   : fileName360,
             mimetype   : 'video/mp4',
             jpegThumbnail: jpegThumbnail360,
-          }
-          if (chatId === CENTRAL_CHAT_ID || recipients.length === 1) {
-            const sentMessage = await enviarConReintento(chatId, video360Payload)
-            if (chatId === CENTRAL_CHAT_ID) {
-              central360Message = sentMessage
-              centralMessages['360'] = sentMessage
-            }
-          } else {
-            await reenviarConReintento(chatId, central360Message)
-          }
+          })
           enviados360.push(chatId)
         } catch (sendError) {
           fallidos360.push(chatId)
@@ -1783,11 +1705,7 @@ async function procesarCola() {
           manual,
         }
         try {
-          item.centralMessages ||= {}
-          const enviado = await enviarEpisodio(recipients, ep, connActivo, {
-            alreadySent: item.alreadySent,
-            centralMessages: item.centralMessages,
-          })
+          const enviado = await enviarEpisodio(recipients, ep, connActivo, { alreadySent: item.alreadySent })
           if (!enviado) {
             // Sin servidores compatibles: no reenviar en cada sondeo durante 6 h.
             quitarItemActual()
