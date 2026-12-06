@@ -132,7 +132,7 @@ function socketVivo() {
   return null
 }
 
-const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|upload timeout|media upload failed|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
 // 4 intentos en ~100 s: cubre la caída, el ciclo del watchdog de salud
 // (60 s) y la reconexión. Cada intento resuelve el socket vivo de nuevo.
 const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
@@ -1744,7 +1744,10 @@ async function procesarCola() {
           // Lo que ya llegó (original/360p por grupo) se guarda en el ítem
           // para que el reintento no lo reenvíe.
           if (err.tioAlreadySent) item.alreadySent = err.tioAlreadySent
-          const esConexion = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required/i.test(err.message)
+          // Misma clasificación que enviarConReintento/reportTioError: un
+          // "Upload timeout" de Baileys es un fallo transitorio de subida,
+          // no un fallo definitivo (antes caía en el else de 6 h).
+          const esConexion = ES_ERROR_CONEXION.test(err.message)
           if (esConexion && intentos < MAX_REINTENTOS) {
             await new Promise(r => setTimeout(r, ESPERA_REINTENTO * intentos))
           } else if (esConexion) {
