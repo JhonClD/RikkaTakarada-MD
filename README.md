@@ -31,8 +31,8 @@ Algunos comandos dependen de servicios externos, APIs o herramientas del sistema
 ## Instalación
 
 ```bash
-git clone https://github.com/JhonClD/Rikka-TakaradaMD.git
-cd Rikka-TakaradaMD
+git clone https://github.com/JhonClD/RikkaTakarada-MD.git
+cd RikkaTakarada-MD
 npm ci
 ```
 
