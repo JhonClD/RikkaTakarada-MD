@@ -736,19 +736,30 @@ async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
 // El progreso de AniDL trae { stage, percent, completedParts, totalParts,
 // speedText }; la compresión solo trae el stage; la subida trae stage
 // 'uploading' con la variante.
-function formatTestStatus(ep, progress) {
-  const head = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})`
-  if (!progress) return `${head}\nEsto tarda unos minutos.`
+// Segunda línea del tablero según la fase (compartida por /cr -test y el worker).
+function formatDownloadPhase(progress) {
+  if (!progress) return 'Esto tarda unos minutos.'
   const stage = progress.stage || ''
-  if (stage === 'uploading') return `${head}\n📤 Subiendo ${progress.variant || ''}…`
-  if (stage === 'Comprimiendo a 360p' || stage === 'compressing') return `${head}\n🔄 Recomprimiendo a 360p…`
-  if (stage === 'muxing') return `${head}\n🔧 Uniendo audio y video…`
-  if (stage === 'mp4-sync') return `${head}\n🔧 Verificando el archivo…`
+  if (stage === 'uploading') return `📤 Subiendo ${progress.variant || ''}…`
+  if (stage === 'Comprimiendo a 360p' || stage === 'compressing') return '🔄 Recomprimiendo a 360p…'
+  if (stage === 'muxing') return '🔧 Uniendo audio y video…'
+  if (stage === 'mp4-sync') return '🔧 Verificando el archivo…'
   const pct = typeof progress.percent === 'number' ? ` ${Math.round(progress.percent)}%` : ''
   const parts = progress.completedParts != null && progress.totalParts
     ? ` (${progress.completedParts}/${progress.totalParts} partes)` : ''
   const speed = progress.speedText ? ` · ${progress.speedText}` : ''
-  return `${head}\n📥 Descargando 720p…${pct}${parts}${speed}`
+  return `📥 Descargando 720p…${pct}${parts}${speed}`
+}
+
+function formatTestStatus(ep, progress) {
+  const head = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})`
+  return `${head}\n${formatDownloadPhase(progress)}`
+}
+
+// Tablero del worker en el grupo central (no es una prueba).
+function formatAutoDlStatus(ep, progress) {
+  const head = `⏳ Descargando *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})`
+  return `${head}\n${formatDownloadPhase(progress)}`
 }
 
 // (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
@@ -879,13 +890,44 @@ async function processAutoDlQueueOnce() {
   runtime.running = true
   const startedAt = Date.now()
   runtime.current = { episodeId: item.episodeId, series: item.episode?.series || '', epNum: item.episode?.epNum, seasonNumber: item.episode?.seasonNumber, startedAt, progress: null, queued: true }
+  // Tablero de progreso en el grupo central: se edita con cada fase y se
+  // borra al terminar (los archivos son la confirmación). Solo el central.
+  const centralJid = targetJids[0]
+  let boardKey = null
+  let lastBoardText = ''
+  let lastBoardEditAt = 0
+  let lastBoardStage = null
+  const editBoard = async (text, force = false) => {
+    if (!boardKey || text === lastBoardText) return
+    if (!force && Date.now() - lastBoardEditAt < 4000) return
+    lastBoardText = text
+    lastBoardEditAt = Date.now()
+    try { await withLiveSocket(live => live.sendMessage(centralJid, { text, edit: boardKey })) } catch {}
+  }
+  const removeBoard = async () => {
+    if (!boardKey) return
+    const key = boardKey
+    boardKey = null
+    try { await withLiveSocket(live => live.sendMessage(centralJid, { delete: key })) } catch {}
+  }
+  try {
+    const boardMsg = await withLiveSocket(live => live.sendMessage(centralJid, { text: formatAutoDlStatus(item.episode, null) }))
+    boardKey = boardMsg?.key || null
+    lastBoardText = formatAutoDlStatus(item.episode, null)
+  } catch {}
   try {
     const result = await downloadAndSendEpisode({
       ep: item.episode,
       episodeId: item.episodeId,
       targetJids,
       item,
-      onProgress: (progress) => { runtime.current.progress = progress },
+      onProgress: (progress) => {
+        runtime.current.progress = progress
+        // Cambio de fase: editar de inmediato; % dentro de la fase: cada 4 s.
+        const stageChanged = progress?.stage !== lastBoardStage
+        lastBoardStage = progress?.stage
+        void editBoard(formatAutoDlStatus(item.episode, progress), stageChanged)
+      },
     })
     queue.shift()
     deleteDownloadedFiles(item)
@@ -925,6 +967,7 @@ async function processAutoDlQueueOnce() {
     saveQueue()
     return { processed: false, reason: 'error', error: item.lastError }
   } finally {
+    await removeBoard()
     runtime.running = false
     runtime.current = null
   }
@@ -1275,7 +1318,7 @@ handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
 // Exportados para pruebas locales (el cargador solo usa el default).
-export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode, formatTestStatus }
+export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode, formatTestStatus, formatAutoDlStatus }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()
 
