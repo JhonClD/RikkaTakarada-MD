@@ -971,6 +971,16 @@ function normalizeGroupJid(jid) {
   return clean.endsWith('@g.us') ? clean : ''
 }
 
+// ID de grupo pasado a mano: acepta `12036...@g.us` o solo los dígitos.
+// Un @lid o @s.whatsapp.net es un usuario, no un grupo: se rechaza.
+function parseGroupArg(raw) {
+  if (typeof raw !== 'string') return ''
+  const clean = raw.trim()
+  if (!clean) return ''
+  if (/^\d+$/.test(clean)) return normalizeGroupJid(`${clean}@g.us`)
+  return normalizeGroupJid(clean)
+}
+
 function getCurrentGroupJid(m) {
   return [m?.chat, m?.key?.remoteJid, m?.msg?.key?.remoteJid]
     .map(normalizeGroupJid)
@@ -1115,7 +1125,6 @@ async function handler(m, { conn, command, args, isOwner }) {
   const sub = String(args[0] || '').trim().toLowerCase()
   const action = sub.replace(/^-/, '')
   const groupJid = getCurrentGroupJid(m)
-  const isGroup = Boolean(groupJid)
 
   // Prueba manual: `cr -test [ID]` — descarga el último episodio (o el ID
   // que le pases, buscado entre los últimos 50) y lo envía a este chat,
@@ -1208,25 +1217,38 @@ async function handler(m, { conn, command, args, isOwner }) {
 
   if (action === 'on' || action === 'off') {
     const cfg = loadCfg()
-    if (isGroup) {
+    // Añadir por ID: `/cr -on 12036...@g.us` o solo los dígitos. Sin ID,
+    // es el grupo actual. Un @lid es un usuario, no un grupo.
+    const argJid = parseGroupArg(args[1])
+    if (args[1] && !argJid) {
+      return conn.sendMessage(m.chat, { text: `❌ Ese ID no es un grupo válido.\n\nUsa el ID del grupo: *120363240729608322@g.us* o solo los números *120363240729608322*.\nUn @lid es un usuario, no un grupo.` }, { quoted: m })
+    }
+    const targetJid = argJid || groupJid
+    if (targetJid) {
       cfg.autoDlJids = normalizeGroupList(cfg.autoDlJids)
       // Activación independiente: solo modifica los destinos de descargas.
       // La lista targetJids pertenece exclusivamente a crunchyroll-notify.
       if (action === 'on') {
-        if (!cfg.autoDlJids.includes(groupJid)) cfg.autoDlJids.push(groupJid)
+        if (!cfg.autoDlJids.includes(targetJid)) cfg.autoDlJids.push(targetJid)
       } else {
-        cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== groupJid)
+        cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== targetJid)
       }
       saveCfg(cfg)
       const central = getAutoDlTargets(cfg)[0]
+      const isCurrent = targetJid === groupJid
+      const targetName = await getGroupDisplayName(conn, targetJid)
+      const targetLabel = targetName && targetName !== 'Nombre no disponible'
+        ? `*${targetName}* (\`${targetJid}\`)`
+        : `\`${targetJid}\``
+      const where = isCurrent ? 'en este grupo' : `para el grupo ${targetLabel}`
       return conn.sendMessage(m.chat, {
         text: action === 'on'
-          ? `📥 Auto-descarga en este grupo: *ON ✅*\n\n${central === groupJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nLa detección usa el sondeo compartido de Crunchyroll-notify. El cron de ese notifier debe estar activo; sus avisos y destinos siguen configurándose aparte.`
-          : `📥 Auto-descarga en este grupo: *OFF ⏸️*\n\nEl grupo se quitó de la lista de auto-descarga; la configuración del notifier no se modificó.${central ? `\nGrupo central actual: ${central}` : ''}`,
+          ? `📥 Auto-descarga ${where}: *ON ✅*\n\n${central === targetJid ? 'Este es el grupo central; aquí se publica primero cada episodio.' : `Grupo central: ${central || 'ninguno'}. Después se distribuye a los demás grupos.`}\n\nLa detección usa el sondeo compartido de Crunchyroll-notify. El cron de ese notifier debe estar activo; sus avisos y destinos siguen configurándose aparte.`
+          : `📥 Auto-descarga ${where}: *OFF ⏸️*\n\nEl grupo se quitó de la lista de auto-descarga; la configuración del notifier no se modificó.${central ? `\nGrupo central actual: ${central}` : ''}`,
       }, { quoted: m })
     }
     if (command === 'cr') {
-      return conn.sendMessage(m.chat, { text: '⛔ Usa *.cr -on* o *.cr -off* dentro del grupo que quieras agregar o quitar.' }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: '⛔ Usa *.cr -on* o *.cr -off* dentro del grupo que quieras agregar o quitar, o pasa su ID: *.cr -on 120363240729608322@g.us*.' }, { quoted: m })
     }
     cfg.autoDl = action === 'on'
     saveCfg(cfg)
@@ -1241,7 +1263,7 @@ async function handler(m, { conn, command, args, isOwner }) {
     return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
   }
   if (sub && !(action === 'dl' && command === 'cr')) {
-    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on*, *.cr -off*, *.cr -test [ID]*.' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*.' }, { quoted: m })
   }
 
   const status = await buildAutoDlStatus(m, conn)
