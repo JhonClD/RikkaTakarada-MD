@@ -176,7 +176,7 @@ async function reenviarConReintento(chatId, mensajeCentral) {
       throw new Error('relayMessage no está disponible; no se subirá el archivo directamente al grupo receptor')
     }
     try {
-      const forwarded = generateForwardMessageContent(mensajeCentral, true)
+      const forwarded = generateForwardMessageContent(mensajeCentral, false)
       const userJid = live.user?.jid || live.user?.id
       if (!userJid) throw new Error('No se pudo resolver el JID del bot para reenviar el mensaje')
       const waMsg = generateWAMessageFromContent(chatId, forwarded, { userJid })
