@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { createJpegPreview } from '../../../src/rikka-support/libraries/preview.js';
+import { createJpegPreview, createLinkPreview } from '../../../src/rikka-support/libraries/preview.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
@@ -264,7 +264,18 @@ ${buildMenuSections()}
 ⏜⃞ ♡`;
 
 
-  // Tarjeta del menú: miniatura del banner + título, texto y enlace.
+  // Tarjeta del menú como la de otros bots: vista previa nativa con la
+  // imagen grande, título, texto y dominio. externalAdReply solo de respaldo.
+  const linkPreview = thumbBuffer ? await createLinkPreview(conn, thumbBuffer, {
+    url: CARD_URL,
+    title: CARD_TITLE,
+    description: CARD_BODY,
+  }) : null;
+
+  if (linkPreview) {
+    return await conn.sendMessage(m.chat, { text: menuTexto, linkPreview }, { quoted: m });
+  }
+
   const cardThumbnail = thumbBuffer ? ((await createJpegPreview(thumbBuffer)) || thumbBuffer) : null;
   const cardContext = {
     contextInfo: {
