@@ -242,17 +242,16 @@ const handler = async (m, { conn, usedPrefix }) => {
     return chunks.join('\n\n');
   };
 
-  const menuTexto = `⏜⃞ ♡
-${botName}
+  const menuTexto = `━━━━━❒「 \`${botName}\` 」⋆｡ﾟ🎐
 
-Usuario   :  ${pushname}
-Premium   :  ${isPremium}
-Uptime    :  ${uptime}
-Fecha     :  ${date}
-Prefix    :  ${prefix}
-Comandos  :  ${totalCommands}
+ ୨୧     ꒰ \`Usuario\`   :  ${pushname}
+ ୨୧     ꒰ \`Premium\`   :  ${isPremium}
+  ୨୧     ꒰ \`Uptime\`    :  ${uptime}
+  ୨୧     ꒰ \`Fecha\`     :  ${date}
+  ୨୧     ꒰ \`Prefix\`    :  ${prefix}
+  ୨୧     ꒰ \`Comandos\`  :  ${totalCommands}
 
-˚₊·—̳͟͞͞♡.
+❐✼❑✼❐✼❑✼❒✼❑✼❐✼❑✼❐✼❑✼❐✼❑✼
 ${readMore}
 ${buildMenuSections()}
 ⏜⃞ ♡`;
