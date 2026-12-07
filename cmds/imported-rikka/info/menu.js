@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { createJpegPreview, createLinkPreview } from '../../../src/rikka-support/libraries/preview.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
@@ -9,6 +8,8 @@ const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
 const CARD_TITLE = 'Rikka Takarada';
 const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
 const CARD_URL = 'https://t.me/Txjhon';
+const more = String.fromCharCode(8206);
+const readMore = more.repeat(4001);
 
 const clockString = (milliseconds) => {
   const days = Math.floor(milliseconds / 86400000);
@@ -257,54 +258,39 @@ const handler = async (m, { conn, usedPrefix }) => {
   ୨୧     ꒰ \`Comandos\`  :  ${totalCommands}
 
 ❐✼❑✼❐✼❑✼❒✼❑✼❐✼❑✼❐✼❑✼❐✼❑✼
+${readMore}
 ${buildMenuSections()}
 ⏜⃞ ♡
 ✦ ${CARD_URL}`;
 
 
-  // Prueba: vista previa nativa como AlyaBot-MD, pero sin el bloque
-  // readMore (4001 caracteres invisibles) que llevaba el menú antes.
-  // AlyaBot no usa readMore y su menú largo sí muestra la tarjeta.
-  // Si la vista previa falla, cae a imagen + franja externalAdReply.
-  const linkPreview = thumbBuffer ? await createLinkPreview(conn, thumbBuffer, {
-    url: CARD_URL,
-    title: CARD_TITLE,
-    description: CARD_BODY,
-  }) : null;
-
-  if (linkPreview) {
-    return await conn.sendMessage(m.chat, { text: menuTexto, linkPreview }, { quoted: m });
-  }
-
-  const cardThumbnail = thumbBuffer ? ((await createJpegPreview(thumbBuffer)) || thumbBuffer) : null;
+  // Como el bot de nekos.club (Bocchi/Prem-Bot): el menú va como texto
+  // con externalAdReply y renderLargerThumbnail: true. Así sale la
+  // tarjeta grande (imagen arriba, título, texto y dominio abajo) sin
+  // depender de linkPreview, que WhatsApp no muestra en el menú.
+  // La franja externalAdReply sí se muestra con el menú largo y con
+  // readMore (ya se vio en vivo); aquí va en grande.
   const cardContext = {
     contextInfo: {
       externalAdReply: {
         title: CARD_TITLE,
         body: CARD_BODY,
         mediaType: 1,
-        ...(cardThumbnail ? { thumbnail: cardThumbnail } : {}),
+        ...(thumbBuffer ? { thumbnail: thumbBuffer } : {}),
         mediaUrl: CARD_URL,
         sourceUrl: CARD_URL,
-        renderLargerThumbnail: false,
+        renderLargerThumbnail: true,
         showAdAttribution: false,
       },
     },
   };
 
-  if (thumbBuffer) {
-    try {
-      return await conn.sendMessage(m.chat, {
-        image: thumbBuffer,
-        caption: menuTexto,
-        ...cardContext,
-      }, { quoted: m });
-    } catch (error) {
-      console.error('menu.js image send error:', error?.message || error);
-    }
+  try {
+    return await conn.sendMessage(m.chat, { text: menuTexto, ...cardContext }, { quoted: m });
+  } catch (error) {
+    console.error('menu.js text send error:', error?.message || error);
+    return await conn.sendMessage(m.chat, { text: menuTexto }, { quoted: m });
   }
-
-  await conn.sendMessage(m.chat, { text: menuTexto, ...cardContext }, { quoted: m });
 };
 
 handler.help = ['menu'];
