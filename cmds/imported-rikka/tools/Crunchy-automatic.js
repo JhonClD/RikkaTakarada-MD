@@ -379,7 +379,12 @@ function kickAutoDlWorker(delayMs = 500) {
 }
 
 function enqueueAutoDl(notification) {
-  if (!notification || notification.type !== 'episode') return false
+  // También se aceptan avisos de pistas con subtítulos en español nuevos:
+  // un episodio ya visto que nunca se descargó se encola cuando le llegan
+  // los subs. Los guardas de abajo (ya en cola, ya entregado, cooldown,
+  // cola llena) evitan duplicados y re-descargas.
+  const isSpanishSubs = notification?.type === 'tracks' && notification.spanishSubsAdded === true
+  if (!notification || (notification.type !== 'episode' && !isSpanishSubs)) return false
   const ep = notification.episode
   if (!ep?.id) return false
   if (String(loadDeliveryStats().lastDetected?.episodeId || '') !== String(ep.id)) recordAutoDlDetection(ep)

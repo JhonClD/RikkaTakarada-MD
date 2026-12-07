@@ -1572,6 +1572,10 @@ function detectNotifications(current, seen, tracks) {
         episode,
         addedSubLocales,
         addedAudioLocale,
+        // Si entre los subtítulos nuevos hay español, AutoDL lo descarga:
+        // un episodio ya visto que nunca se bajó (p. ej. salió solo con subs
+        // en inglés) se encola cuando le llegan los subs en español.
+        spanishSubsAdded: addedSubLocales.some(l => String(l).toLowerCase().startsWith('es-')),
         browseIndex,
       })
       trackUpdates++
@@ -1799,7 +1803,11 @@ async function checkAndSend(conn, manual = false) {
       const autoDlAccepted = new Map()
       if (typeof globalThis.__crAutoDlEnqueue === 'function') {
         for (const notification of notifications) {
-          if (notification.type !== 'episode') continue
+          // Además de episodios nuevos, se encolan los avisos de pistas con
+          // subtítulos en español nuevos: un episodio ya visto que nunca se
+          // descargó se baja cuando le llegan los subs.
+          const isSpanishSubs = notification.type === 'tracks' && notification.spanishSubsAdded === true
+          if (notification.type !== 'episode' && !isSpanishSubs) continue
           try { autoDlAccepted.set(notification.key, globalThis.__crAutoDlEnqueue(notification) === true) }
           catch (err) { console.error(`[CR-Notify] Hook AutoDL: ${err?.message || err}`); autoDlAccepted.set(notification.key, false) }
         }
@@ -1822,7 +1830,10 @@ async function checkAndSend(conn, manual = false) {
           queueFull = Array.isArray(q) && q.length >= 50 // MAX_QUEUE en Crunchy-automatic.js
         } catch {}
         for (const notification of notifications) {
-          if (notification.type === 'episode' && autoDlAccepted.get(notification.key) === false && queueFull) continue
+          // Si la cola está llena, tampoco se confirman los subs en español:
+          // así el aviso vuelve a dispararse cuando se libere un hueco.
+          const isSpanishSubs = notification.type === 'tracks' && notification.spanishSubsAdded === true
+          if ((notification.type === 'episode' || isSpanishSubs) && autoDlAccepted.get(notification.key) === false && queueFull) continue
           commitNotificationState(notification)
         }
         _stats.lastCycleMs = detectMs
