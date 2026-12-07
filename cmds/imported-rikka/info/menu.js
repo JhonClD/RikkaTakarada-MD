@@ -169,12 +169,14 @@ const handler = async (m, { conn, usedPrefix }) => {
       const p = byPlugin.get(key);
       if (p) {
         p.help = list;
+        // Un plugin con hidden: true no se muestra en el menú (sigue funcionando).
+        p.hidden = cmd?.hidden === true;
         if (cmd?.customPrefix && !p.names.length) {
           p.names.push(key.split('/').pop().replace(/\.js$/, '').toLowerCase());
         }
       }
     }
-    return [...byPlugin.values()].filter((p) => p.names.length > 0);
+    return [...byPlugin.values()].filter((p) => p.names.length > 0 && !p.hidden);
   };
 
   const menuPlugins = collectMenuPlugins();
