@@ -1,13 +1,11 @@
-import { existsSync, readFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
+// Tarjeta de vista previa del menú (título, texto y enlace al tocarla).
 const CARD_TITLE = 'Rikka Takarada';
 const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
 const CARD_URL = 'https://t.me/Txjhon';
-const DEFAULT_BANNER_URL = 'https://files.evogb.win/nPmccA.jpg';
+// El banner subido por CID a files.evogb.win: como URL (thumbnailUrl)
+// la tarjeta se muestra igual en WhatsApp normal y en Business; con la
+// miniatura en buffer solo salía en Business.
+const CARD_THUMBNAIL_URL = 'https://files.evogb.win/t9BXBb.jpg';
 const more = String.fromCharCode(8206);
 const readMore = more.repeat(4001);
 
@@ -19,25 +17,8 @@ const clockString = (milliseconds) => {
   return `${days}d ${hours}h ${minutes}m ${seconds}s`;
 };
 
-const prepareThumb = async (buffer) => {
-  if (!buffer) return buffer;
-  try {
-    const { default: sharp } = await import('sharp');
-    let quality = 80;
-    let out = await sharp(buffer).resize(600, 600, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality }).toBuffer();
-    while (out.length > 90000 && quality > 30) {
-      quality -= 10;
-      out = await sharp(buffer).resize(600, 600, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality }).toBuffer();
-    }
-    return out;
-  } catch {
-    return buffer;
-  }
-};
-
 const handler = async (m, { conn, usedPrefix }) => {
   const settings = global.db?.data?.settings?.[conn.user.jid] || {};
-  const bannerUrl = settings.banner?.startsWith('http') ? settings.banner : DEFAULT_BANNER_URL;
   const prefix = usedPrefix || '/';
   const command = (name) => `${prefix}${name}`;
   const botName = settings.botname || 'ᖇɩƙƙᥲ Ʈᥲƙᥲɾᥲᑯᥲ°ᙖOƮ';
@@ -78,19 +59,9 @@ const handler = async (m, { conn, usedPrefix }) => {
     ? '👑 Owner'
     : userData.premiumTime > Date.now() ? '✅' : '❌';
 
-  let thumbBuffer;
-  try {
-    if (bannerUrl) {
-      const response = await fetch(bannerUrl);
-      if (response.ok) thumbBuffer = Buffer.from(await response.arrayBuffer());
-      else if (existsSync(BANNER_PATH)) thumbBuffer = readFileSync(BANNER_PATH);
-    } else if (existsSync(BANNER_PATH)) {
-      thumbBuffer = readFileSync(BANNER_PATH);
-    }
-  } catch {
-    if (existsSync(BANNER_PATH)) thumbBuffer = readFileSync(BANNER_PATH);
-  }
-
+  // --- Menú automático: se genera desde los comandos registrados ---
+  // Un plugin nuevo aparece solo al cargar, sin tocar este archivo.
+  // Fuentes: global.comandos (nombre -> datos) y global.comandoRegex (patrones).
   const expandRegexNames = (source) => {
     const splitTop = (s) => {
       const parts = [];
@@ -187,6 +158,7 @@ const handler = async (m, { conn, usedPrefix }) => {
       const p = byPlugin.get(key);
       if (p) {
         p.help = list;
+        // Un plugin con hidden: true no se muestra en el menú (sigue funcionando).
         p.hidden = cmd?.hidden === true;
         if (cmd?.customPrefix && !p.names.length) {
           p.names.push(key.split('/').pop().replace(/\.js$/, '').toLowerCase());
@@ -195,8 +167,6 @@ const handler = async (m, { conn, usedPrefix }) => {
     }
     return [...byPlugin.values()].filter((p) => p.names.length > 0 && !p.hidden);
   };
-
-  thumbBuffer = await prepareThumb(thumbBuffer);
 
   const menuPlugins = collectMenuPlugins();
   const totalCommands = menuPlugins.reduce((n, p) => n + p.names.length, 0);
@@ -278,14 +248,20 @@ ${buildMenuSections()}
 ⏜⃞ ♡
 ✦ ${CARD_URL}`;
 
+
+  // Como el bot de nekos.club (Bocchi/Prem-Bot): el menú va como texto
+  // con externalAdReply y renderLargerThumbnail: true. Así sale la
+  // tarjeta grande (imagen arriba, título, texto y dominio abajo) sin
+  // depender de linkPreview, que WhatsApp no muestra en el menú.
+  // La franja externalAdReply sí se muestra con el menú largo y con
+  // readMore (ya se vio en vivo); aquí va en grande.
   const cardContext = {
     contextInfo: {
       externalAdReply: {
         title: CARD_TITLE,
         body: CARD_BODY,
         mediaType: 1,
-        ...(thumbBuffer ? { thumbnail: thumbBuffer } : {}),
-        ...(bannerUrl ? { thumbnailUrl: bannerUrl } : {}),
+        thumbnailUrl: CARD_THUMBNAIL_URL,
         mediaUrl: CARD_URL,
         sourceUrl: CARD_URL,
         renderLargerThumbnail: true,
