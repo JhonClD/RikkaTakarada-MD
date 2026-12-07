@@ -14,7 +14,10 @@
 //   de stream (iframe con data-encrypt) no se resuelven.
 // - Idioma: la serie normal es SUB; la variante `-latino` es DUB (latino).
 const cheerio = require('cheerio')
+const axios = require('axios')
 const { fetchHtml } = require('./fetch-html.cjs')
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 
 class ApiError extends Error {
   constructor(statusCode, message, details) {
@@ -222,6 +225,7 @@ function parseEpisodeHtml(html, url) {
       // descargador informará que no hay enlaces para la variante.
     }
   }
+  const streamOptionsKey = $('ul.opt[data-encrypt]').first().attr('data-encrypt') || null
   return {
     id: null,
     episode: episodeNumber,
@@ -236,6 +240,59 @@ function parseEpisodeHtml(html, url) {
     streamLinks,
     downloadLinks,
     language,
+    streamOptionsKey,
+  }
+}
+
+// Las opciones de stream (Voe, Netu, Uqload, Lulustream, Filemoon...)
+// no vienen en el HTML inicial: se cargan por AJAX POST a /process con
+// {acc:'opt', i:<data-encrypt>}. La respuesta son <li encrypt="<hex de la
+// URL>" title="<Servidor>">. Si falla, se devuelven solo los enlaces de
+// data-dwn; nunca rompe la llamada.
+function hexDecode(value) {
+  const clean = String(value || '').trim()
+  if (!/^[0-9a-fA-F]+$/.test(clean) || clean.length % 2 !== 0) return null
+  try {
+    let out = ''
+    for (let i = 0; i < clean.length; i += 2) out += String.fromCharCode(parseInt(clean.substr(i, 2), 16))
+    return /^https?:\/\//i.test(out) ? out : null
+  } catch (_error) {
+    return null
+  }
+}
+
+function parseStreamOptionsHtml(html, variant) {
+  const $ = cheerio.load(String(html || ''))
+  const links = []
+  $('li[encrypt][title]').each((_, element) => {
+    const url = hexDecode($(element).attr('encrypt'))
+    const server = ($(element).attr('title') || '').trim()
+    if (!url || !server) return
+    if (links.some((item) => item.url === url)) return
+    links.push({ server, url })
+  })
+  return links
+}
+
+async function fetchStreamOptions(episodeUrl, encryptHex) {
+  if (!encryptHex) return []
+  try {
+    const res = await axios.post(`${BASE}/process`, new URLSearchParams({ acc: 'opt', i: String(encryptHex) }).toString(), {
+      timeout: 15000,
+      maxRedirects: 5,
+      proxy: false,
+      headers: {
+        'User-Agent': UA,
+        Accept: '*/*',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: episodeUrl,
+      },
+      validateStatus: (status) => status >= 200 && status < 400,
+    })
+    return parseStreamOptionsHtml(String(res.data || ''), null)
+  } catch (_error) {
+    return []
   }
 }
 
@@ -275,6 +332,17 @@ async function getEpisodeLinks(urlCandidate) {
     throw new ApiError(500, 'No se pudo obtener contenido desde VerAnimes', error.message)
   }
   const data = parseEpisodeHtml(html, urlCandidate)
+  // Opciones de stream vía /process (Netu, Uqload, Lulustream... solo
+  // existen ahí; data-dwn no las trae). Se suman a streamLinks.
+  const variant = data.language === 'latino' ? 'DUB' : 'SUB'
+  const extraStreams = await fetchStreamOptions(urlCandidate, data.streamOptionsKey)
+  for (const link of extraStreams) {
+    if (!data.streamLinks[variant].some((item) => item.url === link.url)) {
+      data.streamLinks[variant].push(link)
+    }
+  }
+  data.variants[variant] = data.streamLinks[variant].length > 0 || data.downloadLinks[variant].length > 0 ? 1 : 0
+  delete data.streamOptionsKey
   return { success: true, data, source: 'html' }
 }
 
@@ -287,4 +355,6 @@ module.exports = {
   _parseSearchHtml: parseSearchHtml,
   _parseSeriesHtml: parseSeriesHtml,
   _parseEpisodeHtml: parseEpisodeHtml,
+  _parseStreamOptionsHtml: parseStreamOptionsHtml,
+  _hexDecode: hexDecode,
 }

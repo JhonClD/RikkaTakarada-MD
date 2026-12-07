@@ -23,7 +23,7 @@ const createTerminalLogger = require('./terminal-log.cjs')
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const MAX_DOWNLOAD_BYTES = Math.min(2048, Math.max(20, Number(process.env.NIDL_MAX_DOWNLOAD_MB || process.env.ANIMEV1_MAX_DOWNLOAD_MB) || 2048)) * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.NIDL_DOWNLOAD_TIMEOUT_MS || process.env.ANIMEV1_DOWNLOAD_TIMEOUT_MS) || 15 * 60_000)
-const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', 'mediafire', '1fichier', 'hls']
+const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', '1fichier', 'filemoon', 'hexload', 'lulustream', 'netu', 'uqload', 'savefiles', 'gofile', 'cloud', 'mediafire', 'hls']
 const ENABLED_SERVERS = new Set(PRIORITY)
 const COMPATIBLE_VIDEO_SERVERS = new Set(['mp4upload', '1fichier', 'hls'])
 const DISABLED_SERVERS = ['yourupload', 'pixeldrain', 'pdrain', 'zilla']
@@ -52,6 +52,9 @@ const SERVER_ALIASES = {
   streamhide: 'vidhide',
   onefichier: '1fichier',
   '1fichier': '1fichier',
+  ok: 'hexload',
+  '1cloudfile': 'cloud',
+  cloud: 'cloud',
 }
 
 // El servidor declarado manda (los mirrors no se reconocen por host:
@@ -61,6 +64,14 @@ const SERVER_ALIASES = {
 function resolveServerToken(candidate) {
   const declared = String(candidate?.server || '').toLowerCase().replace(/[^a-z0-9]/g, '')
   const aliased = SERVER_ALIASES[declared] || declared
+  // VerAnimes etiqueta a veces un enlace Byse como "filemoon" (data-dwn de
+  // Black Clover ep 24: bysesukior.com declarado filemoon). El host Byse
+  // manda en ese caso: byse-dl.js es el que sabe bajarlo.
+  if (aliased === 'filemoon') {
+    let host = ''
+    try { host = new URL(candidate?.url || '').hostname.toLowerCase() } catch (_) {}
+    if (/^byse[a-z0-9]*\./i.test(host) || host === 'byse.sx') return 'byse'
+  }
   if (ENABLED_SERVERS.has(aliased)) return aliased
   let host = ''
   try { host = new URL(candidate?.url || '').hostname.toLowerCase() } catch (_) {}
@@ -73,6 +84,14 @@ function resolveServerToken(candidate) {
   if (/mega\.nz/i.test(host)) return 'mega'
   if (/mediafire/i.test(host)) return 'mediafire'
   if (/1fichier/i.test(host)) return '1fichier'
+  if (/filemoon/i.test(host)) return 'filemoon'
+  if (/hexload/i.test(host)) return 'hexload'
+  if (/lulustream|luluvid|cdnstream|cdnvids/i.test(host)) return 'lulustream'
+  if (/netu\.tv|hqq\.tv/i.test(host)) return 'netu'
+  if (/(?:^|\.)uqload\./i.test(host)) return 'uqload'
+  if (/savefiles/i.test(host)) return 'savefiles'
+  if (/gofile\.io/i.test(host)) return 'gofile'
+  if (/1cloudfile/i.test(host)) return 'cloud'
   return aliased
 }
 
@@ -533,6 +552,51 @@ async function fetchWithExistingDownloader(candidate, url, basePath, onStatus) {
     const plugin = await import('../../../cmds/imported-rikka/downloads/onefichier-dl.js')
     onStatus?.('Descargando con el plugin 1fichier…')
     return plugin.downloadOneFichierFile(url, basePath, { maxBytes: MAX_DOWNLOAD_BYTES })
+  }
+  if (token === 'filemoon') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/filemoon-dl.js')
+    onStatus?.('Descargando con el plugin Filemoon…')
+    return plugin.downloadFilemoonFile(url, outputPath)
+  }
+  if (token === 'hexload') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/hexload-dl.js')
+    onStatus?.('Descargando con el plugin Hexload…')
+    return plugin.downloadHexloadFile(url, outputPath)
+  }
+  if (token === 'lulustream') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/lulustream-dl.js')
+    onStatus?.('Descargando con el plugin Lulustream…')
+    return plugin.downloadLulustreamFile(url, outputPath)
+  }
+  if (token === 'netu') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/netu-dl.js')
+    onStatus?.('Descargando con el plugin Netu…')
+    return plugin.downloadNetuFile(url, outputPath)
+  }
+  if (token === 'uqload') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/uqload-dl.js')
+    onStatus?.('Descargando con el plugin Uqload…')
+    return plugin.downloadUqloadFile(url, outputPath)
+  }
+  if (token === 'savefiles') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/savefiles-dl.js')
+    onStatus?.('Descargando con el plugin Savefiles…')
+    return plugin.downloadSavefilesFile(url, outputPath)
+  }
+  if (token === 'gofile') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/gofile-dl.js')
+    onStatus?.('Descargando con el plugin Gofile…')
+    return plugin.downloadGofileFile(url, outputPath)
+  }
+  if (token === 'cloud') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/cloudfile-dl.js')
+    onStatus?.('Descargando con el plugin Cloud (1CloudFile)…')
+    return plugin.downloadCloudfileFile(url, outputPath)
+  }
+  if (token === 'mediafire') {
+    const plugin = await import('../../../cmds/imported-rikka/downloads/downloader-mediafire.js')
+    onStatus?.('Descargando con el plugin Mediafire…')
+    return plugin.downloadMediafireFile(url, outputPath)
   }
   return null
 }
