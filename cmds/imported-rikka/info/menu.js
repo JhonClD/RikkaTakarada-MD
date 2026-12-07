@@ -8,7 +8,7 @@ const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
 // Tarjeta de vista previa del menú (título, texto y enlace al tocarla).
 const CARD_TITLE = 'Rikka Takarada';
 const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
-const CARD_URL = 'https://chat.whatsapp.com/BxYcmYK8OTMCmWOH5t6UF5?s=cl&p=a&iam=2';
+const CARD_URL = 'https://wa.me/51925092348';
 const more = String.fromCharCode(8206);
 const readMore = more.repeat(4001);
 
