@@ -52,7 +52,11 @@ function animeTitle(query, result) {
 }
 
 function baseSeries(title, slug = '') {
-  let value = normalize(title || slug)
+  // Quita los paréntesis (título alternativo, ej. "(Solo Leveling)") antes
+  // de normalizar: si no, la T1 "Ore dake Level Up na Ken (Solo Leveling)"
+  // y la T2 "Ore dake Level Up na Ken Season 2" quedan con bases distintas
+  // y nunca se agrupan como la misma obra.
+  let value = normalize(String(title || slug).replace(/\([^)]*\)/g, ' '))
   value = value.replace(/\b(?:season|temporada)\s*(?:[2-9]|ii|iii|iv|v|\d+)(?:\s+.*)?$/i, '')
   value = value.replace(/\b(?:2nd|3rd|4th)\s+season(?:\s+.*)?$/i, '')
   value = value.replace(/\bseason\s*(?:[2-9]|ii|iii|iv|v|\d+)(?:\s+.*)?$/i, '')
@@ -189,13 +193,25 @@ function parseOption(text) {
   if (token === '720p' || token === '480p' || token === '1080p') return { quality: token, variant: 'SUB', dubLang: null, label: token }
   if (token === 'dub') return { quality: null, variant: 'DUB', dubLang: 'latino', label: 'dub' }
   if (token === 'lat') return { quality: null, variant: 'DUB', dubLang: 'latino', label: 'lat' }
+  if (token === 'latino') return { quality: null, variant: 'DUB', dubLang: 'latino', label: 'lat' }
   if (token === 'cast') return { quality: null, variant: 'DUB', dubLang: 'castellano', label: 'cast' }
+  if (token === 'castellano') return { quality: null, variant: 'DUB', dubLang: 'castellano', label: 'cast' }
   if (token === 'sub') return { quality: null, variant: 'SUB', dubLang: null, label: 'sub' }
   return { quality: null, variant: 'SUB', dubLang: null, label: 'sub' }
 }
 
 function parseCommand(text) {
-  const tokens = String(text || '').trim().split(/\s+/).filter(Boolean)
+  const rawTokens = String(text || '').trim().split(/\s+/).filter(Boolean)
+  // Despega episodio/opción escritos juntos ("1lat", "1cast", "1latino",
+  // "T2lat"): si no, el token entero cae dentro del nombre del anime y la
+  // búsqueda falla ("No encontré solo leveling 1lat").
+  const tokens = []
+  for (const raw of rawTokens) {
+    const glued = raw.match(/^(\d+(?:\.\d+)?)(720p|480p|1080p|lat|cast|sub|dub|latino|castellano)$/i)
+      || raw.match(/^([ts]\d+)(720p|480p|1080p|lat|cast|sub|dub|latino|castellano)$/i)
+    if (glued) tokens.push(glued[1], glued[2])
+    else tokens.push(raw)
+  }
   let option = null
   let season = null
   let episode = null
@@ -203,7 +219,7 @@ function parseCommand(text) {
   while (tokens.length && changed) {
     changed = false
     const token = tokens[tokens.length - 1].replace(/^\[|\]$/g, '').replace(/^\(|\)$/g, '')
-    if (option == null && /^(720p|480p|1080p|lat|cast|sub|dub)$/i.test(token)) {
+    if (option == null && /^(720p|480p|1080p|lat|cast|sub|dub|latino|castellano)$/i.test(token)) {
       option = token.toLowerCase()
       tokens.pop()
       changed = true
@@ -272,7 +288,10 @@ async function ensureDubSeasons(session, dubLang) {
     return itemLang === lang
   })
   const keys = new Set([seriesKey(session.title), seriesKey(session.query), seriesKey(session.seasons[0]?.anime?.title || '')].filter(Boolean))
-  const seasonResults = wanted.filter(item => keys.has(seriesKey(item.title, item.slug)))
+  // `let`, no `const`: la línea siguiente reasigna la variable. Con `const`
+  // cada /nidl ... lat/cast/dub moría aquí con "Assignment to constant
+  // variable" (en makeSession, la ruta SUB, ya era `let`).
+  let seasonResults = wanted.filter(item => keys.has(seriesKey(item.title, item.slug)))
   if (!seasonResults.length) throw new Error(`No encontré la versión ${lang === 'castellano' ? 'Castellano' : 'Latino'} de *${clean(session.title)}* en LatAnime.`)
   seasonResults = [...new Map(seasonResults.map(item => [item.url, item])).values()]
   seasonResults.sort((a, b) => seasonNumber(a) - seasonNumber(b))
@@ -549,7 +568,7 @@ async function handleSelection(m, conn, session, input) {
   const otherMatch = text.match(/^([a-d])$/)
   if (otherMatch) return selectOtherResult(m, conn, session, otherMatch[1])
 
-  const seasonMatch = text.match(/^(?:s|t)(\d+)(?:\s+(\d+(?:\.\d+)?))?(?:\s+(720p|480p|1080p|lat|cast|sub|dub))?$/i)
+  const seasonMatch = text.match(/^(?:s|t)(\d+)(?:\s+(\d+(?:\.\d+)?))?(?:\s*(720p|480p|1080p|lat|cast|sub|dub|latino|castellano))?$/i)
   if (seasonMatch) {
     const season = findSeason(session, Number(seasonMatch[1]))
     if (!season) {
@@ -560,7 +579,7 @@ async function handleSelection(m, conn, session, input) {
     return sendMenu(conn, m, session, season.number)
   }
 
-  const episodeMatch = text.match(/^(\d+(?:\.\d+)?)(?:\s+(720p|480p|1080p|lat|cast|sub|dub))?$/i)
+  const episodeMatch = text.match(/^(\d+(?:\.\d+)?)(?:\s*(720p|480p|1080p|lat|cast|sub|dub|latino|castellano))?$/i)
   if (episodeMatch) {
     const season = findSeason(session, session.visibleSeason) || session.seasons[0]
     return downloadSelection(m, conn, session, season, Number(episodeMatch[1]), episodeMatch[2])
@@ -628,4 +647,5 @@ handler.help = ['nidl <nombre> [episodio] [SUB|DUB] [T2]']
 handler.tags = ['anime', 'downloader']
 handler.command = /^(?:nidl)$/i
 
+export { parseCommand, parseOption, baseSeries, seasonNumber }
 export default handler

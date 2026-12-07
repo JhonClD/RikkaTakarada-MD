@@ -87,7 +87,26 @@ function filterSearchResultsByQuery(results, query) {
     }
   }
   scored.sort((a, b) => b.score - a.score)
-  return scored.map((item) => item.result).slice(0, 20)
+  const kept = scored.map((item) => item.result)
+  // Hermanos de la misma obra: VerAnimes lista temporadas y variantes como
+  // entradas separadas que comparten el tallo del slug, pero sus títulos
+  // usan el nombre japonés sin el título en inglés (ej. "Ore dake Level
+  // Up na Ken Season 2" no contiene "solo leveling" y el filtro de arriba
+  // la descartaría, perdiendo la T2). Se conserva una entrada no
+  // puntuada si comparte con una conservada ≥2 segmentos iniciales del
+  // slug y ≥10 caracteres de prefijo común.
+  const keptSlugs = kept.map((item) => String(item.slug || '').split('-').filter(Boolean))
+  for (const result of results) {
+    if (kept.includes(result)) continue
+    const segments = String(result.slug || '').split('-').filter(Boolean)
+    const sibling = keptSlugs.some((keptSeg) => {
+      let common = 0
+      while (common < keptSeg.length && common < segments.length && keptSeg[common] === segments[common]) common++
+      return common >= 2 && keptSeg.slice(0, common).join('-').length >= 10
+    })
+    if (sibling) kept.push(result)
+  }
+  return kept.slice(0, 20)
 }
 
 function parseSearchHtml(html, query) {
