@@ -40,16 +40,22 @@ const PRESET_ALIASES = {
 
 const RESET_WORDS = new Set(['reset', 'restablecer', 'quitar', 'default', 'clear', 'restore'])
 
-const getMediaMessage = (message) => message?.msg || message || {}
+const getMediaMessage = (message) => message?.msg || message?.content || message || {}
 
-const isImageMedia = (msg) => {
+// En el serialize de Rikka el tipo va en `.type` (no `.mtype`): tanto el
+// mensaje propio (`m.type`) como el citado (`m.quoted.type` son
+// 'imageMessage', 'documentMessage', ...). Por eso la primera versión no
+// veía la foto respondida y caía en la ayuda.
+const mediaTypeOf = (msg) => String(msg?.type || msg?.mtype || '')
+const mediaMimeOf = (msg) => String(msg?.mimetype || getMediaMessage(msg)?.mimetype || '')
+
+export const isImageMedia = (msg) => {
   if (!msg) return false
-  if (msg.mtype === 'imageMessage') return true
-  const media = getMediaMessage(msg)
-  return msg.mtype === 'documentMessage' && /^image\//i.test(String(media.mimetype || ''))
+  if (mediaTypeOf(msg) === 'imageMessage') return true
+  return mediaTypeOf(msg) === 'documentMessage' && /^image\//i.test(mediaMimeOf(msg))
 }
 
-const pickMediaSource = (m) => {
+export const pickMediaSource = (m) => {
   if (isImageMedia(m.quoted)) return m.quoted
   if (isImageMedia(m)) return m
   return null
