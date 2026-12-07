@@ -28,7 +28,6 @@ const QUEUE_PATH = join(TMP_DIR, 'crunchyroll-autodl.json')
 const SEEN_PATH = join(TMP_DIR, 'crunchyroll-autodl-seen.json')
 const STATS_PATH = join(TMP_DIR, 'crunchyroll-autodl-stats.json')
 const FAILED_PATH = join(TMP_DIR, 'crunchyroll-autodl-failed.json')
-
 const WORKER_INTERVAL_MS = 20_000
 const WATCHDOG_INTERVAL_MS = 60_000
 const MAX_QUEUE = 50
@@ -391,13 +390,28 @@ function enqueueAutoDl(notification) {
   const cfg = loadCfg()
   if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return false
   const episodeId = String(ep.id)
-  if (getAutoDlCooldowns()[episodeId]) return false
+  // Si es la primera vez que llegan subtítulos en español, se descarta el ID
+  // del episodio (enfriamiento y entrega anterior) para que se re-encole como
+  // nuevo: si no trae subs en español, no se guarda como hecho. Si ya tenía
+  // subs en español antes, no se descarta (sin duplicados).
+  if (isSpanishSubs) {
+    const addedSpanish = (notification.addedSubLocales || []).map(l => String(l).toLowerCase()).filter(l => l.startsWith('es-'))
+    const hadSpanishBefore = (ep.subLocales || []).some(l => {
+      const loc = String(l).toLowerCase()
+      return loc.startsWith('es-') && !addedSpanish.includes(loc)
+    })
+    if (!hadSpanishBefore) {
+      clearAutoDlCooldown(episodeId)
+      forgetAutoDlSeen(episodeId)
+    }
+  }
   const queue = loadQueue()
   const seen = loadAutoDlSeen() || []
   if (queue.some(item => item.key === notification.key || String(item.episodeId) === episodeId)) {
     saveAutoDlSeen([...seen, episodeId])
     return false
   }
+  if (getAutoDlCooldowns()[episodeId]) return false
   if (seen.includes(episodeId)) return false
   // Si la cola está llena, devolver false SIN marcar seen para que el notifier
   // pueda reintentar este episodio en un ciclo posterior.
