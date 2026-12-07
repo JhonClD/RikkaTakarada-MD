@@ -57,11 +57,6 @@ const handler = async (m, { conn, usedPrefix }) => {
   const isPremium = isOwner
     ? '👑 Owner'
     : userData.premiumTime > Date.now() ? '✅' : '❌';
-  const totalCommands = Object.values(global.plugins || {}).reduce((total, plugin) => {
-    if (!plugin?.command) return total;
-    const help = Array.isArray(plugin.help) ? plugin.help : [plugin.help];
-    return total + help.filter(Boolean).length;
-  }, 0);
 
   let thumbBuffer;
   try {
@@ -75,124 +70,193 @@ const handler = async (m, { conn, usedPrefix }) => {
     if (existsSync(BANNER_PATH)) thumbBuffer = readFileSync(BANNER_PATH);
   }
 
-  const menuTexto = `━━━━━❒「 \`${botName}\` 」⋆｡ﾟ🎐
+  // --- Menú automático: se genera desde los comandos registrados ---
+  // Un plugin nuevo aparece solo al cargar, sin tocar este archivo.
+  // Fuentes: global.comandos (nombre -> datos) y global.comandoRegex (patrones).
+  const expandRegexNames = (source) => {
+    const splitTop = (s) => {
+      const parts = [];
+      let depth = 0;
+      let cur = '';
+      for (const ch of s) {
+        if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+        if (ch === '|' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+      }
+      parts.push(cur);
+      return parts;
+    };
+    const wrapsWhole = (p) => {
+      if (!p.startsWith('(')) return false;
+      let depth = 0;
+      for (let i = 0; i < p.length; i++) {
+        if (p[i] === '(') depth++;
+        else if (p[i] === ')') {
+          depth--;
+          if (depth === 0) return i === p.length - 1;
+        }
+      }
+      return false;
+    };
+    const expandOne = (p) => {
+      p = p.trim();
+      if (wrapsWhole(p)) {
+        const inner = p.startsWith('(?:') ? p.slice(3, -1) : p.slice(1, -1);
+        return splitTop(inner).flatMap(expandOne);
+      }
+      const optGroup = p.match(/\(([^()]+)\)\?/);
+      if (optGroup) {
+        const before = p.slice(0, optGroup.index);
+        const after = p.slice(optGroup.index + optGroup[0].length);
+        return [...expandOne(before + optGroup[1] + after), ...expandOne(before + after)];
+      }
+      const optChar = p.match(/(?<!\\)([a-zA-Z0-9])\?/);
+      if (optChar) {
+        const before = p.slice(0, optChar.index);
+        const after = p.slice(optChar.index + optChar[0].length);
+        return [...expandOne(before + optChar[1] + after), ...expandOne(before + after)];
+      }
+      if (p.includes('\\d*')) {
+        const base = p.replace(/\\d\*/g, '');
+        if (!/^[a-z0-9]+$/.test(base)) return [];
+        const out = [base];
+        for (let i = 1; i <= 13; i++) out.push(`${base}${i}`);
+        return out;
+      }
+      return /^[a-z0-9]+$/.test(p) ? [p] : [];
+    };
+    const names = [];
+    const clean = source.trim().replace(/^\^/, '').replace(/\$$/, '');
+    for (const part of splitTop(clean)) names.push(...expandOne(part));
+    return [...new Set(names)];
+  };
 
- ୨୧     ꒰ \`Usuario\`   :  ${pushname}
- ୨୧     ꒰ \`Premium\`   :  ${isPremium}
-  ୨୧     ꒰ \`Uptime\`    :  ${uptime}
-  ୨୧     ꒰ \`Fecha\`     :  ${date}
-  ୨୧     ꒰ \`Prefix\`    :  ${prefix}
-  ୨୧     ꒰ \`Comandos\`  :  ${totalCommands}
+  const SECTION_ORDER = [
+    ['anime', '🎐', 'ANIME & MONITORES'],
+    ['downloader', '📥', 'DESCARGAS'],
+    ['search', '🔍', 'BUSCADORES'],
+    ['tools', '🛠️', 'HERRAMIENTAS & CONVERTIDORES'],
+    ['group', '🏯', 'GRUPOS'],
+    ['info', '💫', 'PERFIL & INFO'],
+    ['nsfw', '🔞', 'NSFW'],
+    ['ai', '✨', 'IA'],
+    ['owner', '💎', 'OWNER'],
+  ];
+  const SECTION_ALIAS = { buscadores: 'search', internet: 'search', herramientas: 'tools', converter: 'tools' };
+  const NAME_OK = /^[a-z0-9_-]+$/;
 
-❐✼❑✼❐✼❑✼❒✼❑✼❐✼❑✼❐✼❑✼❐✼❑✼
+  const collectMenuPlugins = () => {
+    const byPlugin = new Map();
+    const getPlugin = (key, category) => {
+      if (!byPlugin.has(key)) byPlugin.set(key, { key, category: category || 'general', names: [], help: [] });
+      return byPlugin.get(key);
+    };
+    for (const [name, data] of global.comandos || []) {
+      if (!NAME_OK.test(name)) continue;
+      const p = getPlugin(data.pluginKey, data.category);
+      if (!p.names.includes(name)) p.names.push(name);
+    }
+    for (const [key, { regex, data }] of global.comandoRegex || []) {
+      const p = getPlugin(key, data.category);
+      for (const name of expandRegexNames(regex.source)) {
+        if (!p.names.includes(name)) p.names.push(name);
+      }
+    }
+    for (const [key, mod] of Object.entries(global.plugins || {})) {
+      const cmd = mod?.default;
+      const help = cmd?.help;
+      const list = Array.isArray(help) ? help.filter(Boolean).map(String) : (help ? [String(help)] : []);
+      const p = byPlugin.get(key);
+      if (p) {
+        p.help = list;
+        if (cmd?.customPrefix && !p.names.length) {
+          p.names.push(key.split('/').pop().replace(/\.js$/, '').toLowerCase());
+        }
+      }
+    }
+    return [...byPlugin.values()].filter((p) => p.names.length > 0);
+  };
+
+  const menuPlugins = collectMenuPlugins();
+  const totalCommands = menuPlugins.reduce((n, p) => n + p.names.length, 0);
+
+  const primaryName = (plugin) => {
+    const firstHelp = plugin.help?.[0];
+    if (firstHelp) {
+      const first = String(firstHelp).trim().split(/\s+/)[0];
+      if (first && plugin.names.includes(first)) return first;
+    }
+    return plugin.names[0];
+  };
+
+  const buildPluginLine = (plugin) => {
+    const primary = primaryName(plugin);
+    const primaryIdx = plugin.help.findIndex((h) => String(h).trim().split(/\s+/)[0] === primary);
+    const primaryEntry = primaryIdx >= 0 ? plugin.help[primaryIdx] : null;
+    const primaryText = String(primaryEntry || primary).trim().replace(/`/g, '');
+    const rest = [];
+    plugin.help.forEach((h, i) => {
+      if (i === primaryIdx) return;
+      rest.push(String(h).trim().replace(/`/g, ''));
+    });
+    const covered = new Set(plugin.help.map((h) => String(h).trim().split(/\s+/)[0].toLowerCase()));
+    const isCovered = (n) => {
+      const ln = n.toLowerCase();
+      return covered.has(ln)
+        || [...covered].some((f) => f && ln.startsWith(f) && /^\d+$/.test(ln.slice(f.length)));
+    };
+    for (const n of plugin.names) {
+      if (n === primary) continue;
+      if (!isCovered(n)) rest.push(n);
+    }
+    let line = `> \`${prefix}${primaryText}\``;
+    if (rest.length) line += ` _${rest.join(' • ')}_`;
+    return line;
+  };
+
+  const buildMenuSections = () => {
+    const bySection = new Map();
+    for (const p of menuPlugins) {
+      const section = SECTION_ALIAS[p.category] || p.category;
+      if (!bySection.has(section)) bySection.set(section, []);
+      bySection.get(section).push(p);
+    }
+    const order = SECTION_ORDER.map(([key]) => key);
+    const keys = [...bySection.keys()].sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      if (ia === -1 && ib === -1) return a.localeCompare(b);
+      if (ia === -1) return 1;
+      if (ib === -1) return -1;
+      return ia - ib;
+    });
+    const chunks = [];
+    for (const key of keys) {
+      const found = SECTION_ORDER.find(([k]) => k === key);
+      const title = found ? found[2] : key.toUpperCase();
+      const emoji = found ? found[1] : '✦';
+      const plugins = bySection.get(key)
+        .sort((a, b) => primaryName(a).localeCompare(primaryName(b)));
+      chunks.push(`── ⟡ ˙🌱 ̟ ${emoji} *${title}*\n${plugins.map(buildPluginLine).join('\n')}`);
+    }
+    return chunks.join('\n\n');
+  };
+
+  const menuTexto = `⏜⃞ ♡
+${botName}
+
+Usuario   :  ${pushname}
+Premium   :  ${isPremium}
+Uptime    :  ${uptime}
+Fecha     :  ${date}
+Prefix    :  ${prefix}
+Comandos  :  ${totalCommands}
+
+˚₊·—̳͟͞͞♡.
 ${readMore}
-╭━━━〔 🎐 *ANIME & MONITORES* 〕━━━⬣
-┃ ⟡ *${command('animev1')}* _<título>_
-┃ ⟡ *${command('animev1info')}* _<núm | URL>_
-┃ ⟡ *${command('animev1ep')}* | *${command('animev1dl')}* _<ep> [sub|dub]_
-┃ ⟡ *${command('animev1help')}* | *${command('latexample')}* _[N]_
-┃ ⟡ *${command('nidl')}* _<nombre> [ep] [SUB|DUB] [T2]_
-┃ ⟡ *${command('ani')}* | *${command('anidl')}* _<url Crunchyroll> [opciones]_
-┃ ⟡ *${command('crlogin')}* _<email> <pass>_ | *${command('crlogout')}*
-┃ ⟡ *${command('crset')}* | *${command('crrem')}* | *${command('crstatus')}*
-┃ ⟡ *${command('crlist')}* | *${command('crnotify')}*
-┃ ⟡ *AnimeV1:* _animev1start • animev1stop • animev1status • animev1check • animev1list_
-┃   ╰› _animev1queue • animev1flush • animev1unblock • animev1interval • animev1example_
-┃ ⟡ *AnimeDBS:* _dbsstart • dbsstop • dbsstatus • dbscheck • dbsqueue_
-┃   ╰› _dbsflush • dbsunblock • dbsinterval • dbsexample_
-┃ ⟡ *JKAnime:* _jkstart • jkstop • jkstatus • jkcheck • jkqueue_
-┃   ╰› _jkflush • jkunblock • jkinterval • jkexample_
-┃ ⟡ *TioAnime:* _tiostart • tiostop • tiostatus • tiocheck • tioqueue_
-┃   ╰› _tioflush • tiounblock • tiointerval • tioexample_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
+${buildMenuSections()}
+⏜⃞ ♡`;
 
-╭━━━〔 📥 *DESCARGAS* 〕━━━⬣
-┃ ⟡ *${command('play')}* | *${command('play2')}* | *${command('playaudio')}*
-┃ ⟡ *${command('ytmp3')}* | *${command('yta')}* | *${command('ytmp3doc')}*
-┃ ⟡ *${command('ytmp4')}* | *${command('ytmp4doc')}* | *${command('autoyt')}* _<on|off>_
-┃ ⟡ _autoytdl • autoyoutube_
-┃ ⟡ *${command('mp3')}* | *${command('mp4')}* | *${command('video')}*
-┃ ⟡ *${command('tiktok')}* _<url>_ | _ttdl • tiktokdl • tiktoknowm • tt • ttnowm • tiktokaudio_
-┃ ⟡ *${command('fb')}* (*facebook* | *fbdl*) _<url>_
-┃ ⟡ *${command('x')}* | *${command('twitter')}* _<url>_ | _xdl • dlx • twdl • twt • twitterdl_
-┃ ⟡ *${command('mediafire')}* (*${command('mf')}*) _<url>_ | _cancelar • stop_
-┃ ⟡ *${command('mega')}* (*${command('mg')}*) | *${command('gdrive')}* (*gd • drive*) _<url>_
-┃ ⟡ *${command('torrent')}* (*bt*) | *tcancel*
-┃ ⟡ *${command('dw')}* | *dw2* | *dw3* | *dw4* | *mi* _<url>_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 🔍 *BUSCADORES* 〕━━━⬣
-┃ ⟡ *${command('anime')}* | *animeinfo* _<nombre>_
-┃ ⟡ *${command('yts')}* _<texto>_ | _ytsearch • searchyt • buscaryt_
-┃ ⟡ _videosearch • audiosearch_
-┃ ⟡ *${command('pinterest')}* (*pin*) _<búsqueda | enlace>_
-┃ ⟡ *${command('tts')}* _<texto>_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 🎭 *INTERACCIONES* 〕━━━⬣
-┃ ⟡ _peek • comfort • thinkhard • curious • sniff • stare_
-┃ ⟡ _trip • blowkiss • snuggle • sleep • cold • sing_
-┃ ⟡ _tickle • scream • push • nope • jump • heat_
-┃ ⟡ _gaming • draw • call • seduce • shy • slap_
-┃ ⟡ _bath • angry • bored • bite • bleh • bonk_
-┃ ⟡ _blush • bully • cry • happy • coffee • clap_
-┃ ⟡ _cringe • dance • cuddle • drunk • dramatic • eat_
-┃ ⟡ _highfive • hug • kill • kiss • kisscheek • lick_
-┃ ⟡ _laugh • pat • love • pout • punch • run_
-┃ ⟡ _scared • sad • smoke • smile • spit • smug_
-┃ ⟡ _think • step • wave • walk • wink_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 🛠️ *HERRAMIENTAS & CONVERTIDORES* 〕━━━⬣
-┃ ⟡ *${command('s')}* | *${command('saudio')}* | *${command('wm')}* | _toimg • tovid • toaud_
-┃ ⟡ *${command('tourl')}* | *${prefix}tourl[1-13]* | *${command('tourllist')}*
-┃ ⟡ *${command('translate')}* _<idioma> <texto/imagen>_ | _traducir • trad_
-┃ ⟡ *${command('ss')}* | *${command('ssweb')}* _<url>_
-┃ ⟡ *${command('fetch')}* | *${command('get')}* _<url>_
-┃ ⟡ *upload* | *uploader* | *urllist*
-┃ ⟡ *${command('speedtest')}* (*speed* | *stest*)
-┃ ⟡ *${command('ping')}* | *p* | *status* | *estado* | *infobot*
-┃ ⟡ *${command('deps')}* | *dependencias* | *checkdeps*
-┃ ⟡ *RSS:* *${command('rssadd')}* _<url>_ | *${command('rssdel')}* _<n>_
-┃   ╰› _rsslist • rssrecientes • rsscheck_
-┃   ╰› _rsspause <n> • rssresume <n>_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 🏯 *GRUPOS* 〕━━━⬣
-┃ ⟡ *${command('welcome')}* (*bienvenida*) _<on|off|msg|bye|reset|ver>_
-┃ ⟡ *${command('setwelcome')}* | *${command('setgoodbye')}*
-┃ ⟡ *${command('antilink')}* | *${command('antilink2')}* _<on|off>_
-┃ ⟡ *${command('promote')}* | *${command('promover')}*
-┃ ⟡ *${command('demote')}* | *${command('degradar')}*
-┃ ⟡ *${command('kickall')}* (*purge*)
-┃ ⟡ *${command('join')}* | *unir* _<link>_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 💫 *PERFIL & INFO* 〕━━━⬣
-┃ ⟡ *${command('profile')}* | *${command('setbirth')}* | *${command('setgender')}*
-┃ ⟡ *${command('menu')}* | *${command('owner')}* (*creator* | *creador* | *propietario*)
-┃ ⟡ *${command('sysinfo')}* | *${command('host')}*
-┃ ⟡ *${command('jid')}* | *${command('lid')}* | *${command('myjid')}* | *miid* | *infojid*
-┃ ⟡ *perfil* | *pf*
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 🔞 *NSFW* 〕━━━⬣
-┃ ⟡ *${command('hdl')}* _<nombre> <episodio>_ | _hentaidl • hlatest • hentailatest_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣
-
-╭━━━〔 💎 *OWNER* 〕━━━⬣
-┃ ⟡ *${command('ex')}* _<código>_ | *${command('e')}* _<expresión>_
-┃ ⟡ *${command('bash')}* | *${command('sh')}* | *${command('sudo')}* _<cmd>_
-┃ ⟡ *${command('npm')}* | *${command('pip')}* | *${command('pip3')}* | *${command('pkg')}* | *${command('apt')}* _<pkg>_
-┃ ⟡ *${command('dep')}* _<cmd>_ | *${command('deps')}*
-┃ ⟡ *${command('addprem')}* | *${command('delprem')}* | *${command('removeprem')}* | *${command('checkprem')}* _@user_
-┃ ⟡ *${command('update')}* | *actualizar* | *gitpull* _[--force]_
-┃ ⟡ *${command('soloowner')}* _<on|off>_
-┃ ⟡ *${command('setname')}* | *${command('setbotname')}* | *${command('resetname')}*
-┃ ⟡ *${command('setbanner')}* | *${command('setbotbanner')}*
-┃ ⟡ *${command('setprefix')}* | *${command('setbotprefix')}* _<prefijo|noprefix|reset>_
-┃ ⟡ *${command('testbtn')}* _<sub>_
-╰━━━━━━━━━━━━━━━━━━━━━━⬣`;
 
   if (thumbBuffer) {
     try {
