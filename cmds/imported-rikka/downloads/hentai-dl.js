@@ -498,7 +498,11 @@ function parseSeriesInfo(html, slug) {
     .trim()
   const title = h1 || cleanedTitle || slug.replace(/-/g, ' ')
 
-  const cover = $('meta[property="og:image"]').attr('content')?.trim() || null
+  // Firecrawl quita el <head> (sin og:image): la portada está como <img> en
+  // cdn.hentaila.com/covers/<id>.jpg
+  const coverImg = $('img[src*="/covers/"]').first()
+  const cover = $('meta[property="og:image"]').attr('content')?.trim() ||
+    coverImg.attr('src')?.trim() || coverImg.attr('data-src')?.trim() || null
   const desc = (
     $('meta[property="og:description"]').attr('content') ||
     $('meta[name="description"]').attr('content') ||
@@ -1860,8 +1864,19 @@ async function downloadAndSend(m, conn, mediaUrl, info, episode, react, signal, 
     throw err
   }
 
-  const links = parseEpisodeLinks(html)
-  const servers = buildServerQueue(links)
+  let links = parseEpisodeLinks(html)
+  let servers = buildServerQueue(links)
+  if (!servers.length) {
+    // La página del episodio carga los servidores por JS (SvelteKit): el HTML
+    // que devuelve Firecrawl no los trae, pero su __data.json sí.
+    try {
+      const dataJson = await fetchText(`${mediaUrl}/__data.json`, { signal })
+      links = parseEpisodeLinks(dataJson)
+      servers = buildServerQueue(links)
+    } catch (err) {
+      console.warn(`[HDL] __data.json de ${mediaUrl} falló: ${err.message}`)
+    }
+  }
   if (!servers.length) {
     return replyError(`❌ No se encontraron servidores de descarga.\n🔗 ${mediaUrl}`)
   }
