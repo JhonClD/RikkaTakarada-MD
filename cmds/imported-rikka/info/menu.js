@@ -1,13 +1,11 @@
-import { existsSync, readFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
 // Tarjeta de vista previa del menú (título, texto y enlace al tocarla).
 const CARD_TITLE = 'Rikka Takarada';
 const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
 const CARD_URL = 'https://t.me/Txjhon';
+// El banner subido por CID a files.evogb.win: como URL (thumbnailUrl)
+// la tarjeta se muestra igual en WhatsApp normal y en Business; con la
+// miniatura en buffer solo salía en Business.
+const CARD_THUMBNAIL_URL = 'https://files.evogb.win/nPmccA.jpg';
 const more = String.fromCharCode(8206);
 const readMore = more.repeat(4001);
 
@@ -21,7 +19,6 @@ const clockString = (milliseconds) => {
 
 const handler = async (m, { conn, usedPrefix }) => {
   const settings = global.db?.data?.settings?.[conn.user.jid] || {};
-  const bannerUrl = settings.banner?.startsWith('http') ? settings.banner : null;
   const prefix = usedPrefix || '/';
   const command = (name) => `${prefix}${name}`;
   const botName = settings.botname || 'ᖇɩƙƙᥲ Ʈᥲƙᥲɾᥲᑯᥲ°ᙖOƮ';
@@ -61,18 +58,6 @@ const handler = async (m, { conn, usedPrefix }) => {
   const isPremium = isOwner
     ? '👑 Owner'
     : userData.premiumTime > Date.now() ? '✅' : '❌';
-
-  let thumbBuffer;
-  try {
-    if (bannerUrl) {
-      const response = await fetch(bannerUrl);
-      if (response.ok) thumbBuffer = Buffer.from(await response.arrayBuffer());
-    } else if (existsSync(BANNER_PATH)) {
-      thumbBuffer = readFileSync(BANNER_PATH);
-    }
-  } catch {
-    if (existsSync(BANNER_PATH)) thumbBuffer = readFileSync(BANNER_PATH);
-  }
 
   // --- Menú automático: se genera desde los comandos registrados ---
   // Un plugin nuevo aparece solo al cargar, sin tocar este archivo.
@@ -276,7 +261,7 @@ ${buildMenuSections()}
         title: CARD_TITLE,
         body: CARD_BODY,
         mediaType: 1,
-        ...(thumbBuffer ? { thumbnail: thumbBuffer } : {}),
+        thumbnailUrl: CARD_THUMBNAIL_URL,
         mediaUrl: CARD_URL,
         sourceUrl: CARD_URL,
         renderLargerThumbnail: true,
