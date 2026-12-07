@@ -1,9 +1,14 @@
 import { existsSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { createJpegPreview } from '../../../src/rikka-support/libraries/preview.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
+// Tarjeta de vista previa del menú (título, texto y enlace al tocarla).
+const CARD_TITLE = 'Rikka Takarada';
+const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
+const CARD_URL = 'https://chat.whatsapp.com/BxYcmYK8OTMCmWOH5t6UF5?s=cl&p=a&iam=2';
 const more = String.fromCharCode(8206);
 const readMore = more.repeat(4001);
 
@@ -259,18 +264,36 @@ ${buildMenuSections()}
 ⏜⃞ ♡`;
 
 
+  // Tarjeta del menú: miniatura del banner + título, texto y enlace.
+  const cardThumbnail = thumbBuffer ? ((await createJpegPreview(thumbBuffer)) || thumbBuffer) : null;
+  const cardContext = {
+    contextInfo: {
+      externalAdReply: {
+        title: CARD_TITLE,
+        body: CARD_BODY,
+        mediaType: 1,
+        ...(cardThumbnail ? { thumbnail: cardThumbnail } : {}),
+        mediaUrl: CARD_URL,
+        sourceUrl: CARD_URL,
+        renderLargerThumbnail: false,
+        showAdAttribution: false,
+      },
+    },
+  };
+
   if (thumbBuffer) {
     try {
       return await conn.sendMessage(m.chat, {
         image: thumbBuffer,
         caption: menuTexto,
+        ...cardContext,
       }, { quoted: m });
     } catch (error) {
       console.error('menu.js image send error:', error?.message || error);
     }
   }
 
-  await conn.sendMessage(m.chat, { text: menuTexto }, { quoted: m });
+  await conn.sendMessage(m.chat, { text: menuTexto, ...cardContext }, { quoted: m });
 };
 
 handler.help = ['menu'];
