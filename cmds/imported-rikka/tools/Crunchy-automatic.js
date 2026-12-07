@@ -618,10 +618,28 @@ const AUTO_DL_VARIANTS = [
   { label: '360p', from: '720p', asDocument: true },
 ]
 
+// Subtítulo a quemar (hardsub) solo si el episodio lo trae de verdad.
+// Antes se pedía siempre es-419 con audio japonés, y la hipótesis es que
+// AniDL no genera video cuando esa pista no existe (Doumo bajó al llegar
+// es-419/es-ES; Tensei Goblin, sin ningún sub es-*, falló 3×). Prioridad:
+// Latino primero (lo que se quemaba antes), Castellano si es el único.
+// Sin subs en español (o sin lista de subs) → sin --hslang: AniDL sigue
+// descargando los subs suaves con --dlsubs all y el video sale sin quemar.
+function resolveHardSubLocale(ep) {
+  const subs = Array.isArray(ep?.subLocales) ? ep.subLocales : []
+  const norm = subs.map(l => String(l || '').trim().toLowerCase().replace(/_/g, '-'))
+  if (norm.includes('es-419') || norm.includes('es-la')) return 'es-419'
+  if (norm.includes('es-es')) return 'es-ES'
+  return null
+}
+
 function buildAutoDlOptions(ep, quality = 3) {
   const q = Number(quality) || 3
+  if (ep?.audioLocale === 'ja-JP') {
+    const hs = resolveHardSubLocale(ep)
+    return parseOptions(hs ? `mp4 -q ${q} --dubLang jpn --hslang ${hs}` : `mp4 -q ${q} --dubLang jpn`)
+  }
   const text = {
-    'ja-JP': `mp4 -q ${q} --dubLang jpn --hslang es-419`,
     'es-419': `mp4 -q ${q} --dubLang spa-419`,
     'es-ES': `mp4 -q ${q} --dubLang spa-ES`,
   }[ep?.audioLocale]
@@ -670,7 +688,7 @@ function deleteDownloadedFiles(item) {
 async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress }) {
   const options = buildAutoDlOptions(ep, variant.quality)
   const argv = buildCommand(setup.executable, episodeId, options)
-  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, ${variant.label}, audio ${options.dubLanguage || ''})...`)
+  console.log(`[Crunchy-automatic] Descargando ${ep.series || ''} Ep ${ep.epNum ?? ''} (${episodeId}, ${variant.label}, audio ${options.dubLanguage || ''}, hardsub ${options.hardSubtitleLanguage || 'ninguno'})...`)
   const runner = globalThis.__crAutoDlRunner || runAniDLDownload
   const result = await runner({
     executable: setup.executable,
