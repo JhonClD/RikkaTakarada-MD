@@ -261,7 +261,8 @@ const handler = async (m, { conn, usedPrefix }) => {
 ❐✼❑✼❐✼❑✼❒✼❑✼❐✼❑✼❐✼❑✼❐✼❑✼
 ${readMore}
 ${buildMenuSections()}
-⏜⃞ ♡`;
+⏜⃞ ♡
+✦ ${CARD_URL}`;
 
 
   // Tarjeta del menú como la de otros bots: vista previa nativa con la
