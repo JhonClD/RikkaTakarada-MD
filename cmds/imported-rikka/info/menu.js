@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { createJpegPreview } from '../../../src/rikka-support/libraries/preview.js';
+import { createJpegPreview, createLinkPreview } from '../../../src/rikka-support/libraries/preview.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
@@ -9,8 +9,6 @@ const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
 const CARD_TITLE = 'Rikka Takarada';
 const CARD_BODY = 'Rikka, By ✨ Jhon 𝗖𝗜𝗗';
 const CARD_URL = 'https://t.me/Txjhon';
-const more = String.fromCharCode(8206);
-const readMore = more.repeat(4001);
 
 const clockString = (milliseconds) => {
   const days = Math.floor(milliseconds / 86400000);
@@ -259,16 +257,25 @@ const handler = async (m, { conn, usedPrefix }) => {
   ୨୧     ꒰ \`Comandos\`  :  ${totalCommands}
 
 ❐✼❑✼❐✼❑✼❒✼❑✼❐✼❑✼❐✼❑✼❐✼❑✼
-${readMore}
 ${buildMenuSections()}
 ⏜⃞ ♡
 ✦ ${CARD_URL}`;
 
 
-  // La vista previa nativa (linkPreview) no se muestra en WhatsApp con
-  // mensajes tan largos como el menú (~10 mil caracteres): /ping sí la
-  // muestra porque es corto. Por eso el menú va como imagen + franja
-  // externalAdReply, que es lo que sí renderiza la imagen grande.
+  // Prueba: vista previa nativa como AlyaBot-MD, pero sin el bloque
+  // readMore (4001 caracteres invisibles) que llevaba el menú antes.
+  // AlyaBot no usa readMore y su menú largo sí muestra la tarjeta.
+  // Si la vista previa falla, cae a imagen + franja externalAdReply.
+  const linkPreview = thumbBuffer ? await createLinkPreview(conn, thumbBuffer, {
+    url: CARD_URL,
+    title: CARD_TITLE,
+    description: CARD_BODY,
+  }) : null;
+
+  if (linkPreview) {
+    return await conn.sendMessage(m.chat, { text: menuTexto, linkPreview }, { quoted: m });
+  }
+
   const cardThumbnail = thumbBuffer ? ((await createJpegPreview(thumbBuffer)) || thumbBuffer) : null;
   const cardContext = {
     contextInfo: {
