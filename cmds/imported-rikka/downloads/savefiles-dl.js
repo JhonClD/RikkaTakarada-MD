@@ -13,6 +13,34 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60_000
 const MIN_VALID_BYTES = 256 * 1024
 const TEMP_ROOT = path.resolve(process.env.SAVEFILES_TEMP_DIR || path.join(os.tmpdir(), 'rikka-savefiles'))
 const BLOCKED_MESSAGE = 'Savefiles bloqueó la petición (TLS/403): el sitio rechaza la conexión desde este servidor. Prueba de nuevo más tarde o desde otra red.'
+// API oficial de Savefiles (documentación pública): sin Cloudflare.
+// GET https://savefiles.com/api/file/direct_link?key={KEY}&file_code={code}
+// → { status: 200, result: { url: "<mp4 directo>", ... } }.
+// Sin clave no se puede verificar en vivo; la clave se lee de env.
+const SAVEFILES_API_BASE = 'https://savefiles.com/api/file/direct_link'
+
+async function resolveSavefilesViaApi(code, signal) {
+  const apiKey = String(process.env.SAVEFILES_API_KEY || '').trim()
+  if (!apiKey) return null
+  let response
+  try {
+    response = await axios.get(SAVEFILES_API_BASE, {
+      params: { key: apiKey, file_code: code },
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+      timeout: 20_000,
+      signal,
+      validateStatus: status => status >= 200 && status < 500,
+    })
+  } catch (error) {
+    throw new Error(`La API de Savefiles no respondió: ${error?.message || error}`)
+  }
+  const data = response.data || {}
+  const url = data?.result?.url || data?.url || null
+  if (response.status !== 200 || !url) {
+    throw new Error(`La API de Savefiles no devolvió el enlace directo (HTTP ${response.status}: ${String(data?.msg || data?.status || 'sin detalle').slice(0, 120)}). Revisa la clave SAVEFILES_API_KEY.`)
+  }
+  return url
+}
 
 function allowedHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '')
@@ -124,6 +152,13 @@ async function downloadStream(mediaUrl, destPath, referer, signal) {
 
 export async function downloadSavefilesFile(inputUrl, outputPath, { signal } = {}) {
   const parsed = parseSavefilesUrl(inputUrl)
+  // Con clave de API (env SAVEFILES_API_KEY) la web no hace falta.
+  const apiUrl = await resolveSavefilesViaApi(parsed.id, signal)
+  if (apiUrl) {
+    const { stat, contentType } = await downloadStream(apiUrl, outputPath, 'https://savefiles.com/', signal)
+    const extension = path.extname(new URL(apiUrl).pathname) || '.mp4'
+    return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'video/mp4' }
+  }
   const embedUrl = `https://savefiles.com/e/${parsed.id}`
   const downloadUrl = `https://savefiles.com/d/${parsed.id}`
   let lastError

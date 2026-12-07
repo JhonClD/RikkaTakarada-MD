@@ -31,7 +31,7 @@ const PAGE_TIMEOUT_MS = 20_000
 const MIN_VALID_BYTES = 256 * 1024
 const TEMP_ROOT = path.resolve(process.env.LULUSTREAM_TEMP_DIR || path.join(os.tmpdir(), 'rikka-lulustream'))
 
-const HOST_LULUSTREAM = /^(?:lulustream\.com|(?:[a-z0-9-]+\.)?lulustream\.[a-z]{2,12}|(?:[a-z0-9-]+\.)?luluvid\.[a-z]{2,12}|cdnstream\.top|cdnvids\.top)$/i
+const HOST_LULUSTREAM = /^(?:lulustream\.com|(?:[a-z0-9-]+\.)?lulustream\.[a-z]{2,12}|(?:[a-z0-9-]+\.)?luluvid\.[a-z]{2,12}|(?:[a-z0-9-]+\.)?luluvdo(?:o)?\.[a-z]{2,12}|cdnstream\.top|cdnvids\.top)$/i
 
 function esHostLulustream(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '')

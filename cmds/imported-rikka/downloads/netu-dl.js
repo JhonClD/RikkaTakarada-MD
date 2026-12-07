@@ -28,6 +28,7 @@ const NETU_NO_JS_ERROR = 'Netu (hqq) necesita ejecutar JavaScript para generar e
 function allowedHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '')
   return host === 'netu.tv' || host.endsWith('.netu.tv') || host === 'hqq.tv' || host.endsWith('.hqq.tv')
+    || host === 'netu.ac' || host.endsWith('.netu.ac') || host === 'hqq.ac' || host.endsWith('.hqq.ac')
 }
 
 export function parseNetuUrl(value) {
@@ -36,7 +37,7 @@ export function parseNetuUrl(value) {
     throw new Error('El enlace no es una URL válida de Netu.')
   }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port || !allowedHost(url.hostname)) {
-    throw new Error('Solo acepto enlaces de netu.tv / hqq.tv.')
+    throw new Error('Solo acepto enlaces de netu.tv / hqq.tv / netu.ac / hqq.ac.')
   }
   let id = url.searchParams.get('v') || url.searchParams.get('vid')
   if (!id) {

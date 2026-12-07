@@ -2,13 +2,25 @@ import axios from 'axios'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { lookup as mimeLookup } from 'mime-types'
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const API_BASE = 'https://api.gofile.io'
+// Token de la web (wt): SHA-256 de "{UA}::en-US::{token}::{ventana}::{salt}",
+// ventana = floor(unix / 14400) (4 h). El salt está dentro del JS
+// ofuscado de la web (wt.obf.js). El wt estático antiguo '4fd6sg89'
+// es hoy un señuelo: /contents responde 401 error-notPremium con él
+// (verificado en vivo 2026-12-07: con wt dinámico → 200 ok).
+const WT_SALT = '12af056dacea0b'
+const WT_WINDOW_SECONDS = 14400
+
+export function computeWebsiteToken(token, windowOverride) {
+  const window = windowOverride ?? Math.floor(Date.now() / 1000 / WT_WINDOW_SECONDS)
+  return createHash('sha256').update(`${UA}::en-US::${token}::${window}::${WT_SALT}`).digest('hex')
+}
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000
 const MIN_VALID_BYTES = 256 * 1024
@@ -49,23 +61,40 @@ export async function getGofileGuestToken({ signal } = {}) {
 
 export async function getGofileContents(id, token, { signal } = {}) {
   if (!token) throw new Error('Falta el token de Gofile para listar el contenido.')
-  let response
-  try {
-    response = await axios.get(`${API_BASE}/contents/${encodeURIComponent(id)}`, {
-      params: { wt: '4fd6sg89', cache: 'true' },
-      headers: { 'User-Agent': UA, Accept: 'application/json', Authorization: `Bearer ${token}` },
-      timeout: 20_000,
-      signal,
-      validateStatus: status => status >= 200 && status < 300,
-    })
-  } catch (error) {
-    throw new Error(`No pude listar el contenido de Gofile (ID ${id}): ${error?.response?.data?.status || error?.message || error}`)
+  // El wt va como query y como cabecera X-Website-Token; si la ventana
+  // cambió entre medias, reintento con la ventana anterior.
+  for (const windowOffset of [0, -1]) {
+    const wt = computeWebsiteToken(token, Math.floor(Date.now() / 1000 / WT_WINDOW_SECONDS) + windowOffset)
+    let response
+    try {
+      response = await axios.get(`${API_BASE}/contents/${encodeURIComponent(id)}`, {
+        params: { wt, cache: 'true' },
+        headers: {
+          'User-Agent': UA,
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Website-Token': wt,
+          'X-BL': 'en-US',
+          Origin: 'https://gofile.io',
+          Referer: 'https://gofile.io/',
+        },
+        timeout: 20_000,
+        signal,
+        validateStatus: status => status >= 200 && status < 300,
+      })
+    } catch (error) {
+      throw new Error(`No pude listar el contenido de Gofile (ID ${id}): ${error?.response?.data?.status || error?.message || error}`)
+    }
+    const data = response.data?.data
+    if (response.data?.status === 'ok' && data) {
+      const children = Object.values(data.children || {})
+      if (!children.length) throw new Error(`El enlace de Gofile (ID ${id}) no tiene archivos.`)
+      return { id: data.id || id, name: data.name || id, children }
+    }
+    if (response.data?.status === 'error-notPremium' && windowOffset === 0) continue
+    throw new Error(`Gofile no devolvió el contenido (ID ${id}): ${response.data?.status || 'respuesta inesperada'}. El enlace puede haber expirado.`)
   }
-  const data = response.data?.data
-  if (!data || response.data?.status !== 'ok') throw new Error(`Gofile no devolvió el contenido (ID ${id}). El enlace puede haber expirado.`)
-  const children = Object.values(data.children || {})
-  if (!children.length) throw new Error(`El enlace de Gofile (ID ${id}) no tiene archivos.`)
-  return { id: data.id || id, name: data.name || id, children }
+  throw new Error(`Gofile no devolvió el contenido (ID ${id}).`)
 }
 
 export async function getGofileServers({ signal } = {}) {
@@ -81,10 +110,15 @@ export async function getGofileServers({ signal } = {}) {
   return response.data.data.servers
 }
 
-async function downloadStream(mediaUrl, destPath, signal) {
+async function downloadStream(mediaUrl, destPath, { signal, token } = {}) {
   const response = await axios.get(mediaUrl, {
     responseType: 'stream',
-    headers: { 'User-Agent': UA, Accept: '*/*', Referer: 'https://gofile.io/' },
+    headers: {
+      'User-Agent': UA,
+      Accept: '*/*',
+      Referer: 'https://gofile.io/',
+      ...(token ? { Cookie: `accountToken=${token}` } : {}),
+    },
     timeout: DOWNLOAD_TIMEOUT_MS,
     maxRedirects: 5,
     maxContentLength: MAX_DOWNLOAD_BYTES,
@@ -132,7 +166,7 @@ export async function downloadGofileFile(inputUrl, outputPath, { signal } = {}) 
   if (!file?.link) throw new Error(`El archivo de Gofile (ID ${parsed.id}) no tiene enlace directo de descarga.`)
   if (Number(file.size || 0) > MAX_DOWNLOAD_BYTES) throw new Error('El archivo supera el límite de 2 GB.')
   const extension = path.extname(file.name || '') || '.mp4'
-  const { stat, contentType } = await downloadStream(file.link, outputPath, signal)
+  const { stat, contentType } = await downloadStream(file.link, outputPath, { signal, token })
   return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'application/octet-stream' }
 }
 

@@ -11,9 +11,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000
 const MIN_VALID_BYTES = 256 * 1024
-const MAX_HOPS = 5
 const TEMP_ROOT = path.resolve(process.env.CLOUDFILE_TEMP_DIR || path.join(os.tmpdir(), 'rikka-cloudfile'))
-const LABYRINTH_MESSAGE = '1CloudFile encadena redirecciones con espera/JS (widklc → usdcniw → …); no se llega al archivo sin navegador.'
 
 function allowedHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '')
@@ -36,48 +34,33 @@ export function parseCloudfileUrl(value) {
 export function extractCloudfileMedia(html, pageUrl) {
   const source = String(html || '')
   const id = (() => { try { return parseCloudfileUrl(pageUrl).id } catch (_) { return '' } })()
-  // El botón "Download File" abre la cadena de redirección con window.open('URL', '_blank').
-  const candidates = [...source.matchAll(/window\.open\(\s*['"](https?:\/\/[^'"]+)['"]/gi)].map(m => m[1])
-  const redirectUrl = candidates.find(u => {
-    try { return new URL(u).hostname.toLowerCase() !== '1cloudfile.com' } catch (_) { return false }
-  }) || candidates[0]
-  if (!redirectUrl) throw new Error(`No encontré el botón de descarga de 1CloudFile (ID ${id || 'desconocido'}). La página puede haber cambiado de formato.`)
-  let fileName = ''
-  try {
-    const u = new URL(redirectUrl)
-    fileName = u.searchParams.get('n') || u.searchParams.get('name') || ''
-  } catch (_) {}
-  if (!fileName) {
-    fileName = source.match(/<title>\s*([^<]*?)\s*- 1Cloud File/i)?.[1]?.trim() || ''
+  // La página trae UNA cadena hex larga (≥200 chars) que XOR 0x7a por
+  // byte revela el mp4 directo:
+  // https://fsNN.1cloudfile.com/<id>/<archivo>.mp4?download_token=<64 hex>
+  // El window.open de la página apunta a un acortador de anuncios
+  // (widklc.it.com), NO al archivo: no seguirlo.
+  for (const match of source.matchAll(/"([0-9a-f]{200,})"/gi)) {
+    try {
+      const decoded = Buffer.from(Buffer.from(match[1], 'hex').map(b => b ^ 0x7a)).toString('utf8')
+      const url = new URL(decoded)
+      if (url.protocol === 'https:' && /\.1cloudfile\.com$/i.test(url.hostname) && /\.mp4(?:[?#]|$)/i.test(url.pathname)) {
+        const fileName = decodeURIComponent(url.pathname.split('/').pop() || '') || ''
+        return { id, mediaUrl: url.href, fileName }
+      }
+    } catch (_) {}
   }
-  return { id, redirectUrl, fileName }
+  throw new Error(`No encontré el enlace directo de 1CloudFile (ID ${id || 'desconocido'}). La página puede haber cambiado de formato.`)
 }
 
-function isInterstitial(html) {
-  const text = String(html || '').toLowerCase()
-  return (
-    /preparing your download|preparing your file|please wait|countdown|captcha|verify you are human|click here to continue/i.test(text) ||
-    /countdowntimer|display\(\)|settimeout/i.test(text)
-  )
-}
-
-function nextHopFromHtml(html, baseUrl) {
-  const source = String(html || '')
-  const open = source.match(/window\.open\(\s*['"](https?:\/\/[^'"]+)['"]/i)?.[1]
-  if (open) return open
-  const location = source.match(/(?:window\.location(?:\.href)?|location\.href)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i)?.[1]
-  if (location) return location
-  const meta = source.match(/<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["']?\d+;\s*url=(https?:\/\/[^"'\s>]+)/i)?.[1]
-  if (meta) return meta
-  const anchor = source.match(/<a[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>(?:[^<]{0,80}download[^<]{0,80})<\/a>/i)?.[1]
-  if (anchor) return anchor
-  return null
-}
-
-async function downloadStream(mediaUrl, destPath, referer, signal) {
+async function downloadStream(mediaUrl, destPath, referer, signal, cookies) {
   const response = await axios.get(mediaUrl, {
     responseType: 'stream',
-    headers: { 'User-Agent': UA, Accept: '*/*', Referer: referer },
+    headers: {
+      'User-Agent': UA,
+      Accept: '*/*',
+      Referer: referer,
+      ...(cookies ? { Cookie: cookies } : {}),
+    },
     timeout: DOWNLOAD_TIMEOUT_MS,
     maxRedirects: 5,
     maxContentLength: MAX_DOWNLOAD_BYTES,
@@ -133,61 +116,12 @@ export async function downloadCloudfileFile(inputUrl, outputPath, { signal } = {
   } catch (error) {
     throw new Error(`No pude abrir la página de 1CloudFile (ID ${parsed.id}): ${error?.message || error}`)
   }
-  const { redirectUrl, fileName } = extractCloudfileMedia(String(response.data || ''), pageUrl)
-
-  // Sigue la cadena window.open/location (máx. 5 saltos) buscando video o .mp4.
-  let currentUrl = redirectUrl
-  let referer = pageUrl
-  for (let hop = 0; hop < MAX_HOPS; hop++) {
-    let head
-    try {
-      head = await axios.head(currentUrl, {
-        headers: { 'User-Agent': UA, Accept: '*/*', Referer: referer },
-        timeout: 15_000,
-        maxRedirects: 5,
-        signal,
-        validateStatus: status => status >= 200 && status < 400,
-      })
-    } catch (_) {
-      head = null
-    }
-    const headType = String(head?.headers?.['content-type'] || '').toLowerCase()
-    const finalUrl = head?.request?.res?.responseUrl || currentUrl
-    if (head && /^video\//.test(headType)) {
-      const { stat, contentType } = await downloadStream(finalUrl, outputPath, referer, signal)
-      const extension = path.extname(new URL(finalUrl).pathname) || (fileName && path.extname(fileName)) || '.mp4'
-      return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'video/mp4' }
-    }
-    if (head && /\.mp4(?:[?#]|$)/i.test(finalUrl) && !/text\/html/i.test(headType)) {
-      const { stat, contentType } = await downloadStream(finalUrl, outputPath, referer, signal)
-      const extension = path.extname(new URL(finalUrl).pathname) || '.mp4'
-      return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'video/mp4' }
-    }
-
-    const page = await axios.get(currentUrl, {
-      headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,*/*', Referer: referer },
-      timeout: 20_000,
-      maxRedirects: 5,
-      maxContentLength: 5 * 1024 * 1024,
-      responseType: 'text',
-      signal,
-      validateStatus: status => status >= 200 && status < 400,
-    })
-    const html = String(page.data || '')
-    const pageFinalUrl = page.request?.res?.responseUrl || currentUrl
-    const pageType = String(page.headers['content-type'] || '').toLowerCase()
-    if (/^video\//.test(pageType) || /\.mp4(?:[?#]|$)/i.test(pageFinalUrl)) {
-      const { stat, contentType } = await downloadStream(pageFinalUrl, outputPath, referer, signal)
-      const extension = path.extname(new URL(pageFinalUrl).pathname) || (fileName && path.extname(fileName)) || '.mp4'
-      return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'video/mp4' }
-    }
-    if (isInterstitial(html)) throw new Error(LABYRINTH_MESSAGE)
-    const next = nextHopFromHtml(html, pageFinalUrl)
-    if (!next) throw new Error(LABYRINTH_MESSAGE)
-    referer = pageFinalUrl
-    currentUrl = new URL(next, pageFinalUrl).href
-  }
-  throw new Error(LABYRINTH_MESSAGE)
+  const { mediaUrl, fileName } = extractCloudfileMedia(String(response.data || ''), pageUrl)
+  // El mp4 directo exige las cookies de la landing + Referer.
+  const cookies = (response.headers?.['set-cookie'] || []).map(c => String(c).split(';')[0]).join('; ')
+  const { stat, contentType } = await downloadStream(mediaUrl, outputPath, pageUrl, signal, cookies)
+  const extension = path.extname(new URL(mediaUrl).pathname) || (fileName && path.extname(fileName)) || '.mp4'
+  return { filePath: outputPath, fileSize: stat.size, extension, mimetype: mimeLookup(extension) || contentType.split(';')[0] || 'video/mp4' }
 }
 
 function getInput(m, text, args) {

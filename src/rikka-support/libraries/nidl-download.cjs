@@ -23,7 +23,7 @@ const createTerminalLogger = require('./terminal-log.cjs')
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const MAX_DOWNLOAD_BYTES = Math.min(2048, Math.max(20, Number(process.env.NIDL_MAX_DOWNLOAD_MB || process.env.ANIMEV1_MAX_DOWNLOAD_MB) || 2048)) * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.NIDL_DOWNLOAD_TIMEOUT_MS || process.env.ANIMEV1_DOWNLOAD_TIMEOUT_MS) || 15 * 60_000)
-const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', '1fichier', 'filemoon', 'hexload', 'lulustream', 'netu', 'uqload', 'savefiles', 'gofile', 'cloud', 'mediafire', 'hls']
+const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', '1fichier', 'hexload', 'gofile', 'cloud', 'uqload', 'filemoon', 'mediafire', 'savefiles', 'lulustream', 'netu', 'hls']
 const ENABLED_SERVERS = new Set(PRIORITY)
 const COMPATIBLE_VIDEO_SERVERS = new Set(['mp4upload', '1fichier', 'hls'])
 const DISABLED_SERVERS = ['yourupload', 'pixeldrain', 'pdrain', 'zilla']
@@ -86,8 +86,8 @@ function resolveServerToken(candidate) {
   if (/1fichier/i.test(host)) return '1fichier'
   if (/filemoon/i.test(host)) return 'filemoon'
   if (/hexload/i.test(host)) return 'hexload'
-  if (/lulustream|luluvid|cdnstream|cdnvids/i.test(host)) return 'lulustream'
-  if (/netu\.tv|hqq\.tv/i.test(host)) return 'netu'
+  if (/lulustream|luluvid|luluvdo|cdnstream|cdnvids/i.test(host)) return 'lulustream'
+  if (/netu\.(?:tv|ac)|hqq\.(?:tv|ac)/i.test(host)) return 'netu'
   if (/(?:^|\.)uqload\./i.test(host)) return 'uqload'
   if (/savefiles/i.test(host)) return 'savefiles'
   if (/gofile\.io/i.test(host)) return 'gofile'

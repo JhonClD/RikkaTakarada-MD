@@ -1,25 +1,28 @@
-import axios from 'axios'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { Transform } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
+import { spawn } from 'node:child_process'
+import ffmpegPath from 'ffmpeg-static'
+import { extractM3u8 } from '../../../src/rikka-support/libraries/js-unpack.cjs'
 
-// Uqload (XFileSharing).
-// Mecanismo según la librería uqload-dl (uqload.py):
-// 1. GET https://{host}/{id} → título y duración.
-// 2. GET https://{host}/d/{id} → tabla de calidades: filas <tr> con
-//    <a href="<url de descarga>"> en la 1ª columna y
-//    "<resolución>, <tamaño>" en la 2ª.
-// 3. GET qualities[0].url → form id="F1" con inputs op/id/mode/hash.
-// 4. POST esa URL con el payload → página con
-//    <a class="...download-btn" href="<mp4 directo>">.
-// Se elige la primera calidad (la mejor según la librería).
-// NO hay URL real de Uqload disponible para verificar en vivo
-// (el /process de VerAnimes está bloqueado en el sandbox): los
-// extractores se verificaron contra un fixture sintético construido
-// con la estructura documentada en uqload.py.
+// Uqload — VERIFICADO en vivo (2026-12-07) con el enlace real de
+// VerAnimes: https://uqload.is/embed-3f4t7cvoizkb.html
+// (Black Clover ep 24):
+// 1. GET la página embed (301 uqload.is → uqload.vc) con UA de
+//    navegador y Referer de VerAnimes.
+// 2. La página trae UN bloque P.A.C.K.E.R. eval(function(p,a,c,k,e,d))
+//    que al desempaquetar revela `jwplayer(...).setup({sources:[{file:
+//    "https://strmN.uqload.vc/.../master.m3u8?..."}]})`.
+// 3. GET el master.m3u8 → variante única (640x360 en la prueba;
+//    token válido 4 h, e=14400). Los segmentos aceptan Range y no
+//    piden Referer.
+// 4. Remux con ffmpeg -c copy a .mp4 (sin re-codificar).
+//
+// El flujo XFileSharing documentado en uqload.py (GET /{id} →
+// GET /d/{id} tabla de calidades → form F1 → POST → mp4 directo)
+// NO se cumple en la página real: la /d/ no trae filas <tr> y el
+// extractor de calidades fallaba. No usarlo.
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const MAX_DOWNLOAD_BYTES = 2048 * 1024 * 1024
@@ -58,152 +61,125 @@ function sanitizeFilename(name) {
   return String(name || '').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || null
 }
 
-function validateHtmlResponse(html) {
+// De un master.m3u8 elige la variante con mayor BANDWIDTH; si no hay
+// variantes, devuelve el propio master.
+export function pickUqloadVariant(masterText, masterUrl) {
+  const text = String(masterText || '')
+  const lines = text.split(/\r?\n/).map(l => l.trim())
+  let best = null
+  for (let i = 0; i < lines.length; i += 1) {
+    const info = lines[i].match(/^#EXT-X-STREAM-INF:(.*)$/)
+    if (!info) continue
+    let uri = ''
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!lines[j] || lines[j].startsWith('#')) continue
+      uri = lines[j]
+      break
+    }
+    if (!uri) continue
+    const bandwidth = Number((info[1].match(/BANDWIDTH=(\d+)/) || [])[1] || 0)
+    const resolution = (info[1].match(/RESOLUTION=([0-9x]+)/) || [])[1] || ''
+    if (!best || bandwidth > best.bandwidth) {
+      best = { url: new URL(uri, masterUrl).href, bandwidth, resolution }
+    }
+  }
+  return best || { url: masterUrl, bandwidth: 0, resolution: '' }
+}
+
+// Extrae el master.m3u8 de la página embed (HTML crudo o packed).
+export function extractUqloadMedia(html, pageUrl) {
   if (/No such file|File Not Found/i.test(String(html || ''))) {
     throw new Error('El video de Uqload no existe o fue eliminado.')
   }
+  const masterUrl = extractM3u8(html, pageUrl)
+  if (!masterUrl) throw new Error('No pude encontrar el video (m3u8) en la página de Uqload.')
+  return { mediaUrl: masterUrl }
 }
 
-// GET https://{host}/d/{id}: filas <tr><td><a href="...">…</a></td>
-// <td>1080p, 1.2 GB</td></tr>. La primera fila es la mejor calidad.
-export function extractUqloadQualities(html) {
-  validateHtmlResponse(html)
-  const qualities = []
-  for (const row of String(html || '').matchAll(/<tr>(.*?)<\/tr>/gis)) {
-    const columns = [...row[1].matchAll(/<td>(.*?)<\/td>/gis)].map(c => c[1])
-    if (columns.length < 2) continue
-    const link = columns[0].match(/<a\s+href="([^"]+)"/i)
-    if (!link) continue
-    const parts = columns[1].split(',', 2).map(s => s.trim())
-    if (!parts[0]) continue
-    qualities.push({ url: link[1], resolution: parts[0], size: parts[1] || '' })
-  }
-  if (!qualities.length) throw new Error('No pude encontrar las calidades del video en Uqload.')
-  return qualities
-}
-
-// Form id="F1" con los inputs op/id/mode/hash que exige el POST.
-export function extractUqloadPayload(html) {
-  const form = String(html || '').match(/<form[^>]*id="F1"[^>]*>(.*?)<\/form>/is)
-  if (!form) throw new Error('No pude encontrar el formulario de descarga de Uqload.')
-  const payload = {}
-  for (const input of form[1].matchAll(/<input[^>]*name="(op|id|mode|hash)"[^>]*value="([^"]*)"/gi)) {
-    payload[input[1].toLowerCase()] = input[2]
-  }
-  if (!payload.op || !payload.id) throw new Error('El formulario de descarga de Uqload está incompleto.')
-  return payload
-}
-
-// Página tras el POST: <a class="...download-btn" href="<mp4 directo>">
-// y el tamaño en una fila <tr><td>123456789 bytes</td>…</tr>.
-export function extractUqloadMedia(html) {
-  const match = String(html || '').match(/<a[^>]*href="([^"]+)"[^>]*class="[^"]*download-btn[^"]*"/i)
-    || String(html || '').match(/<a[^>]*class="[^"]*download-btn[^"]*"[^>]*href="([^"]+)"/i)
-  if (!match) throw new Error('No pude extraer el enlace directo de Uqload.')
-  let fileSize = 0
-  for (const row of String(html || '').matchAll(/<tr>(.*?)<\/tr>/gis)) {
-    const columns = [...row[1].matchAll(/<td>(.*?)<\/td>/gis)].map(c => c[1])
-    if (!columns.length) continue
-    const parts = columns[0].split(' ')
-    if (parts[1] === 'bytes' && /^\d+$/.test(parts[0])) { fileSize = Number(parts[0]); break }
-  }
-  return { mediaUrl: match[1], fileSize }
-}
-
-// GET https://{host}/{id}: título en el primer <span> y duración en
-// un <textarea> con el patrón "[1280x720, 23:45]".
-export function extractUqloadTitleAndDuration(html) {
-  validateHtmlResponse(html)
-  let duration = null
-  for (const area of String(html || '').matchAll(/<textarea[^>]*>(.*?)<\/textarea>/gis)) {
-    const found = area[1].match(/\[(\d+x\d+),\s*((\d+:)*\d+)\]/)
-    if (found) { duration = found[2].trim(); break }
-  }
-  const titleMatch = String(html || '').match(/<span[^>]*>\s*(.*?)\s*<\/span>/is)
-  const title = titleMatch ? sanitizeFilename(titleMatch[1].replace(/<[^>]*>/g, '').trim()) : null
-  return { title, duration }
-}
-
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-async function getPage(url, { signal, referer } = {}) {
-  const response = await axios.get(url, {
-    headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,*/*', ...(referer ? { Referer: referer } : {}) },
-    timeout: 20_000,
-    maxRedirects: 5,
-    maxContentLength: 5 * 1024 * 1024,
-    responseType: 'text',
-    signal,
-    validateStatus: status => status >= 200 && status < 400,
-  })
-  const finalUrl = response.request?.res?.responseUrl || url
-  if (!allowedHost(new URL(finalUrl).hostname)) throw new Error('Uqload redirigió a un host no permitido.')
-  return { html: String(response.data || ''), url: finalUrl }
-}
-
-async function resolveUqloadMedia(parsed, signal) {
-  const base = `https://${parsed.host}`
-  const { html: homeHtml } = await getPage(`${base}/${parsed.id}`, { signal })
-  const { title, duration } = extractUqloadTitleAndDuration(homeHtml)
-  await sleep(1000)
-  const { html: qualitiesHtml } = await getPage(`${base}/d/${parsed.id}`, { signal, referer: `${base}/${parsed.id}` })
-  const qualities = extractUqloadQualities(qualitiesHtml)
-  const best = qualities[0]
-  await sleep(1000)
-  const { html: downloadPage } = await getPage(best.url, { signal, referer: `${base}/d/${parsed.id}` })
-  const payload = extractUqloadPayload(downloadPage)
-  await sleep(1000)
-  const response = await axios.post(best.url, new URLSearchParams(payload).toString(), {
+async function fetchText(url, { signal, referer } = {}) {
+  const response = await globalThis.fetch(url, {
     headers: {
       'User-Agent': UA,
       Accept: 'text/html,application/xhtml+xml,*/*',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Referer: best.url,
+      ...(referer ? { Referer: referer } : {}),
     },
-    timeout: 20_000,
-    maxRedirects: 5,
-    maxContentLength: 5 * 1024 * 1024,
-    responseType: 'text',
+    redirect: 'follow',
     signal,
-    validateStatus: status => status >= 200 && status < 400,
   })
-  const { mediaUrl, fileSize } = extractUqloadMedia(String(response.data || ''))
-  return { mediaUrl, fileSize, title, duration, resolution: best.resolution }
+  if (!response.ok) throw new Error(`Uqload respondió HTTP ${response.status} en ${url}.`)
+  return { text: await response.text(), url: response.url }
 }
 
-async function downloadMedia(mediaUrl, destPath, referer, signal) {
-  const response = await axios.get(mediaUrl, {
-    responseType: 'stream',
-    headers: { 'User-Agent': UA, Accept: '*/*', Referer: referer },
-    timeout: DOWNLOAD_TIMEOUT_MS,
-    maxRedirects: 5,
-    maxContentLength: MAX_DOWNLOAD_BYTES,
-    signal,
-    validateStatus: status => status >= 200 && status < 300,
-  })
-  const contentType = String(response.headers['content-type'] || '').toLowerCase()
-  if (/text\/html|application\/json|javascript/i.test(contentType)) {
-    response.data.destroy()
-    throw new Error('Uqload devolvió una página de error, no el archivo de video.')
+async function resolveUqloadMedia(parsed, { signal, referer } = {}) {
+  const { text: html, url: pageUrl } = await fetchText(parsed.url, { signal, referer })
+  if (!allowedHost(new URL(pageUrl).hostname)) throw new Error('Uqload redirigió a un host no permitido.')
+  const { mediaUrl: masterUrl } = extractUqloadMedia(html, pageUrl)
+  const { text: masterText } = await fetchText(masterUrl, { signal, referer: pageUrl })
+  const variant = pickUqloadVariant(masterText, masterUrl)
+  const titleMatch = html.match(/<title[^>]*>\s*(.*?)\s*<\/title>/is)
+  const title = titleMatch ? sanitizeFilename(titleMatch[1].replace(/<[^>]*>/g, '').trim()) : null
+  return { mediaUrl: variant.url, title, resolution: variant.resolution, referer: pageUrl }
+}
+
+// Descarga HLS sin depender de la pila HTTP de ffmpeg: baja los
+// segmentos con fetch (la misma ruta que ya funciona) y hace el
+// remux local con ffmpeg -c copy. El binario ffmpeg-static del repo
+// da segfault al leer HLS por HTTPS en el sandbox (tras el aviso
+// "No trailing CRLF found in HTTP header"); con entrada local
+// funciona bien, y así el flujo es idéntico en sandbox y en host.
+async function downloadHlsToMp4(mediaUrl, destPath, referer, signal) {
+  if (!ffmpegPath) throw new Error('ffmpeg no está disponible en este host.')
+  const { text: playlistText } = await fetchText(mediaUrl, { signal, referer })
+  const lines = playlistText.split(/\r?\n/)
+  const segments = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    segments.push(new URL(trimmed, mediaUrl).href)
   }
-  const expected = Number(response.headers['content-length'] || 0)
-  if (expected > MAX_DOWNLOAD_BYTES) {
-    response.data.destroy()
-    throw new Error(`El video supera el límite de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`)
-  }
-  let bytes = 0
-  const limiter = new Transform({
-    transform(chunk, _encoding, callback) {
-      bytes += chunk.length
-      if (bytes > MAX_DOWNLOAD_BYTES) callback(new Error(`El video supera el límite de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`))
-      else callback(null, chunk)
-    },
-  })
+  if (!segments.length) throw new Error('La lista HLS de Uqload no trae segmentos.')
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rikka-uqload-hls-'))
   try {
-    await pipeline(response.data, limiter, fs.createWriteStream(destPath, { flags: 'wx' }))
-  } catch (error) {
-    await fs.promises.rm(destPath, { force: true })
-    throw error
+    let bytes = 0
+    const playlistLines = []
+    for (let i = 0; i < segments.length; i += 1) {
+      if (signal?.aborted) throw new Error('Descarga cancelada.')
+      const segUrl = segments[i]
+      const fileName = `seg-${String(i).padStart(5, '0')}.ts`
+      const response = await globalThis.fetch(segUrl, {
+        headers: { 'User-Agent': UA, Referer: referer },
+        signal,
+      })
+      if (!response.ok) throw new Error(`Uqload respondió HTTP ${response.status} en un segmento (${i + 1}/${segments.length}).`)
+      const buf = Buffer.from(await response.arrayBuffer())
+      bytes += buf.length
+      if (bytes > MAX_DOWNLOAD_BYTES) throw new Error(`El video supera el límite de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`)
+      await fs.promises.writeFile(path.join(workDir, fileName), buf)
+    }
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) { playlistLines.push(line); continue }
+      const index = segments.indexOf(new URL(trimmed, mediaUrl).href)
+      playlistLines.push(index >= 0 ? `seg-${String(index).padStart(5, '0')}.ts` : line)
+    }
+    const localPlaylist = path.join(workDir, 'playlist.m3u8')
+    await fs.promises.writeFile(localPlaylist, playlistLines.join('\n'))
+    const args = ['-i', localPlaylist, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', '-y', destPath]
+    await new Promise((resolve, reject) => {
+      const child = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+      let stderr = ''
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('ffmpeg tardó demasiado (timeout).')) }, DOWNLOAD_TIMEOUT_MS)
+      child.stderr.on('data', chunk => { if (stderr.length < 4000) stderr += chunk })
+      child.on('error', error => { clearTimeout(timer); reject(error) })
+      child.on('close', code => {
+        clearTimeout(timer)
+        if (code === 0) resolve()
+        else reject(new Error(`ffmpeg falló (código ${code}): ${stderr.trim().slice(-300) || 'sin salida'}`))
+      })
+      if (signal) signal.addEventListener('abort', () => { child.kill('SIGKILL'); reject(new Error('Descarga cancelada.')) }, { once: true })
+    })
+  } finally {
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {})
   }
   const stat = await fs.promises.stat(destPath)
   if (stat.size < MIN_VALID_BYTES) {
@@ -214,10 +190,12 @@ async function downloadMedia(mediaUrl, destPath, referer, signal) {
   return stat
 }
 
-export async function downloadUqloadFile(inputUrl, outputPath, { signal } = {}) {
+export async function downloadUqloadFile(inputUrl, outputPath, { signal, referer } = {}) {
   const parsed = parseUqloadUrl(inputUrl)
-  const { mediaUrl } = await resolveUqloadMedia(parsed, signal)
-  const file = await downloadMedia(mediaUrl, outputPath, parsed.url, signal)
+  // Sin Referer explícito (nidl no lo pasa), usar VerAnimes: de ahí
+  // salen estos enlaces.
+  const resolved = await resolveUqloadMedia(parsed, { signal, referer: referer || 'https://wwv.veranimes.net/' })
+  const file = await downloadHlsToMp4(resolved.mediaUrl, outputPath, resolved.referer, signal)
   return { filePath: outputPath, fileSize: file.size, extension: '.mp4', mimetype: 'video/mp4' }
 }
 
@@ -251,10 +229,10 @@ const handler = async (m, { conn, text, args, usedPrefix, command }) => {
     await fs.promises.mkdir(tempDir, { recursive: true })
     const sent = await conn.sendMessage(m.chat, { text: `🔎 Resolviendo Uqload · ID ${parsed.id}…` }, { quoted: m })
     statusKey = sent?.key || null
-    const resolved = await resolveUqloadMedia(parsed)
+    const resolved = await resolveUqloadMedia(parsed, {})
     console.log(`[UQLOAD] Video encontrado · ${resolved.title || parsed.id} · ${resolved.resolution || ''} · URL ocultada`)
     await update('⬇️ Descargando desde Uqload…')
-    const stat = await downloadMedia(resolved.mediaUrl, outputPath, parsed.url)
+    const stat = await downloadHlsToMp4(resolved.mediaUrl, outputPath, resolved.referer)
     const sizeMB = (stat.size / 1024 / 1024).toFixed(1)
     const outName = resolved.title && /\.mp4$/i.test(resolved.title) ? resolved.title : `Uqload-${parsed.id}.mp4`
     await conn.sendMessage(m.chat, {
