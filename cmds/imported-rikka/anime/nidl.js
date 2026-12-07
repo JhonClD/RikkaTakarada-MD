@@ -1,6 +1,7 @@
 import { loadEnv } from '../../../src/rikka-support/funcion/env.js'
-import animeV1 from '../../../src/rikka-support/libraries/animev1.cjs'
-import animeV1Downloader from '../../../src/rikka-support/libraries/animev1-download.cjs'
+import veranimes from '../../../src/rikka-support/libraries/veranimes.cjs'
+import latanime from '../../../src/rikka-support/libraries/latanime.cjs'
+import nidlDownloader from '../../../src/rikka-support/libraries/nidl-download.cjs'
 import jpegThumbnailLibrary from '../../../src/rikka-support/libraries/jpeg-thumbnail.cjs'
 import createTerminalLogger from '../../../src/rikka-support/libraries/terminal-log.cjs'
 
@@ -9,8 +10,7 @@ import createTerminalLogger from '../../../src/rikka-support/libraries/terminal-
 // orden de carga, dejaba las claves de nidl sin definir.
 loadEnv()
 
-const DOMAIN = String(process.env.ANIMEV1_DOMAIN || process.env.DEFAULT_ANIME_DOMAIN || 'animeav1.com')
-  .replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./i, '').toLowerCase()
+// nidl ya no usa AnimeV1: SUB se busca en VerAnimes y DUB en LatAnime.
 const TTL = 10 * 60 * 1000
 const MAX_SEARCH_RESULTS = 12
 const MAX_OTHER_RESULTS = 4
@@ -125,11 +125,11 @@ function menuText(session, onlySeason = null) {
   const selected = onlySeason == null ? seasons[0] : seasons.find(item => item.number === onlySeason)
   const header = `「✐」 *${title}*`
   const seasonLines = seasons.map(seasonDescription).join('\n')
-  const languages = '❏ Audio » Japonés\n❏ Subs » Español Latino 🇲🇽 / Castellano 🇪🇸'
+  const languages = '❏ SUB » VerAnimes (Japonés + subs Español)\n❏ DUB » LatAnime (Latino 🇲🇽 / Castellano 🇪🇸)'
   const other = session.otherResults.length
     ? `\n\n✐ Otros resultados: ${session.otherResults.map((item, index) => `*${String.fromCharCode(97 + index)})* ${clean(item.title, 90)}`).join(' · ')}`
     : ''
-  const instructions = '\n\n✐ Responde a este mensaje con el episodio: *1* · *1 720p* · *1 lat* · *1 sub* · *1 dub* · *s2 5* · *s2* (ver la T2)'
+  const instructions = '\n\n✐ Responde a este mensaje con el episodio: *1* · *1 720p* · *1 lat* · *1 cast* · *1 sub* · *1 dub* · *s2 5* · *s2* (ver la T2)'
   const summary = `${header}\n${seasonLines}\n${languages}`
   return `${summary}\n\n${formatSeasonEpisodeList(selected)}${instructions}${onlySeason == null ? other : ''}`
 }
@@ -186,10 +186,12 @@ function findSeasonEpisodes(season, requestedEpisode) {
 
 function parseOption(text) {
   const token = String(text || '').toLowerCase()
-  if (token === '720p' || token === '480p' || token === '1080p') return { quality: token, variant: 'SUB', label: token }
-  if (token === 'dub') return { quality: null, variant: 'DUB', label: 'dub' }
-  if (token === 'lat' || token === 'sub') return { quality: null, variant: 'SUB', label: token }
-  return { quality: null, variant: 'SUB', label: 'sub' }
+  if (token === '720p' || token === '480p' || token === '1080p') return { quality: token, variant: 'SUB', dubLang: null, label: token }
+  if (token === 'dub') return { quality: null, variant: 'DUB', dubLang: 'latino', label: 'dub' }
+  if (token === 'lat') return { quality: null, variant: 'DUB', dubLang: 'latino', label: 'lat' }
+  if (token === 'cast') return { quality: null, variant: 'DUB', dubLang: 'castellano', label: 'cast' }
+  if (token === 'sub') return { quality: null, variant: 'SUB', dubLang: null, label: 'sub' }
+  return { quality: null, variant: 'SUB', dubLang: null, label: 'sub' }
 }
 
 function parseCommand(text) {
@@ -201,7 +203,7 @@ function parseCommand(text) {
   while (tokens.length && changed) {
     changed = false
     const token = tokens[tokens.length - 1].replace(/^\[|\]$/g, '').replace(/^\(|\)$/g, '')
-    if (option == null && /^(720p|480p|1080p|lat|sub|dub)$/i.test(token)) {
+    if (option == null && /^(720p|480p|1080p|lat|cast|sub|dub)$/i.test(token)) {
       option = token.toLowerCase()
       tokens.pop()
       changed = true
@@ -224,21 +226,102 @@ function formatUsage(prefix = '/') {
     `❏ *${prefix}nidl nombre episodio SUB|DUB* — descarga de T1\n` +
     `❏ *${prefix}nidl nombre episodio SUB|DUB T2* — descarga de otra temporada\n\n` +
     'Ejemplo: */nidl Solo Leveling 5 DUB T2*. No escribas los corchetes de los argumentos opcionales.\n' +
-    'Responde al menú: *1* · *1 720p* · *1 lat* · *1 sub* · *1 dub* · *s2 5* · *s2* (ver episodios de T2).'
+    'Responde al menú: *1* · *1 720p* · *1 lat* · *1 cast* · *1 sub* · *1 dub* · *s2 5* · *s2* (ver episodios de T2).'
 }
 
-async function loadSeason(item, number) {
-  const response = await animeV1.getAnimeInfo(item.url)
+async function loadSeason(item, number, providerLib = veranimes) {
+  const response = await providerLib.getAnimeInfo(item.url)
   if (!response?.data) throw new Error(`No pude cargar ${item.title || 'la temporada'}.`)
   return { number, url: item.url, searchTitle: item.title, anime: response.data }
 }
 
+// Clave de serie para emparejar la misma obra entre proveedores: quita
+// temporada e idioma (Latino/Castellano son variantes, no temporadas).
+function stripLanguageTokens(value) {
+  return normalize(value || '')
+    .replace(/\b(latino|latina|castellano|castellana|cast|subtitulado|sub|espanol|español)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function seriesKey(title, slug = '') {
+  return stripLanguageTokens(baseSeries(title, slug))
+}
+
+function providerLibForUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    if (host.endsWith('latanime.org')) return latanime
+    if (host.endsWith('veranimes.net')) return veranimes
+  } catch (_) {}
+  return veranimes
+}
+
+// Temporadas DUB (LatAnime) de la misma obra, cargadas bajo demanda y
+// cacheadas en la sesión: el menú se arma con VerAnimes (SUB) y solo se
+// busca en LatAnime cuando el usuario pide lat/cast/dub.
+async function ensureDubSeasons(session, dubLang) {
+  session.dubSeasons = session.dubSeasons || {}
+  if (session.dubSeasons[dubLang]) return session.dubSeasons[dubLang]
+  const lang = dubLang === 'castellano' ? 'castellano' : 'latino'
+  terminalLog('búsqueda DUB en LatAnime', { query: clean(session.query), idioma: lang })
+  const result = await latanime.searchAnime(session.query)
+  const results = (result?.data?.results || []).filter(item => item?.title && item?.url)
+  const wanted = results.filter(item => {
+    const itemLang = String(item.language || languageFromText(item.title, item.slug) || '').toLowerCase()
+    return itemLang === lang
+  })
+  const keys = new Set([seriesKey(session.title), seriesKey(session.query), seriesKey(session.seasons[0]?.anime?.title || '')].filter(Boolean))
+  const seasonResults = wanted.filter(item => keys.has(seriesKey(item.title, item.slug)))
+  if (!seasonResults.length) throw new Error(`No encontré la versión ${lang === 'castellano' ? 'Castellano' : 'Latino'} de *${clean(session.title)}* en LatAnime.`)
+  seasonResults = [...new Map(seasonResults.map(item => [item.url, item])).values()]
+  seasonResults.sort((a, b) => seasonNumber(a) - seasonNumber(b))
+  const seasons = []
+  for (const item of seasonResults.slice(0, 5)) {
+    const number = seasonNumber(item)
+    try {
+      const season = await loadSeason(item, number, latanime)
+      seasons.push(season)
+      terminalLog('temporada DUB cargada', { temporada: number, episodios: seasonEpisodes(season).length, anime: clean(item.title) })
+    } catch (error) {
+      terminalLog('falló carga de temporada DUB', { temporada: number, anime: clean(item.title), error: error.message })
+      console.warn('[nidl dub season]', item.title, error.message)
+    }
+  }
+  const uniqueNumbers = new Set()
+  const uniqueSeasons = seasons.filter(item => {
+    if (uniqueNumbers.has(item.number)) return false
+    uniqueNumbers.add(item.number)
+    return true
+  })
+  if (!uniqueSeasons.length) throw new Error(`Encontré la versión ${lang === 'castellano' ? 'Castellano' : 'Latino'} en LatAnime, pero no pude cargar sus temporadas.`)
+  session.dubSeasons[dubLang] = uniqueSeasons
+  saveSession(session.key, session)
+  return uniqueSeasons
+}
+
+function languageFromText(title, slug = '') {
+  const text = `${title || ''} ${slug || ''}`.toLowerCase()
+  if (/\bcastellano\b/.test(text)) return 'castellano'
+  if (/\blatino\b/.test(text)) return 'latino'
+  return null
+}
+
+async function resolveDubEpisode(session, seasonNumberWanted, episodeNumber, dubLang) {
+  const seasons = await ensureDubSeasons(session, dubLang)
+  const season = seasons.find(item => item.number === Number(seasonNumberWanted))
+  if (!season) return null
+  const ep = findSeasonEpisodes(season, episodeNumber)
+  if (!ep) return null
+  return { season, episode: ep }
+}
+
 async function makeSession(m, query, requestedSeason = null) {
-  terminalLog('búsqueda iniciada', { query: clean(query), domain: DOMAIN })
-  const result = await animeV1.searchAnime(query, DOMAIN)
+  terminalLog('búsqueda iniciada', { query: clean(query), fuente: 'VerAnimes' })
+  const result = await veranimes.searchAnime(query)
   const results = (result?.data?.results || []).filter(item => item?.title && item?.url).slice(0, MAX_SEARCH_RESULTS)
   terminalLog('resultados recibidos', { query: clean(query), cantidad: results.length })
-  if (!results.length) throw new Error(`No encontré *${clean(query)}* en AnimeV1. Revisa el nombre o intenta con el título japonés/inglés.`)
+  if (!results.length) throw new Error(`No encontré *${clean(query)}* en VerAnimes. Revisa el nombre o intenta con el título japonés/inglés.`)
 
   const first = results[0]
   const base = baseSeries(first.title, first.slug)
@@ -260,7 +343,7 @@ async function makeSession(m, query, requestedSeason = null) {
       console.warn('[nidl season]', item.title, error.message)
     }
   }
-  if (!seasons.length) throw new Error('Encontré el anime, pero no pude cargar sus temporadas en AnimeV1.')
+  if (!seasons.length) throw new Error('Encontré el anime, pero no pude cargar sus temporadas en VerAnimes.')
 
   const uniqueSeasonNumbers = new Set()
   const uniqueSeasons = seasons.filter(item => {
@@ -276,7 +359,7 @@ async function makeSession(m, query, requestedSeason = null) {
     try {
       const broadQuery = query.trim().split(/\s+/)[0]
       terminalLog('búsqueda de resultados alternativos', { query: broadQuery })
-      const broadResponse = await animeV1.searchAnime(broadQuery, DOMAIN)
+      const broadResponse = await veranimes.searchAnime(broadQuery)
       const seen = new Set(groupUrls)
       otherResults = (broadResponse?.data?.results || [])
         .filter(item => item?.title && item?.url && !seen.has(item.url) && baseSeries(item.title, item.slug) !== base)
@@ -299,6 +382,7 @@ async function makeSession(m, query, requestedSeason = null) {
     query,
     title: animeTitle(query, chosen),
     seasons: uniqueSeasons,
+    dubSeasons: {},
     visibleSeason: chosen.number,
     otherResults,
     menuMessageId: null,
@@ -311,11 +395,37 @@ function findSeason(session, number) {
 }
 
 async function downloadSelection(m, conn, session, season, episode, option = null) {
-  const ep = findSeasonEpisodes(season, episode)
-  if (!ep) {
-    terminalLog('episodio no encontrado', { anime: session.title, temporada: season.number, episodio: episode })
-    await conn.sendMessage(m.chat, { text: `No encuentro el episodio *${episode}* en T${season.number}. Hay ${seasonEpisodes(season).length} episodios registrados.` }, { quoted: m })
-    return true
+  const selectedOption = parseOption(option)
+  let ep = null
+  let episodeUrl = null
+  let episodeSeason = season
+  if (selectedOption.variant === 'DUB') {
+    // DUB vive en LatAnime: se resuelve la misma temporada/episodio en la
+    // versión Latino (por defecto) o Castellano, bajo demanda.
+    let resolved = null
+    try {
+      resolved = await resolveDubEpisode(session, season.number, episode, selectedOption.dubLang)
+    } catch (error) {
+      terminalLog('versión DUB no encontrada', { anime: session.title, temporada: season.number, episodio: episode, error: error.message })
+      await conn.sendMessage(m.chat, { text: `❌ ${clean(error.message, 300)}` }, { quoted: m })
+      return true
+    }
+    if (!resolved) {
+      terminalLog('episodio DUB no encontrado', { anime: session.title, temporada: season.number, episodio: episode })
+      await conn.sendMessage(m.chat, { text: `No encuentro el episodio *${episode}* en T${season.number} (${selectedOption.dubLang === 'castellano' ? 'Castellano' : 'Latino'}).` }, { quoted: m })
+      return true
+    }
+    episodeSeason = resolved.season
+    ep = resolved.episode
+    episodeUrl = ep.url
+  } else {
+    ep = findSeasonEpisodes(season, episode)
+    if (!ep) {
+      terminalLog('episodio no encontrado', { anime: session.title, temporada: season.number, episodio: episode })
+      await conn.sendMessage(m.chat, { text: `No encuentro el episodio *${episode}* en T${season.number}. Hay ${seasonEpisodes(season).length} episodios registrados.` }, { quoted: m })
+      return true
+    }
+    episodeUrl = ep.url
   }
   const lockKey = session.key
   if (global.nidlDownloadLocks.has(lockKey)) {
@@ -326,8 +436,7 @@ async function downloadSelection(m, conn, session, season, episode, option = nul
   global.nidlDownloadLocks.add(lockKey)
   let file = null
   let statusKey = null
-  const selectedOption = parseOption(option)
-  const episodeName = formatEpisodeTitle(season, ep, seasonEpisodes(season).indexOf(ep))
+  const episodeName = formatEpisodeTitle(episodeSeason, ep, seasonEpisodes(episodeSeason).indexOf(ep))
   const title = `${session.title}-T${season.number}`
   terminalLog('descarga solicitada', {
     anime: session.title,
@@ -347,7 +456,7 @@ async function downloadSelection(m, conn, session, season, episode, option = nul
       text: `⏬ Preparando *${session.title} · T${season.number} Ep. ${episode}*${selectedOption.quality ? ` · ${selectedOption.quality}` : ''}…`,
     }, { quoted: m })
     statusKey = status?.key || null
-    file = await animeV1Downloader.downloadEpisodeFile(ep.url, {
+    file = await nidlDownloader.downloadEpisodeFile(episodeUrl, {
       title,
       episode,
       variant: selectedOption.variant,
@@ -362,7 +471,9 @@ async function downloadSelection(m, conn, session, season, episode, option = nul
       variante: file.variant,
     })
     await statusText(`📤 Subiendo *${episodeName}* a WhatsApp…`)
-    const audio = selectedOption.variant === 'DUB' ? 'Doblaje (según fuente)' : 'Japonés (SUB)'
+    const audio = selectedOption.variant === 'DUB'
+      ? (selectedOption.dubLang === 'castellano' ? 'Español Castellano 🇪🇸' : 'Español Latino 🇲🇽')
+      : 'Japonés (SUB)'
     const caption = `🎬 ${session.title} · T${season.number} Ep. ${episode}\n${episodeName}\nAudio: ${audio} · Subs: Español (según fuente)\nServidor: ${clean(file.server, 70)}`
     const isSmallVideo = file.extension === '.mp4' && file.fileSize <= 60 * 1024 * 1024
     const payload = isSmallVideo
@@ -392,7 +503,7 @@ async function downloadSelection(m, conn, session, season, episode, option = nul
     console.error('[nidl download]', error?.stack || error)
     let manualLinks = ''
     try {
-      const result = await animeV1.getEpisodeLinks(ep.url, false)
+      const result = await providerLibForUrl(episodeUrl).getEpisodeLinks(episodeUrl, false)
       const key = selectedOption.variant
       const links = [
         ...(result?.data?.downloadLinks?.[key] || []),
@@ -408,7 +519,7 @@ async function downloadSelection(m, conn, session, season, episode, option = nul
     else await conn.sendMessage(m.chat, { text: message }, { quoted: m })
   } finally {
     if (file?.filePath) {
-      await animeV1Downloader.cleanupDownloadFile(file.filePath)
+      await nidlDownloader.cleanupDownloadFile(file.filePath)
     }
     global.nidlDownloadLocks.delete(lockKey)
     terminalLog('proceso terminado', { anime: session.title, temporada: season.number, episodio: episode })
@@ -438,7 +549,7 @@ async function handleSelection(m, conn, session, input) {
   const otherMatch = text.match(/^([a-d])$/)
   if (otherMatch) return selectOtherResult(m, conn, session, otherMatch[1])
 
-  const seasonMatch = text.match(/^(?:s|t)(\d+)(?:\s+(\d+(?:\.\d+)?))?(?:\s+(720p|480p|1080p|lat|sub|dub))?$/i)
+  const seasonMatch = text.match(/^(?:s|t)(\d+)(?:\s+(\d+(?:\.\d+)?))?(?:\s+(720p|480p|1080p|lat|cast|sub|dub))?$/i)
   if (seasonMatch) {
     const season = findSeason(session, Number(seasonMatch[1]))
     if (!season) {
@@ -449,14 +560,14 @@ async function handleSelection(m, conn, session, input) {
     return sendMenu(conn, m, session, season.number)
   }
 
-  const episodeMatch = text.match(/^(\d+(?:\.\d+)?)(?:\s+(720p|480p|1080p|lat|sub|dub))?$/i)
+  const episodeMatch = text.match(/^(\d+(?:\.\d+)?)(?:\s+(720p|480p|1080p|lat|cast|sub|dub))?$/i)
   if (episodeMatch) {
     const season = findSeason(session, session.visibleSeason) || session.seasons[0]
     return downloadSelection(m, conn, session, season, Number(episodeMatch[1]), episodeMatch[2])
   }
 
   await conn.sendMessage(m.chat, {
-    text: 'No entendí la selección. Responde *1*, *1 720p*, *1 lat*, *1 sub*, *s2 5* para descargar, o *s2* para ver esa temporada.',
+    text: 'No entendí la selección. Responde *1*, *1 720p*, *1 lat*, *1 cast*, *1 sub*, *s2 5* para descargar, o *s2* para ver esa temporada.',
   }, { quoted: m })
   return true
 }
