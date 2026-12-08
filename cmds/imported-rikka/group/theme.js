@@ -1,8 +1,9 @@
 // Tema del grupo para todos — port de Aethero (Syllkom)
 // Fuente: plugins/group/theme.plugin.js, rama essentials
 // https://github.com/Syllkom/Aethero/tree/essentials
-// Cambia el tema y el fondo del chat del grupo para todos los miembros:
-// color sólido (hex o predefinido), imagen (respondida, adjunta o por URL)
+// Cambia el tema del grupo para todos los miembros: las burbujas con un
+// color predefinido (solo el esquema, el fondo queda intacto), el fondo
+// con un color sólido (hex), una imagen (respondida, adjunta o por URL)
 // o restablecer. Solo admins. El cambio se envía como mensaje de grupo
 // cifrado (mediatype 'chat_theme'), igual que lo hace WhatsApp.
 import crypto from 'node:crypto'
@@ -207,10 +208,10 @@ export const parseColor = (q) => {
 
 const HELP = (p) => [
   '╭○ *Tema del grupo*',
-  '╵ Cambia el tema y fondo del chat para todos.',
+  '╵ Cambia las burbujas o el fondo del chat para todos.',
   '╵',
-  `╵ ${p}tema #ff69b4  ›  color hex`,
-  `╵ ${p}tema rosa  ›  color predefinido`,
+  `╵ ${p}tema rosa  ›  burbujas de color (fondo intacto)`,
+  `╵ ${p}tema #ff69b4  ›  fondo de color sólido`,
   `╵ ${p}tema ‹foto›  ›  responde o envía una imagen`,
   `╵ ${p}tema ‹url›  ›  imagen desde un enlace`,
   `╵ ${p}tema reset  ›  restablecer`,
@@ -246,12 +247,18 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
       themePayload.clearTheme = true
       label = 'tema predeterminado'
     } else if (hex) {
-      // Color sólido como ARGB numérico opaco (0xAARRGGBB), igual que
-      // Aethero: es el formato que leen los clientes de WhatsApp.
-      const argb = (0xff000000 | parseInt(hex, 16)) >>> 0
-      themePayload.solidColor = { backgroundLightArgb: argb, backgroundDarkArgb: argb, isDoodleEnabled: true }
-      if (preset?.scheme) themePayload.colorSchemeId = preset.scheme
-      label = preset ? `${key} (#${hex.toUpperCase()})` : `#${hex.toUpperCase()}`
+      if (preset?.scheme) {
+        // Solo las burbujas (esquema de color): el fondo queda como está,
+        // sin pisar la imagen que ya tenga puesto el grupo.
+        themePayload.colorSchemeId = preset.scheme
+        label = `${key} (solo burbujas)`
+      } else {
+        // Hex sin predefinido: no hay esquema para un color arbitrario,
+        // solo se puede poner el fondo sólido.
+        const argb = (0xff000000 | parseInt(hex, 16)) >>> 0
+        themePayload.solidColor = { backgroundLightArgb: argb, backgroundDarkArgb: argb, isDoodleEnabled: true }
+        label = `#${hex.toUpperCase()}`
+      }
     } else if (source || urlMatch) {
       let raw
       if (source) {
