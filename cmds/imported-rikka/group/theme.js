@@ -14,7 +14,7 @@ import axios from 'axios'
 import { Jimp } from 'jimp'
 import { fileTypeFromBuffer } from 'file-type'
 import pb from 'protobufjs/minimal.js'
-import { proto, writeRandomPadMax16, generateMessageIDV2 } from 'baileys'
+import { writeRandomPadMax16, generateMessageIDV2 } from 'baileys'
 
 const Writer = pb.Writer || pb.default?.Writer
 
@@ -161,26 +161,25 @@ const uploadWallpaper = async (conn, imgBuf) => {
   }
 }
 
-export const encodeChatThemePayload = (themeObj) => {
-  const ChatThemeSetting = proto?.Message?.ChatThemeSetting
-  if (ChatThemeSetting?.encode) {
-    return ChatThemeSetting.encode(ChatThemeSetting.create(themeObj)).finish()
-  }
-  return encodeChatThemePayloadManual(themeObj)
-}
+// El proto del fork bails define el color sólido como cadenas
+// (colorLight/colorDark), pero los clientes de WhatsApp lo leen como
+// fixed32 (backgroundLightArgb/backgroundDarkArgb), como en Aethero y
+// en el proto oficial de Baileys. Con cadenas el mensaje se envía sin
+// error pero el cliente lo ignora y el color no cambia. Por eso el
+// payload SIEMPRE se codifica a mano con fixed32: el encode del proto
+// del fork, además, descartaría estos campos.
+export const encodeChatThemePayload = (themeObj) => encodeChatThemePayloadManual(themeObj)
 
-// Respaldo manual (mismo esquema que el proto del fork): el color sólido
-// actual usa cadenas ARGB con '#', no fixed32.
 export const encodeChatThemePayloadManual = (themeObj) => {
   const w = Writer.create().uint32(8).int64(themeObj.settingTimestampMs || Date.now())
   if (themeObj.clearTheme) w.uint32(16).bool(true)
   if (themeObj.colorSchemeId) w.uint32(26).string(themeObj.colorSchemeId)
 
   if (themeObj.solidColor) {
-    const { colorLight, colorDark, isDoodleEnabled = true } = themeObj.solidColor
+    const { backgroundLightArgb, backgroundDarkArgb, isDoodleEnabled = true } = themeObj.solidColor
     w.uint32(90).fork()
-      .uint32(10).string(colorLight)
-      .uint32(18).string(colorDark)
+      .uint32(13).fixed32(backgroundLightArgb)
+      .uint32(21).fixed32(backgroundDarkArgb)
       .uint32(24).bool(isDoodleEnabled)
       .ldelim()
   } else if (themeObj.customImage) {
@@ -247,9 +246,10 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
       themePayload.clearTheme = true
       label = 'tema predeterminado'
     } else if (hex) {
-      // El proto actual usa cadenas ARGB con '#': #FF + RRGGBB (opaco).
-      const color = `#FF${hex.toUpperCase()}`
-      themePayload.solidColor = { colorLight: color, colorDark: color, isDoodleEnabled: true }
+      // Color sólido como ARGB numérico opaco (0xAARRGGBB), igual que
+      // Aethero: es el formato que leen los clientes de WhatsApp.
+      const argb = (0xff000000 | parseInt(hex, 16)) >>> 0
+      themePayload.solidColor = { backgroundLightArgb: argb, backgroundDarkArgb: argb, isDoodleEnabled: true }
       if (preset?.scheme) themePayload.colorSchemeId = preset.scheme
       label = preset ? `${key} (#${hex.toUpperCase()})` : `#${hex.toUpperCase()}`
     } else if (source || urlMatch) {
