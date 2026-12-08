@@ -1322,17 +1322,44 @@ async function enrichWithSeriesTitles(episodes) {
   await Promise.all(workers)
 }
 
+// Un error HTTP reintentable (Cloudflare 403, 429, 5xx...) o de red en el
+// browse de www permite caer a beta-api. Igual que Rem (browsePage).
+const BROWSE_RETRYABLE_HTTP = /CR API HTTP (?:400|403|404|405|429|5\d\d)/
+function isBrowseRetryable(err) {
+  const msg = err?.message || ''
+  if (BROWSE_RETRYABLE_HTTP.test(msg)) return true
+  if (/sin data\/items/.test(msg)) return true
+  return /red\/timeout|network|econn|etimedout|socket hang up|fetch failed/i.test(msg)
+}
+
 async function fetchBrowsePage(locale, pageIndex, pageSize = 100) {
-  const json = await crFetch('/content/v2/discover/browse', {
-    count: String(pageSize),
+  const baseParams = {
     start: String(pageIndex * pageSize),
     sort_by: 'newly_added',
     type: 'episode',
     locale,
-  }, CR_BETA, BROWSE_TIMEOUT_MS)
-  const data = Array.isArray(json?.data) ? json.data : Array.isArray(json?.items) ? json.items : null
-  if (!data) throw new Error(`Página ${pageIndex + 1} de browse (${locale}) sin data/items.`)
-  return data
+  }
+  // www primero (como Rem): su browse incluye episodios que beta-api no
+  // devuelve (p. ej. Gensou Suikoden T1 Ep 10, GE00393484JAJP, visto en el
+  // `crlist de Rem y ausente en beta-api). Si www falla, caer a beta-api.
+  for (const base of [CR_BASE, CR_BETA]) {
+    const params = base === CR_BASE
+      ? { ...baseParams, n: String(pageSize) }
+      : { ...baseParams, count: String(pageSize) }
+    try {
+      const json = await crFetch('/content/v2/discover/browse', params, base, BROWSE_TIMEOUT_MS)
+      const data = Array.isArray(json?.data) ? json.data : Array.isArray(json?.items) ? json.items : null
+      if (!data) throw new Error(`Página ${pageIndex + 1} de browse (${locale}) sin data/items.`)
+      return data
+    } catch (err) {
+      if (base === CR_BASE && isBrowseRetryable(err)) {
+        console.warn(`[CR-Notify] Browse www (${locale}) falló, probando beta-api: ${err.message}`)
+        continue
+      }
+      throw err
+    }
+  }
+  throw new Error(`Página ${pageIndex + 1} de browse (${locale}) sin data/items.`)
 }
 
 /**
