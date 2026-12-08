@@ -23,16 +23,21 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const COOLDOWN_MS = 8000
 const cooldowns = (global.__themeCooldowns ||= new Map())
 
+// Esquemas REALES de WhatsApp (los de Aethero para morado/negro/rojo/
+// amarillo/naranja/blanco no existen y el cliente los ignoraba: por eso
+// las burbujas no cambiaban). Lista verificada contra los IDs oficiales
+// (Default-Blue, Emerald, Pink, Red, Royal-Blue, Tyrian-Purple,
+// WhatsApp-Green y el resto de la paleta, con variantes @Tonal/@Minimal).
 export const COLOR_PRESETS = {
   rosa: { hex: 'ff69b4', scheme: 'Pink@Tonal' },
   azul: { hex: '1e90ff', scheme: 'Royal-Blue@Tonal' },
-  morado: { hex: '9b59b6', scheme: 'Amethyst@Tonal' },
-  negro: { hex: '121212', scheme: 'Dark@Tonal' },
+  morado: { hex: '9b59b6', scheme: 'Tyrian-Purple@Tonal' },
+  negro: { hex: '121212', scheme: 'Default-Mono@Tonal' },
   verde: { hex: '2ecc71', scheme: 'Emerald@Tonal' },
-  rojo: { hex: 'e74c3c', scheme: 'Crimson@Tonal' },
-  amarillo: { hex: 'f1c40f', scheme: 'Amber@Tonal' },
-  naranja: { hex: 'e67e22', scheme: 'Amber@Tonal' },
-  blanco: { hex: 'f5f6fa', scheme: 'Light@Tonal' },
+  rojo: { hex: 'e74c3c', scheme: 'Red@Tonal' },
+  amarillo: { hex: 'f1c40f', scheme: 'Lemon@Tonal' },
+  naranja: { hex: 'e67e22', scheme: 'Sunrise-Orange@Tonal' },
+  blanco: { hex: 'f5f6fa', scheme: 'Cream@Tonal' },
 }
 const PRESET_ALIASES = {
   pink: 'rosa', blue: 'azul', purple: 'morado', black: 'negro', green: 'verde',
