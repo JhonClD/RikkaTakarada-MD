@@ -271,6 +271,21 @@ function sanitizeFileNamePart(text) {
     .trim()
 }
 
+// Límite de 255 bytes por nombre en el sistema de archivos: recorta por bytes
+// (no por caracteres, porque emoji/CJK ocupan varios bytes) sin partir un carácter.
+const MAX_AUTO_DL_NAME_BYTES = 240
+function truncateFileNameBytes(text, maxBytes) {
+  let out = ''
+  let bytes = 0
+  for (const ch of String(text || '')) {
+    const len = Buffer.byteLength(ch)
+    if (bytes + len > maxBytes) break
+    out += ch
+    bytes += len
+  }
+  return out.trimEnd()
+}
+
 const ROMAN_RE = /^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/
 const ROMAN_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
 function romanToInt(roman) {
@@ -365,7 +380,16 @@ function buildAutoDlFileName(ep, ext = '.mp4', quality = '720p') {
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
-  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+  let name = `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+  if (Buffer.byteLength(name) > MAX_AUTO_DL_NAME_BYTES) {
+    const fixedBytes = Buffer.byteLength(name) - Buffer.byteLength(romaji)
+    let short = truncateFileNameBytes(romaji, Math.max(0, MAX_AUTO_DL_NAME_BYTES - fixedBytes))
+    const cut = short.lastIndexOf(' ')
+    if (cut > 20) short = short.slice(0, cut)
+    name = `${num}${seasonPart} ${audio.flag} ${short} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+    console.warn(`[Crunchy-automatic] Nombre recortado por largo (${Buffer.byteLength(name)} bytes): ${name}`)
+  }
+  return name
 }
 
 function kickAutoDlWorker(delayMs = 500) {
@@ -694,7 +718,7 @@ async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress
       renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
       n++
     }
-    try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+    try { renameSync(filePath, renamedPath) } catch (err) { console.warn(`[Crunchy-automatic] No se pudo renombrar a ${renamedPath}: ${err?.message || err}`); renamedPath = filePath }
   }
   return renamedPath
 }
@@ -724,7 +748,7 @@ async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
       renamedPath = join(dirname(produced), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
       n++
     }
-    try { renameSync(produced, renamedPath) } catch { renamedPath = produced }
+    try { renameSync(produced, renamedPath) } catch (err) { console.warn(`[Crunchy-automatic] No se pudo renombrar a ${renamedPath}: ${err?.message || err}`); renamedPath = produced }
   }
   return renamedPath
 }
