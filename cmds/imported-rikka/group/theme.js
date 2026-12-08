@@ -254,9 +254,10 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
     } else if (hex) {
       if (preset?.scheme) {
         // Solo las burbujas (esquema de color): el fondo queda como está,
-        // sin pisar la imagen que ya tenga puesto el grupo.
+        // sin pisar la imagen que ya tenga puesto el grupo. La respuesta
+        // muestra el nombre de la paleta (p. ej. Red@Tonal).
         themePayload.colorSchemeId = preset.scheme
-        label = `${key} (solo burbujas)`
+        label = `${key} (${preset.scheme})`
       } else {
         // Hex sin predefinido: no hay esquema para un color arbitrario,
         // solo se puede poner el fondo sólido.
