@@ -47,9 +47,11 @@ function envNum(name, def, min = 0) {
   return Number.isFinite(n) && n >= min ? n : def
 }
 
-const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 500, 0)
-const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 300, 0)
+const SEND_JID_DELAY_MS = envNum('CR_SEND_JID_DELAY_MS', 0, 0)
+const SEND_DELAY_MS     = envNum('CR_SEND_DELAY_MS', 0, 0)
 const BROWSE_TIMEOUT_MS = envNum('CR_BROWSE_TIMEOUT_MS', 20000, 1000)
+const TITLE_PACE_MS     = envNum('CR_TITLE_PACE_MS', 150, 0)
+const MAL_PACE_MS       = envNum('CR_MAL_PACE_MS', 250, 0)
 
 let DEVICE_ID = (() => {
   if (IS_TEST_CONTEXT) return randomUUID()
@@ -1091,17 +1093,17 @@ function seasonFromRoman(s) {
   const n = romanToInt(m[1])
   return n !== null && n > 1 ? n : null
 }
-// Espaciado entre inicios de consultas de títulos (350 ms), serializado con
-// una cadena de promesas para que varios trabajadores concurrentes no
-// arranquen a la vez. Kitsu no publica un límite (uso justo); 350 ms es
-// conservador para ambas fuentes.
+// Espaciado entre inicios de consultas de títulos (150 ms por defecto,
+// ajustable con CR_TITLE_PACE_MS), serializado con una cadena de promesas
+// para que varios trabajadores concurrentes no arranquen a la vez. Kitsu no
+// publica un límite explícito (uso justo); 150 ms sigue siendo conservador.
 let _titlePace = Promise.resolve()
 async function paceTitleCall() {
   const prev = _titlePace
   let release
   _titlePace = new Promise(r => { release = r })
   await prev
-  const wait = 350 - (Date.now() - _titleLastCall)
+  const wait = TITLE_PACE_MS - (Date.now() - _titleLastCall)
   if (wait > 0) await delay(wait)
   _titleLastCall = Date.now()
   release()
@@ -1162,8 +1164,8 @@ function getMalClientId() {
   catch { _malClientId = null }
   return _malClientId
 }
-// MAL sugiere no pasar de ~1 petición/s: su propio espaciado (1000 ms),
-// aparte del de AniList/Kitsu (350 ms).
+// MAL sugiere no pasar de ~1 petición/s: su propio espaciado (250 ms por
+// defecto, ajustable con CR_MAL_PACE_MS), aparte del de AniList/Kitsu.
 let _malPace = Promise.resolve()
 let _malLastCall = 0
 async function paceMalCall() {
@@ -1171,7 +1173,7 @@ async function paceMalCall() {
   let release
   _malPace = new Promise(r => { release = r })
   await prev
-  const wait = 1000 - (Date.now() - _malLastCall)
+  const wait = MAL_PACE_MS - (Date.now() - _malLastCall)
   if (wait > 0) await delay(wait)
   _malLastCall = Date.now()
   release()
@@ -1675,8 +1677,16 @@ function commitNotificationState(notification) {
 async function getLatestEpisodes(limit = 10) {
   const episodes = await fetchBrowseEpisodes()
   const sliced = episodes.slice(0, limit)
-  await enrichWithSeriesTitles(sliced)
+  // El título ya viene del browse; el enriquecimiento MAL es opcional y en
+  // serie (no bloquea el envío con 10 títulos si CR_MAL_NOTIFY=0).
+  if (cfgNotifyEnrich()) await enrichWithSeriesTitles(sliced)
   return sliced
+}
+
+function cfgNotifyEnrich() {
+  const raw = process.env.CR_MAL_NOTIFY
+  if (raw === undefined || raw === '') return true
+  return !/^(0|false|off|no)$/i.test(String(raw).trim())
 }
 
 const ES_ERROR_CONEXION_CR = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
