@@ -30,7 +30,7 @@ const GOOGLE_DRIVE_PUBLIC_FOLDERS = String(process.env.GOOGLE_DRIVE_PUBLIC_FOLDE
   .split(',')
   .map(value => value.trim())
   .filter(Boolean)
-const CENTRAL_CHAT_ID         = process.env.TIO_CENTRAL_CHAT_ID || '120363410712581446@g.us'
+const CENTRAL_CHAT_ID         = process.env.TIO_CENTRAL_CHAT_ID || '120363415141186137@g.us'
 const ERROR_OWNER_JID         = process.env.TIO_ERROR_OWNER_JID || '51925092348@s.whatsapp.net'
 const httpCache = new Map()
 
