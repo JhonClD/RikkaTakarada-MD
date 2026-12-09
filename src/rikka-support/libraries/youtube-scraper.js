@@ -4,6 +4,7 @@ import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import os             from 'os';
 import path           from 'path';
+import { fileURLToPath } from 'url';
 import { loadEnv } from '../funcion/env.js';
 
 const execPromise    = promisify(exec);
@@ -162,10 +163,15 @@ const ffmpegVideo = async (rawFile, outFile) => {
 
 const YTDLP_BIN = process.env.YTDLP_BIN || 'yt-dlp';
 
-const providerYtDlp = async (ytUrl, type, quality) => {
-    const stamp = `${process.pid}_${Date.now()}`;
-    const base = path.join(TMP_DIR, `ytdlp_${stamp}`);
-    const output = `${base}.%(ext)s`;
+// Cookies de YouTube (sesión del usuario) para que yt-dlp no lo bloquee
+// YouTube con "Sign in to confirm you're not a bot". Solo en el host, en
+// tmp/youtube-cookies.txt (igual que el Client ID de MAL y la clave de
+// Firecrawl): NUNCA se sube al repo. Sin el archivo, yt-dlp corre igual
+// que antes, sin --cookies. Se puede sobreescribir con YTDLP_COOKIES.
+export const YTDLP_COOKIES_FILE = process.env.YTDLP_COOKIES
+  || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tmp', 'youtube-cookies.txt');
+
+export const buildYtDlpArgs = (ytUrl, type, quality, output) => {
     const args = [
         '--no-playlist',
         '--no-part',
@@ -177,7 +183,10 @@ const providerYtDlp = async (ytUrl, type, quality) => {
         '--extractor-args', 'youtube:player_client=android_vr,web_embedded',
         '--output', output,
     ];
-
+    if (fs.existsSync(YTDLP_COOKIES_FILE)) {
+        args.push('--cookies', YTDLP_COOKIES_FILE);
+        console.log('[yt-dlp] usando cookies de YouTube');
+    }
     if (type === 'audio') {
         args.push('-x', '--audio-format', 'mp3', '--audio-quality', '192K',
             '-f', 'bestaudio/best');
@@ -187,6 +196,14 @@ const providerYtDlp = async (ytUrl, type, quality) => {
             '--merge-output-format', 'mp4');
     }
     args.push('--', ytUrl);
+    return args;
+};
+
+const providerYtDlp = async (ytUrl, type, quality) => {
+    const stamp = `${process.pid}_${Date.now()}`;
+    const base = path.join(TMP_DIR, `ytdlp_${stamp}`);
+    const output = `${base}.%(ext)s`;
+    const args = buildYtDlpArgs(ytUrl, type, quality, output);
 
     console.log(`[yt-dlp] iniciando ${type} (${quality || '192K'})`);
     try {

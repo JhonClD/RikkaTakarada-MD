@@ -1,9 +1,9 @@
-// plugins/tioanime-notify.js — v4.0 centralizado
+// plugins/tioanime-notify.js — v4.1 central dinámico (el primer grupo activado es el central)
 //
 // Notificador automático de nuevos episodios — TioAnime (SUB) + LatAnime (LAT/ESP)
 
 import axios        from 'axios'
-import { generateWAMessageFromContent, getDevice } from 'baileys';
+import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys';
 import * as cheerio from 'cheerio'
 import fs           from 'fs'
 import path         from 'path'
@@ -30,7 +30,17 @@ const GOOGLE_DRIVE_PUBLIC_FOLDERS = String(process.env.GOOGLE_DRIVE_PUBLIC_FOLDE
   .split(',')
   .map(value => value.trim())
   .filter(Boolean)
-const CENTRAL_CHAT_ID         = process.env.TIO_CENTRAL_CHAT_ID || '120363410712581446@g.us'
+// Central dinámico, como Crunchy-automatic (central = targets[0]): el primer
+// grupo activado con tiostart es el central y sube primero; los demás grupos
+// reciben ese mismo mensaje reenviado. El orden de las claves del estado es
+// el orden de activación (detener un grupo lo borra del estado; al
+// reactivarlo queda al final). TIO_CENTRAL_CHAT_ID solo sirve para forzarlo
+// a mano cuando hace falta.
+function getCentralChatId(state = loadState()) {
+  if (process.env.TIO_CENTRAL_CHAT_ID) return process.env.TIO_CENTRAL_CHAT_ID
+  const configured = Object.keys(state).filter(chatId => chatId !== '__config' && chatId.endsWith('@g.us'))
+  return configured[0] || null
+}
 const ERROR_OWNER_JID         = process.env.TIO_ERROR_OWNER_JID || '51925092348@s.whatsapp.net'
 const httpCache = new Map()
 
@@ -132,7 +142,7 @@ function socketVivo() {
   return null
 }
 
-const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|upload timeout|media upload failed|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
 // 4 intentos en ~100 s: cubre la caída, el ciclo del watchdog de salud
 // (60 s) y la reconexión. Cada intento resuelve el socket vivo de nuevo.
 const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
@@ -153,6 +163,37 @@ async function enviarConReintento(chatId, contenido, opts) {
       return await live.sendMessage(chatId, contenido, opts)
     } catch (e) {
       ultimoError = e instanceof Error ? e : new Error(String(e))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
+// Reenvía el mensaje ya publicado en el grupo central. Se usa relayMessage
+// manual porque copyNForward del fork falla al preparar medios; no se vuelve
+// a subir el archivo como respaldo.
+async function reenviarConReintento(chatId, mensajeCentral) {
+  if (!mensajeCentral) throw new Error('No hay mensaje central para reenviar')
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    if (typeof live.relayMessage !== 'function') {
+      throw new Error('relayMessage no está disponible; no se subirá el archivo directamente al grupo receptor')
+    }
+    try {
+      const forwarded = generateForwardMessageContent(mensajeCentral, false)
+      const userJid = live.user?.jid || live.user?.id
+      if (!userJid) throw new Error('No se pudo resolver el JID del bot para reenviar el mensaje')
+      const waMsg = generateWAMessageFromContent(chatId, forwarded, { userJid })
+      await live.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id })
+      return waMsg
+    } catch (error) {
+      ultimoError = error instanceof Error ? error : new Error(String(error))
       if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
     }
   }
@@ -241,16 +282,21 @@ function setGlobalIntervalSec(intervalSec) {
 function getRecipientChatIds(extra = []) {
   const state = loadState()
   const configured = Object.keys(state).filter(chatId => chatId !== '__config' && chatId.endsWith('@g.us'))
-  return [...new Set([CENTRAL_CHAT_ID, ...configured, ...extra].filter(Boolean))]
+  // El central es el primer grupo activado y ya va primero por orden de
+  // claves; si se forzó por TIO_CENTRAL_CHAT_ID, va primero explícito.
+  const central = getCentralChatId(state)
+  return [...new Set([central, ...configured, ...extra].filter(Boolean))]
 }
 
 async function avisarNuevosEpisodiosAlCentral(nuevos, conn) {
   if (!Array.isArray(nuevos) || !nuevos.length) return
+  const centralChatId = getCentralChatId()
+  if (!centralChatId) return
   const resumen = nuevos
     .map((ep, index) => `${index + 1}. *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}${ep.fuente === 'latanime' ? ' [LatAnime]' : ' [TioAnime]'}`)
     .join('\n')
   try {
-    await enviarConReintento(CENTRAL_CHAT_ID, {
+    await enviarConReintento(centralChatId, {
       text: `📋 *${nuevos.length} episodios nuevos detectados*\n\n${resumen}\n\n⏳ _Se descargarán una sola vez desde el grupo central..._`,
     })
   } catch (error) {
@@ -503,7 +549,7 @@ async function describeRecipientGroups(conn, currentChatId = null) {
         subject = metadata?.subject || ''
       } catch (_) {}
     }
-    const isCentral = jid === CENTRAL_CHAT_ID
+    const isCentral = jid === getCentralChatId()
     const entry = global.tioActiveChats.get(jid) || state[jid] || null
     const sentCount = Number(entry?.sentCount) || 0
     const metaParts = []
@@ -1390,11 +1436,18 @@ function getSupportedServers(servers, fuente) {
 
 async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
   const { titulo, epNum, epUrl, imgUrl, slug = '', fuente = 'tioanime', idioma = 'latino' } = ep
-  const recipients = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))]
+  let recipients = [...new Set((Array.isArray(chatIds) ? chatIds : [chatIds]).filter(Boolean))]
+  const centralChatId = getCentralChatId()
+  // En una distribución a varios grupos, el central siempre publica primero.
+  if (centralChatId && recipients.length > 1 && !recipients.includes(centralChatId)) recipients.unshift(centralChatId)
+  if (centralChatId && recipients.includes(centralChatId)) {
+    recipients = [centralChatId, ...recipients.filter(chatId => chatId !== centralChatId)]
+  }
   if (!recipients.length) throw new Error('No hay grupos receptores configurados')
   // Reintento de la cola tras un fallo de conexión: no reenviar lo que ya
   // llegó (evita duplicados) y enviar solo lo que falta.
   const yaEnviado = opts.alreadySent || {}
+  const centralMessages = opts.centralMessages || {}
   const originalYa = new Set(yaEnviado.original || [])
   const enviado360Ya = new Set(yaEnviado['360'] || [])
   const fileName = buildFileName(titulo, epNum, fuente, idioma, slug)
@@ -1408,7 +1461,8 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
 
   try {
     let coverBuffer = null
-    let centralCoverSent = false
+    let centralCoverMessage = centralMessages.cover || null
+    let centralCoverSent = Boolean(centralCoverMessage)
 
     console.log(`[tioanime-notify] 🔎 Buscando servidores para "${titulo}" ep ${epNum}...`)
     const discovered = fuente === 'latanime' ? await scrapeServidoresLatAnime(epUrl) : await scrapeServidores(epUrl)
@@ -1416,7 +1470,7 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
     if (!srvs.length) {
       console.log(`[tioanime-notify] 📭 Sin servidores compatibles para "${titulo}" ep ${epNum}; se avisará únicamente al grupo central.`)
       try {
-        await enviarConReintento(CENTRAL_CHAT_ID, {
+        await enviarConReintento(centralChatId, {
           text: [
             '⚠️ *Episodio detectado sin servidor disponible*',
             '',
@@ -1448,12 +1502,13 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
           coverBuffer = Buffer.from(imgRes.data)
         }
       }
-      if (coverBuffer && recipients.includes(CENTRAL_CHAT_ID)) {
+      if (coverBuffer && recipients.includes(centralChatId) && !centralCoverMessage) {
         try {
-          await enviarConReintento(CENTRAL_CHAT_ID, {
+          centralCoverMessage = await enviarConReintento(centralChatId, {
             image: coverBuffer,
             hd: true,
           })
+          centralMessages.cover = centralCoverMessage
           centralCoverSent = true
         } catch (error) {
           console.error(`[tioanime-notify] No se pudo enviar la portada inicial al grupo central: ${error.message}`)
@@ -1524,31 +1579,60 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
       }
 
       // Envío por destinatario: un grupo que falle no cancela a los demás ni
-      // fuerza un reenvío completo (evita duplicados). Stream nuevo por envío:
-      // la ruta se entrega como { url } para que Baileys abra un stream nuevo.
+      // fuerza un reenvío completo (evita duplicados). El central sube cada
+      // archivo una vez; los demás grupos reciben ese mismo mensaje reenviado.
       const enviadosOriginal = []
+      const fallidosOriginal = []
+      let centralVideoMessage = centralMessages.original || null
       for (const chatId of recipients) {
         try {
           if (originalYa.has(chatId)) { enviadosOriginal.push(chatId); continue }
-          if (coverBuffer && !(chatId === CENTRAL_CHAT_ID && centralCoverSent)) {
+          if (coverBuffer && !(chatId === centralChatId && centralCoverSent)) {
             try {
-              await enviarConReintento(chatId, { image: coverBuffer, hd: true })
+              if (chatId === centralChatId) {
+                centralCoverMessage = await enviarConReintento(chatId, { image: coverBuffer, hd: true })
+                centralCoverSent = true
+              } else if (centralCoverMessage) {
+                await reenviarConReintento(chatId, centralCoverMessage)
+              } else if (recipients.length === 1) {
+                // Prueba manual dirigida a un solo grupo: no hay distribución
+                // intergrupal, así que se conserva el envío local.
+                await enviarConReintento(chatId, { image: coverBuffer, hd: true })
+              }
             } catch (coverError) {
               console.error(`[tioanime-notify] No se pudo enviar la portada a ${chatId}: ${coverError.message}`)
             }
           }
-          await enviarConReintento(chatId, {
+          const videoPayload = {
             document   : { url: videoPath },
             fileLength : videoSize,
             fileName,
             mimetype   : 'video/mp4',
             jpegThumbnail,
-          })
+          }
+          if (chatId === centralChatId || recipients.length === 1) {
+            const sentMessage = await enviarConReintento(chatId, videoPayload)
+            if (chatId === centralChatId) {
+              centralVideoMessage = sentMessage
+              centralMessages.original = sentMessage
+            }
+          } else {
+            await reenviarConReintento(chatId, centralVideoMessage)
+          }
           enviadosOriginal.push(chatId)
         } catch (sendError) {
+          fallidosOriginal.push({ chatId, error: sendError })
           console.error(`[tioanime-notify] No se pudo enviar el original a ${chatId}: ${sendError.message}`)
           void reportTioError(conn, `Envío del original a ${chatId} — ${titulo} ep. ${epNum}`, sendError)
         }
+      }
+      if (fallidosOriginal.length > 0) {
+        const connectionFailure = fallidosOriginal.find(item => ES_ERROR_CONEXION.test(item.error?.message || ''))
+        const failure = connectionFailure?.error || new Error(
+          `No se pudo reenviar el original a ${fallidosOriginal.length} grupo(s)`,
+        )
+        failure.tioAlreadySent = { original: [...enviadosOriginal], '360': [...enviado360Ya] }
+        throw failure
       }
       if (enviadosOriginal.length === 0) {
         throw new Error('No se pudo enviar el video original a ningún destinatario')
@@ -1558,18 +1642,28 @@ async function enviarEpisodio(chatIds, ep, conn, opts = {}) {
 
       const fallidos360 = []
       const enviados360 = []
+      let central360Message = centralMessages['360'] || null
       // Solo a los grupos que recibieron el original: sin original, el 360p
       // solo no sirve y el reintento entregaría todo junto.
       for (const chatId of enviadosOriginal) {
         if (enviado360Ya.has(chatId)) continue
         try {
-          await enviarConReintento(chatId, {
+          const video360Payload = {
             document   : { url: video360Path },
             fileLength : video360Size,
             fileName   : fileName360,
             mimetype   : 'video/mp4',
             jpegThumbnail: jpegThumbnail360,
-          })
+          }
+          if (chatId === centralChatId || recipients.length === 1) {
+            const sentMessage = await enviarConReintento(chatId, video360Payload)
+            if (chatId === centralChatId) {
+              central360Message = sentMessage
+              centralMessages['360'] = sentMessage
+            }
+          } else {
+            await reenviarConReintento(chatId, central360Message)
+          }
           enviados360.push(chatId)
         } catch (sendError) {
           fallidos360.push(chatId)
@@ -1705,7 +1799,11 @@ async function procesarCola() {
           manual,
         }
         try {
-          const enviado = await enviarEpisodio(recipients, ep, connActivo, { alreadySent: item.alreadySent })
+          item.centralMessages ||= {}
+          const enviado = await enviarEpisodio(recipients, ep, connActivo, {
+            alreadySent: item.alreadySent,
+            centralMessages: item.centralMessages,
+          })
           if (!enviado) {
             // Sin servidores compatibles: no reenviar en cada sondeo durante 6 h.
             quitarItemActual()
@@ -1724,9 +1822,12 @@ async function procesarCola() {
           }
           if (!manual) {
             const seen = loadSeen()
-            if (!seen[CENTRAL_CHAT_ID]) seen[CENTRAL_CHAT_ID] = []
-            if (!seen[CENTRAL_CHAT_ID].includes(ep.id)) seen[CENTRAL_CHAT_ID].push(ep.id)
-            if (seen[CENTRAL_CHAT_ID].length > 500) seen[CENTRAL_CHAT_ID] = seen[CENTRAL_CHAT_ID].slice(-500)
+            // La base de vistos vive bajo el central actual; si no hay central
+            // (todos parados a mitad de cola), cae al chat del ítem.
+            const seenKey = getCentralChatId() || item.chatId
+            if (!seen[seenKey]) seen[seenKey] = []
+            if (!seen[seenKey].includes(ep.id)) seen[seenKey].push(ep.id)
+            if (seen[seenKey].length > 500) seen[seenKey] = seen[seenKey].slice(-500)
             saveSeen(seen)
             global.tioFailedEpisodes.delete(ep.id)
           }
@@ -1744,7 +1845,10 @@ async function procesarCola() {
           // Lo que ya llegó (original/360p por grupo) se guarda en el ítem
           // para que el reintento no lo reenvíe.
           if (err.tioAlreadySent) item.alreadySent = err.tioAlreadySent
-          const esConexion = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required/i.test(err.message)
+          // Misma clasificación que enviarConReintento/reportTioError: un
+          // "Upload timeout" de Baileys es un fallo transitorio de subida,
+          // no un fallo definitivo (antes caía en el else de 6 h).
+          const esConexion = ES_ERROR_CONEXION.test(err.message)
           if (esConexion && intentos < MAX_REINTENTOS) {
             await new Promise(r => setTimeout(r, ESPERA_REINTENTO * intentos))
           } else if (esConexion) {
@@ -1789,9 +1893,11 @@ async function procesarCola() {
 }
 
 async function checkNuevosEpisodios(_chatId, conn) {
+  const centralChatId = getCentralChatId()
+  if (!centralChatId) return
   const recipients = getRecipientChatIds()
-  if (global.tioCheckingChats.has(CENTRAL_CHAT_ID)) return
-  global.tioCheckingChats.add(CENTRAL_CHAT_ID)
+  if (global.tioCheckingChats.has(centralChatId)) return
+  global.tioCheckingChats.add(centralChatId)
   let lista = []
   let consultasCompletas = true
   try {
@@ -1824,18 +1930,18 @@ async function checkNuevosEpisodios(_chatId, conn) {
     if (!lista.length) return
 
     const seen = loadSeen()
-    if (!seen[CENTRAL_CHAT_ID]) {
+    if (!seen[centralChatId]) {
       if (!consultasCompletas) return
-      seen[CENTRAL_CHAT_ID] = lista.map(ep => ep.id).slice(-500)
+      seen[centralChatId] = lista.map(ep => ep.id).slice(-500)
       saveSeen(seen)
       return
     }
     const nuevos = lista.filter(e => {
       const idAnterior = e.fuente === 'latanime' ? e.id.replace(/-(?:castellano|latino)$/, '') : e.id
-      return !seen[CENTRAL_CHAT_ID].includes(e.id)
-        && !seen[CENTRAL_CHAT_ID].includes(idAnterior)
-        && !global.tioQueuedIds.has(`${CENTRAL_CHAT_ID}:${e.id}`)
-        && !global.tioQueuedIds.has(`${CENTRAL_CHAT_ID}:${idAnterior}`)
+      return !seen[centralChatId].includes(e.id)
+        && !seen[centralChatId].includes(idAnterior)
+        && !global.tioQueuedIds.has(`${centralChatId}:${e.id}`)
+        && !global.tioQueuedIds.has(`${centralChatId}:${idAnterior}`)
         // Fallo definitivo reciente: no reenviar hasta que pase el TTL de 6 h.
         && !falloEpisodioReciente(e.id)
         && !falloEpisodioReciente(idAnterior)
@@ -1846,24 +1952,27 @@ async function checkNuevosEpisodios(_chatId, conn) {
     await avisarNuevosEpisodiosAlCentral(nuevos, conn)
 
     for (const ep of nuevos) {
-      global.tioEpisodeQueue.push({ chatId: CENTRAL_CHAT_ID, ep, recipients })
-      global.tioQueuedIds.add(`${CENTRAL_CHAT_ID}:${ep.id}`)
+      global.tioEpisodeQueue.push({ chatId: centralChatId, ep, recipients })
+      global.tioQueuedIds.add(`${centralChatId}:${ep.id}`)
     }
     procesarCola().catch(err => console.error(`[tioanime-notify] Error procesando cola: ${err.message}`))
   } finally {
-    global.tioCheckingChats.delete(CENTRAL_CHAT_ID)
+    global.tioCheckingChats.delete(centralChatId)
   }
 }
 
 function iniciarSondeoCentral(conn, intervalSec, checkNow = true) {
   if (conn) global.tioConn = conn
+  const centralChatId = getCentralChatId()
+  // Sin grupos activos no hay central ni sondeo: el primer tiostart lo crea.
+  if (!centralChatId) return
   // No recrear el timer si ya existe con el mismo intervalo: restaurar para N
   // chats creaba y destruía N veces seguidas el sondeo en cada arranque.
   const cambioIntervalo = global.tioCentralTimerInterval !== intervalSec
   if (global.tioCentralTimer && !cambioIntervalo) {
     const connSondeo = socketVivo()
     if (checkNow && connSondeo) {
-      checkNuevosEpisodios(CENTRAL_CHAT_ID, connSondeo).catch(err => {
+      checkNuevosEpisodios(centralChatId, connSondeo).catch(err => {
         void reportTioError(connSondeo, 'Sondeo inicial central', err)
       })
     }
@@ -1873,7 +1982,7 @@ function iniciarSondeoCentral(conn, intervalSec, checkNow = true) {
   global.tioCentralTimer = setInterval(() => {
     global.tioNextCheckAt = Date.now() + intervalSec * 1000
     const connSondeo = socketVivo()
-    if (connSondeo) checkNuevosEpisodios(CENTRAL_CHAT_ID, connSondeo).catch(err => {
+    if (connSondeo) checkNuevosEpisodios(centralChatId, connSondeo).catch(err => {
       void reportTioError(connSondeo, 'Sondeo automático central', err)
     })
   }, intervalSec * 1000)
@@ -1881,7 +1990,7 @@ function iniciarSondeoCentral(conn, intervalSec, checkNow = true) {
   global.tioCentralTimerInterval = intervalSec
   global.tioNextCheckAt = Date.now() + intervalSec * 1000
   const connSondeo = socketVivo()
-  if (checkNow && connSondeo) checkNuevosEpisodios(CENTRAL_CHAT_ID, connSondeo).catch(err => {
+  if (checkNow && connSondeo) checkNuevosEpisodios(centralChatId, connSondeo).catch(err => {
     void reportTioError(connSondeo, 'Sondeo inicial central', err)
   })
 }
@@ -1996,12 +2105,15 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       return m.reply(`❌ ID de grupo no válido: \`${invalidToken}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}tiostart 120363410712581446@g.us\`).`)
     }
     const targetChatId = targetGroupId || m.chat
-    const responseChatId = targetGroupId ? CENTRAL_CHAT_ID : m.chat
-    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
     const intervalSec = Number.isInteger(secondsArg) && secondsArg >= MIN_INTERVAL_SECONDS && secondsArg <= MAX_INTERVAL_SECONDS
       ? secondsArg
       : getGlobalIntervalSec()
     iniciarNotificador(targetChatId, conn, intervalSec, false)
+    // El central se resuelve DESPUÉS de activar: si este es el primer grupo,
+    // él mismo pasa a ser el central.
+    const centralChatId = getCentralChatId()
+    const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
     let tio = [], lat = []
     try {
       tio = await fetchLatestEpisodes()
@@ -2011,15 +2123,15 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       global.tioSourceStatus.latanime = { status: 'ok', count: lat.length, at: fetchedAt, error: null }
       const lista = [...tio, ...lat]
       const seen  = loadSeen()
-      if (!seen[CENTRAL_CHAT_ID]) {
-        seen[CENTRAL_CHAT_ID] = lista.map(ep => ep.id).slice(-500)
+      if (centralChatId && !seen[centralChatId]) {
+        seen[centralChatId] = lista.map(ep => ep.id).slice(-500)
       }
       saveSeen(seen)
     } catch (err) {
       void reportTioError(conn, `Activación del notificador en ${targetChatId}`, err)
     }
     await conn.sendMessage(responseChatId, {
-      text: `✅ *Notificador TioAnime + LatAnime activado*\n\n┃ ⏱️ *Intervalo:* \`${formatInterval(intervalSec)}\`\n┃ 🇯🇵 *TioAnime* — \`Sub japonés\`\n┃ 🇲🇽🇪🇸 *LatAnime* — \`Latino / Castellano\`\n┃ 💬 *Chat Activo*\n📋 *${tio.length}* ep TioAnime - *${lat.length}* ep LatAnime\n> registrados como base. Solo los nuevos se enviarán.\n*Usa \`${usedPrefix}tiostop\` para detener*\n*Usa \`${usedPrefix}tiostatus\` para ver el estado*`
+      text: `✅ *Notificador TioAnime + LatAnime activado*\n\n┃ ⏱️ *Intervalo:* \`${formatInterval(intervalSec)}\`\n┃ 🇯🇵 *TioAnime* — \`Sub japonés\`\n┃ 🇲🇽🇪🇸 *LatAnime* — \`Latino / Castellano\`\n┃ 💬 *Chat Activo*${targetChatId === centralChatId ? '\n┃ 🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : ''}\n📋 *${tio.length}* ep TioAnime - *${lat.length}* ep LatAnime\n> registrados como base. Solo los nuevos se enviarán.\n*Usa \`${usedPrefix}tiostop\` para detener*\n*Usa \`${usedPrefix}tiostatus\` para ver el estado*`
     }, quoteOpt)
     return
   }
@@ -2031,16 +2143,19 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       return m.reply(`❌ ID de grupo no válido: \`${rawArg}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}tiostop 120363410712581446@g.us\`).`)
     }
     const targetChatId = targetGroupId || m.chat
-    const responseChatId = targetGroupId ? CENTRAL_CHAT_ID : m.chat
-    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
-    if (targetChatId === CENTRAL_CHAT_ID) return m.reply(`ℹ️ El grupo central es receptor permanente; su sondeo no se detiene con este comando.`)
     const entry = global.tioActiveChats.get(targetChatId) || loadState()[targetChatId]
     if (!entry) return m.reply(`ℹ️ El notificador no estaba activo.`)
     const activeTime = formatActiveTime(entry.startedAt)
     const sentCount = Number(entry.sentCount) || 0
+    // El central ya no es permanente: si se detiene, el siguiente grupo
+    // activado pasa a ser el central.
+    const wasCentral = targetChatId === getCentralChatId()
     detenerNotificador(targetChatId)
+    const centralChatId = getCentralChatId()
+    const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
     await conn.sendMessage(responseChatId, {
-      text: `🛑 *Notificador detenido*\n\n ├ Activo: *${activeTime}*\n └ Avisos enviados: *${sentCount}*\n\n*Usa ${usedPrefix}tiostart para reactivarlo.*`
+      text: `🛑 *Notificador detenido*\n\n ├ Activo: *${activeTime}*\n └ Avisos enviados: *${sentCount}*${wasCentral && centralChatId ? `\n\n🎯 El grupo central ahora es \`${centralChatId}\`.` : wasCentral ? '\n\n🎯 Ya no queda ningún grupo central activo.' : ''}\n\n*Usa ${usedPrefix}tiostart para reactivarlo.*`
     }, quoteOpt)
     return
   }
@@ -2057,14 +2172,14 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
       || (Array.isArray(item.recipients) && item.recipients.includes(m.chat))
       || (!item.manual && isRecipientChat),
     )
-    const seenList = loadSeen()[CENTRAL_CHAT_ID] || []
+    const seenList = loadSeen()[getCentralChatId()] || []
     const vistosLat = seenList.filter(id => String(id).startsWith('lat-')).length
     const vistosTio = seenList.length - vistosLat
     const fallosActivos = countActiveFailedEpisodes()
     const gruposActivos = await describeRecipientGroups(conn, m.chat)
 
     const sondeoActivo = Boolean(global.tioCentralTimer)
-    const escaneando = global.tioCheckingChats.has(CENTRAL_CHAT_ID)
+    const escaneando = global.tioCheckingChats.has(getCentralChatId())
     const intervalSec = global.tioCentralTimerInterval || getGlobalIntervalSec()
     const intervaloTexto = intervalSec >= 60 && intervalSec % 60 === 0
       ? `\`${formatInterval(intervalSec)}\` (${intervalSec}s)`
@@ -2119,8 +2234,8 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     }
     colaLines.push('╰━━━━━━━━━━━━━━━━━━━━━━⬣')
 
-    const rolChat = m.chat === CENTRAL_CHAT_ID
-      ? '🎯 Receptor central permanente'
+    const rolChat = m.chat === getCentralChatId()
+      ? '🎯 Receptor central'
       : entry ? '✅ Receptor activo' : '⚪ No registrado'
     const chatLines = [
       '╭━━━〔 💬 *ESTE CHAT* 〕━━━⬣',
@@ -2265,7 +2380,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
     const queueId = `${m.chat}:${ep.id}`
     if (global.tioQueuedIds.has(queueId)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
-    const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
     global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
     global.tioQueuedIds.add(queueId)
     await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}...`)
@@ -2333,7 +2448,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
     const queueId = `${m.chat}:${ep.id}`
     if (global.tioQueuedIds.has(queueId)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
-    const recipients = m.chat === CENTRAL_CHAT_ID ? getRecipientChatIds() : [m.chat]
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
     global.tioEpisodeQueue.push({ chatId: m.chat, ep, manual: true, recipients })
     global.tioQueuedIds.add(queueId)
     await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)}...`)

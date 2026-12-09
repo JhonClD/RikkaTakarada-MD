@@ -105,6 +105,82 @@ async function mediafireDl(url) {
   return { name: name.replace(/\s+/g, ' ').trim(), link }
 }
 
+export function parseMediafireUrl(value) {
+  let url
+  try { url = new URL(String(value || '').trim()) } catch (_) {
+    throw new Error('El enlace no es una URL válida de MediaFire.')
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port || !/mediafire\.com$/i.test(url.hostname)) {
+    throw new Error('Solo acepto enlaces de mediafire.com.')
+  }
+  const pathMatch = url.pathname.match(/^\/file\/([a-z0-9]+)(?:\/[^/?#]*)?\/?$/i)
+  if (!pathMatch) throw new Error('No pude reconocer el identificador del archivo en el enlace MediaFire.')
+  return { id: pathMatch[1], url: url.href }
+}
+
+export function extractMediafireMedia(html) {
+  const source = String(html || '')
+  const $ = cheerio.load(source)
+  const link =
+    $('#downloadButton').attr('href') ||
+    source.match(/href="(https:\/\/download\d+\.mediafire\.com[^"]+)"/)?.[1]
+  if (!link) throw new Error('El enlace no es válido o el archivo fue eliminado.')
+  const name =
+    $('.promoDownloadName').first().attr('title') ||
+    $('.filename').first().text().trim() ||
+    link.split('/').pop().split('?')[0] ||
+    'archivo'
+  return { name: name.replace(/\s+/g, ' ').trim(), link }
+}
+
+export async function downloadMediafireFile(inputUrl, outputPath, { signal } = {}) {
+  const parsed = parseMediafireUrl(inputUrl)
+  const res = await axios.get(parsed.url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    httpsAgent,
+    timeout: 15000,
+    signal,
+  })
+  const { name, link } = extractMediafireMedia(res.data)
+  const response = await axios({
+    method: 'get',
+    url: link,
+    responseType: 'stream',
+    signal,
+    httpsAgent,
+    timeout: 0,
+    maxContentLength: MAX_SIZE,
+    validateStatus: status => status >= 200 && status < 300,
+  })
+  const contentType = String(response.headers['content-type'] || '').toLowerCase()
+  if (/text\/html|application\/json|javascript/i.test(contentType)) {
+    response.data.destroy()
+    throw new Error('MediaFire devolvió una página, no el archivo.')
+  }
+  const expected = Number(response.headers['content-length'] || 0)
+  if (expected > MAX_SIZE) {
+    response.data.destroy()
+    throw new Error('El archivo supera el límite de 2 GB.')
+  }
+  let bytes = 0
+  const limiter = new Transform({
+    transform(chunk, _, cb) {
+      bytes += chunk.length
+      if (bytes > MAX_SIZE) cb(new Error('El archivo supera el límite de 2 GB.'))
+      else cb(null, chunk)
+    },
+  })
+  try {
+    await pipeline(response.data, limiter, fs.createWriteStream(outputPath, { flags: 'wx' }), { signal })
+  } catch (error) {
+    try { fs.unlinkSync(outputPath) } catch {}
+    throw error
+  }
+  const fileSize = fs.statSync(outputPath).size
+  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.')) : ''
+  return { filePath: outputPath, fileSize, extension, mimetype: mimeLookup(name) || contentType.split(';')[0] || 'application/octet-stream' }
+}
+
 const handler = async (m, { conn, args, usedPrefix, command }) => {
   const url = args[0]
   if (!url || !/mediafire\.com/i.test(url)) {

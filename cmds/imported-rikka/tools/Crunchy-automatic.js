@@ -1,17 +1,10 @@
 // Crunchy-automatic.js — Auto-descarga de episodios nuevos de Crunchyroll.
-//
-// Este plugin consume episodios nuevos del sondeo de Crunchyroll-notify, los
-// encola, descarga con AniDL, renombra con el romaji de AniList y distribuye
-// solo a sus grupos de auto-descarga. No envía avisos ni cambia sus destinos.
-//
-// El notifier avisa a este plugin con globalThis.__crAutoDlEnqueue
-// (registrado al cargar el plugin). Cola en tmp/cr-notify/crunchyroll-autodl.json.
-// Comandos (solo dueño): cr -dl (estado, cola y grupos; el primero es central),
-// cr -on/-off (agregar o quitar el grupo actual), cr -test [ID] (prueba manual).
-// crdl [on|off|clear|test] se mantiene como compatibilidad con el comando anterior.
+// Consume episodios nuevos de crunchyroll-notify vía globalThis.__crAutoDlEnqueue,
+// descarga 720p con AniDL, recomprime 360p con dw4-compress y distribuye a autoDlJids.
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'fs'
 import { join, dirname, basename, extname } from 'path'
 import { homedir } from 'os'
+import { randomUUID } from 'crypto'
 import { fileURLToPath } from 'url'
 import {
   parseOptions,
@@ -25,6 +18,7 @@ import jpegThumbnail from '../../../src/rikka-support/libraries/jpeg-thumbnail.c
 import { compressDw4 } from '../../../src/rikka-support/libraries/dw4-compress.js'
 import axios from 'axios'
 import https from 'https'
+import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IS_TEST_CONTEXT = Boolean(process.env.NODE_TEST_CONTEXT)
@@ -34,7 +28,6 @@ const QUEUE_PATH = join(TMP_DIR, 'crunchyroll-autodl.json')
 const SEEN_PATH = join(TMP_DIR, 'crunchyroll-autodl-seen.json')
 const STATS_PATH = join(TMP_DIR, 'crunchyroll-autodl-stats.json')
 const FAILED_PATH = join(TMP_DIR, 'crunchyroll-autodl-failed.json')
-
 const WORKER_INTERVAL_MS = 20_000
 const WATCHDOG_INTERVAL_MS = 60_000
 const MAX_QUEUE = 50
@@ -56,6 +49,25 @@ runtime.watchdogTimer ??= null
 runtime.lastDetected ??= null
 runtime.lastErrorAt ??= 0
 
+function readJsonFile(file, fallback) {
+  try { return JSON.parse(readFileSync(file, 'utf-8')) } catch { return fallback }
+}
+
+function writeJsonAtomic(file, value, mode = undefined) {
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  try {
+    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
+    const opts = mode !== undefined ? { encoding: 'utf-8', mode } : 'utf-8'
+    writeFileSync(tmp, JSON.stringify(value, null, 2), opts)
+    renameSync(tmp, file)
+    return true
+  } catch (error) {
+    try { unlinkSync(tmp) } catch {}
+    console.error(`[Crunchy-automatic] No se pudo guardar ${basename(file)}: ${error.message}`)
+    return false
+  }
+}
+
 function loadCfg() {
   try {
     const cfg = JSON.parse(readFileSync(CFG_PATH, 'utf-8'))
@@ -65,30 +77,18 @@ function loadCfg() {
   } catch { return { targetJids: [], autoDlJids: [] } }
 }
 function saveCfg(cfg) {
-  try {
-    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
-    const tmp = `${CFG_PATH}.tmp-${process.pid}-${Date.now()}`
-    // El notifier comparte este archivo y guarda aquí tokens OAuth.
-    writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 })
-    renameSync(tmp, CFG_PATH)
-  } catch {}
+  // El notifier comparte este archivo y guarda aquí tokens OAuth.
+  writeJsonAtomic(CFG_PATH, cfg, 0o600)
 }
 
 function loadQueue() {
   if (runtime.queue) return runtime.queue
-  try {
-    const data = JSON.parse(readFileSync(QUEUE_PATH, 'utf-8'))
-    runtime.queue = Array.isArray(data) ? data : []
-  } catch { runtime.queue = [] }
+  const data = readJsonFile(QUEUE_PATH, [])
+  runtime.queue = Array.isArray(data) ? data : []
   return runtime.queue
 }
 function saveQueue() {
-  try {
-    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
-    const tmp = `${QUEUE_PATH}.tmp-${process.pid}-${Date.now()}`
-    writeFileSync(tmp, JSON.stringify(runtime.queue || [], null, 2))
-    renameSync(tmp, QUEUE_PATH)
-  } catch {}
+  writeJsonAtomic(QUEUE_PATH, runtime.queue || [])
 }
 
 function loadAutoDlSeen() {
@@ -98,29 +98,10 @@ function loadAutoDlSeen() {
   } catch { return null }
 }
 function saveAutoDlSeen(ids) {
-  try {
-    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
-    const tmp = `${SEEN_PATH}.tmp-${process.pid}-${Date.now()}`
-    writeFileSync(tmp, JSON.stringify([...new Set(ids)].slice(0, MAX_SEEN_EPISODES)))
-    renameSync(tmp, SEEN_PATH)
-  } catch {}
+  // Conservar los MAX_SEEN_EPISODES más recientes (final del array).
+  writeJsonAtomic(SEEN_PATH, [...new Set(ids)].slice(-MAX_SEEN_EPISODES))
 }
 
-function readJsonFile(file, fallback) {
-  try { return JSON.parse(readFileSync(file, 'utf-8')) } catch { return fallback }
-}
-function writeJsonAtomic(file, value) {
-  try {
-    if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true })
-    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-    writeFileSync(tmp, JSON.stringify(value, null, 2))
-    renameSync(tmp, file)
-    return true
-  } catch (error) {
-    console.error(`[Crunchy-automatic] No se pudo guardar ${basename(file)}: ${error.message}`)
-    return false
-  }
-}
 function loadDeliveryStats() {
   const stats = readJsonFile(STATS_PATH, {}) || {}
   return {
@@ -165,8 +146,6 @@ function recordAutoDlError(ep, error) {
   writeJsonAtomic(STATS_PATH, stats)
 }
 
-// Errores: solo al primer grupo configurado (el central). Los demás grupos
-// quedan limpios: nunca reciben avisos de error.
 async function notifyCentralError(text) {
   const targets = getAutoDlTargets(loadCfg())
   const central = targets[0]
@@ -179,6 +158,7 @@ async function notifyCentralError(text) {
     return false
   }
 }
+
 function loadAutoDlFailures() {
   const value = readJsonFile(FAILED_PATH, {})
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -227,6 +207,7 @@ function getAutoDlConn() {
   }
   return null
 }
+
 const CONNECTION_ERROR_RE = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected|not open/i
 const SOCKET_RETRY_WAITS_MS = [0, 10_000, 30_000, 60_000]
 async function withLiveSocket(send) {
@@ -241,9 +222,6 @@ async function withLiveSocket(send) {
     try { return await send(conn) } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error))
       if (!CONNECTION_ERROR_RE.test(lastError.message)) throw lastError
-      // La operación pudo llegar a WhatsApp aunque se perdiera su ACK. No la
-      // repetimos aquí; la cola la reintentará más tarde, con el riesgo residual
-      // de duplicado propio de los envíos sin clave idempotente del proveedor.
       lastError.deliveryAmbiguous = true
       throw lastError
     }
@@ -261,14 +239,6 @@ function fmtBytes(bytes) {
   return `${value.toFixed(1)} ${unit}`
 }
 
-// Nombre del archivo enviado, con el romaji de AniList (ep.series):
-//   01 🇯🇵 Shingeki no Kyojin Sub Español -CR (720p) [[𝗖𝗜𝗗]].mp4
-//   01 T2 🇯🇵 Shingeki no Kyojin Sub Español -CR (720p) [[𝗖𝗜𝗗]].mp4
-//   01 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (720p) [[𝗖𝗜𝗗]].mp4
-//   01 T4 🇲🇽 Shingeki no Kyojin Español Latino 🇲🇽 -CR (720p) [[𝗖𝗜𝗗]].mp4
-//   01 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (720p) [[𝗖𝗜𝗗]].mp4
-//   01 T3 🇪🇸 Shingeki no Kyojin Español Castellano 🇪🇸 -CR (720p) [[𝗖𝗜𝗗]].mp4
-// Temporada solo si hay (T2, T3, T4…); la T1 no lleva marca.
 const AUTO_DL_AUDIO = {
   'ja-JP': { flag: '🇯🇵', label: 'Sub Español' },
   'es-419': { flag: '🇲🇽', label: 'Español Latino 🇲🇽' },
@@ -301,9 +271,21 @@ function sanitizeFileNamePart(text) {
     .trim()
 }
 
-// Temporadas en cualquier forma: número (season_number de la API),
-// "Season 2", "2nd Season", "Temporada 3", "Segunda Temporada",
-// "T2"/"S2", romanos ("III", "XV") o "Part 2" — todo resuelto a T<n>.
+// Límite de 255 bytes por nombre en el sistema de archivos: recorta por bytes
+// (no por caracteres, porque emoji/CJK ocupan varios bytes) sin partir un carácter.
+const MAX_AUTO_DL_NAME_BYTES = 240
+function truncateFileNameBytes(text, maxBytes) {
+  let out = ''
+  let bytes = 0
+  for (const ch of String(text || '')) {
+    const len = Buffer.byteLength(ch)
+    if (bytes + len > maxBytes) break
+    out += ch
+    bytes += len
+  }
+  return out.trimEnd()
+}
+
 const ROMAN_RE = /^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/
 const ROMAN_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 }
 function romanToInt(roman) {
@@ -335,29 +317,32 @@ function cleanSeasonText(text, match) {
     .trim()
 }
 
-// Detecta la temporada escrita en un texto. Devuelve { number, cleaned }
-// (cleaned = el texto sin la frase de temporada) o null si no hay nada.
+// Evita falsos positivos con letras sueltas ("To Be Hero X", "Beyblade X", "Gundam V").
+const TRAILING_SINGLE_ROMAN_BLOCKLIST = new Set(['I', 'V', 'X', 'L', 'C', 'D', 'M'])
+
 function parseSeasonText(text) {
   const raw = String(text || '')
   if (!raw.trim()) return null
   const patterns = [
-    // "Season 2" / "Temporada 3" / "Season Two" / "Temporada Dos"
     { re: /\b(?:Season|Temporada)\s+(\d{1,2})\b/i, number: (m) => Number(m[1]) },
     { re: /\b(?:Season|Temporada)\s+(One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten)\b/i, number: (m) => WORD_NUMBERS_EN[m[1].toLowerCase()] },
-    // "2nd Season" / "3rd Season"
     { re: /\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b/i, number: (m) => Number(m[1]) },
-    // "Second Season" / "Third Season"
     { re: /\b(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth|Tenth)\s+Season\b/i, number: (m) => WORD_ORDINALS_EN[m[1].toLowerCase()] },
-    // "2ª Temporada" / "Segunda Temporada"
     { re: /\b(\d{1,2})[ªº]?\s+Temporada\b/i, number: (m) => Number(m[1]) },
     { re: /\b(Primera|Segunda|Tercera|Cuarta|Quinta|Sexta|Séptima|Octava|Novena|Décima)\s+Temporada\b/i, number: (m) => WORD_ORDINALS_ES[m[1].toLowerCase()] },
-    // "Season III" / "Temporada XV"
     { re: /\b(?:Season|Temporada)\s+([IVXLCDM]+)\b/i, number: (m) => romanToInt(m[1]) },
-    // "T2" / "S2" / "R2" / "T 2"
-    { re: /\b([TSR])\s?(\d{1,2})\b/i, number: (m) => Number(m[2]) },
-    // Romano suelto al final del título: "DanMachi III", "Symphogear XV"
-    { re: /\s+([IVXLCDM]+)\s*$/i, number: (m) => { const v = romanToInt(m[1]); return v !== null && v >= 2 ? v : null } },
-    // Último recurso: "Part 2" / "Cour 2" / "Parte 2"
+    // R + número (Code Geass R2); se excluyen solo R15/R18 (clasificación por edad, no temporada).
+    { re: /\b([TS])\s?(\d{1,2})\b/i, number: (m) => Number(m[2]) },
+    { re: /\bR(?!1[58]\b)(\d{1,2})\b/i, number: (m) => Number(m[1]) },
+    // Romano suelto al final del título: solo multi-carácter (II, III, IV, VI… XV), no letras sueltas (X, V).
+    {
+      re: /\s+([IVXLCDM]{2,})\s*$/,
+      number: (m) => {
+        if (TRAILING_SINGLE_ROMAN_BLOCKLIST.has(m[1].toUpperCase())) return null
+        const v = romanToInt(m[1])
+        return v !== null && v >= 2 ? v : null
+      },
+    },
     { re: /\b(?:Part|Cour|Parte)\s+(\d{1,2})\b/i, number: (m) => Number(m[1]) },
   ]
   for (const { re, number } of patterns) {
@@ -370,9 +355,6 @@ function parseSeasonText(text) {
   return null
 }
 
-// Resuelve la temporada de un episodio y limpia el romaji.
-// Prioridad: season_number de la API, luego el texto del season_title,
-// el romaji y el título en inglés. La T solo se pone si es mayor que 1.
 function resolveSeason(ep) {
   const romaji = String(ep?.series || ep?.seriesTitleEn || 'Sin título')
   const num = Number(ep?.seasonNumber)
@@ -398,25 +380,65 @@ function buildAutoDlFileName(ep, ext = '.mp4', quality = '720p') {
   const seasonPart = season !== null && season > 1 ? ` T${season}` : ''
   const audio = AUTO_DL_AUDIO[ep?.audioLocale] || AUTO_DL_AUDIO_FALLBACK[ep?.audioLocale] || { flag: '🌐', label: String(ep?.audioLocale || 'Audio') }
   const cleanExt = String(ext || '.mp4').toLowerCase().startsWith('.') ? String(ext).toLowerCase() : '.mp4'
-  return `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+  let name = `${num}${seasonPart} ${audio.flag} ${romaji} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+  if (Buffer.byteLength(name) > MAX_AUTO_DL_NAME_BYTES) {
+    const fixedBytes = Buffer.byteLength(name) - Buffer.byteLength(romaji)
+    let short = truncateFileNameBytes(romaji, Math.max(0, MAX_AUTO_DL_NAME_BYTES - fixedBytes))
+    const cut = short.lastIndexOf(' ')
+    if (cut > 20) short = short.slice(0, cut)
+    name = `${num}${seasonPart} ${audio.flag} ${short} ${audio.label} -CR (${quality}) [[𝗖𝗜𝗗]]${cleanExt}`
+    console.warn(`[Crunchy-automatic] Nombre recortado por largo (${Buffer.byteLength(name)} bytes): ${name}`)
+  }
+  return name
+}
+
+function kickAutoDlWorker(delayMs = 500) {
+  if (!runtime.started || runtime.running) return
+  if (runtime.timer) {
+    clearTimeout(runtime.timer)
+    runtime.timer = null
+  }
+  scheduleWorkerRun(delayMs)
 }
 
 function enqueueAutoDl(notification) {
-  if (!notification || notification.type !== 'episode') return false
+  // También se aceptan avisos de pistas con subtítulos en español nuevos:
+  // un episodio ya visto que nunca se descargó se encola cuando le llegan
+  // los subs. Los guardas de abajo (ya en cola, ya entregado, cooldown,
+  // cola llena) evitan duplicados y re-descargas.
+  const isSpanishSubs = notification?.type === 'tracks' && notification.spanishSubsAdded === true
+  if (!notification || (notification.type !== 'episode' && !isSpanishSubs)) return false
   const ep = notification.episode
   if (!ep?.id) return false
   if (String(loadDeliveryStats().lastDetected?.episodeId || '') !== String(ep.id)) recordAutoDlDetection(ep)
   const cfg = loadCfg()
   if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return false
   const episodeId = String(ep.id)
-  if (getAutoDlCooldowns()[episodeId]) return false
+  // Si es la primera vez que llegan subtítulos en español, se descarta el ID
+  // del episodio (enfriamiento y entrega anterior) para que se re-encole como
+  // nuevo: si no trae subs en español, no se guarda como hecho. Si ya tenía
+  // subs en español antes, no se descarta (sin duplicados).
+  if (isSpanishSubs) {
+    const addedSpanish = (notification.addedSubLocales || []).map(l => String(l).toLowerCase()).filter(l => l.startsWith('es-'))
+    const hadSpanishBefore = (ep.subLocales || []).some(l => {
+      const loc = String(l).toLowerCase()
+      return loc.startsWith('es-') && !addedSpanish.includes(loc)
+    })
+    if (!hadSpanishBefore) {
+      clearAutoDlCooldown(episodeId)
+      forgetAutoDlSeen(episodeId)
+    }
+  }
   const queue = loadQueue()
   const seen = loadAutoDlSeen() || []
   if (queue.some(item => item.key === notification.key || String(item.episodeId) === episodeId)) {
     saveAutoDlSeen([...seen, episodeId])
     return false
   }
+  if (getAutoDlCooldowns()[episodeId]) return false
   if (seen.includes(episodeId)) return false
+  // Si la cola está llena, devolver false SIN marcar seen para que el notifier
+  // pueda reintentar este episodio en un ciclo posterior.
   if (queue.length >= MAX_QUEUE) {
     console.warn(`[Crunchy-automatic] Cola llena (${MAX_QUEUE}); no se encoló ${ep.id}.`)
     return false
@@ -432,25 +454,21 @@ function enqueueAutoDl(notification) {
   saveQueue()
   saveAutoDlSeen([...seen, episodeId])
   console.log(`[Crunchy-automatic] Encolado ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}) — cola: ${queue.length}.`)
+  kickAutoDlWorker(500)
   return true
 }
 
-// Portada del episodio: primero la de AniList y, si no sirve, la imagen
-// de Crunchyroll del episodio. Se envía como mensaje de imagen aparte,
-// antes del video (no como miniatura). Se cachea por URL en
-// tmp/cr-notify/covers/ para no bajarla en cada episodio de la misma serie.
-// Nunca lanza: sin portada el video se envía igual, sin imagen.
+// --- Portadas ---
 const COVERS_DIR = join(TMP_DIR, 'covers')
 const MAX_COVER_BYTES = 1024 * 1024
 const MAX_COVER_SOURCE_BYTES = 15 * 1024 * 1024
+
 function coverCachePath(url) {
   let hash = 5381
   for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
   return join(COVERS_DIR, `${hash.toString(16)}.jpg`)
 }
-// Descarga de la portada como en search-animeinfo.js: axios con reintentos,
-// User-Agent de navegador y agente IPv4 (la red del bot ya ha cortado
-// handshakes TLS con fetch nativo). Devuelve { data, contentType } o null.
+
 const coverHttpsAgent = new https.Agent({ keepAlive: false, family: 4 })
 async function downloadCoverBytes(url, retries = 3) {
   let lastErr
@@ -462,6 +480,7 @@ async function downloadCoverBytes(url, retries = 3) {
         headers: { 'User-Agent': 'Mozilla/5.0' },
         httpsAgent: coverHttpsAgent,
         maxRedirects: 5,
+        maxContentLength: MAX_COVER_SOURCE_BYTES,
       })
       return { data: Buffer.from(res.data), contentType: String(res.headers?.['content-type'] || '') }
     } catch (err) {
@@ -475,6 +494,7 @@ async function downloadCoverBytes(url, retries = 3) {
   console.warn(`[Crunchy-automatic] No se pudo bajar la portada ${url}: ${lastErr?.message || lastErr}`)
   return null
 }
+
 async function fetchCoverBytes(url) {
   try {
     if (!existsSync(COVERS_DIR)) mkdirSync(COVERS_DIR, { recursive: true })
@@ -488,12 +508,14 @@ async function fetchCoverBytes(url) {
     if (!res?.data) return null
     const contentType = String(res.contentType || '').toLowerCase()
     const source = Buffer.from(res.data)
+    // Validar contra MAX_COVER_SOURCE_BYTES (15 MB) antes de convertir; el límite de 1 MB aplica al JPEG final.
     if (!source.length || source.length > MAX_COVER_SOURCE_BYTES) {
-      console.warn(`[Crunchy-automatic] Portada descartada ${url}: tamaño ${source.length} bytes.`)
+      console.warn(`[Crunchy-automatic] Portada descartada ${url}: tamaño origen ${source.length} bytes.`)
       return null
     }
     const isJpeg = source.length >= 3 && source[0] === 0xFF && source[1] === 0xD8 && source[2] === 0xFF
-    const isKnownImage = isJpeg || (source.length >= 8 && source.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
+    const isKnownImage = isJpeg
+      || (source.length >= 8 && source.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])))
       || (source.length >= 12 && source.toString('ascii', 0, 4) === 'RIFF' && source.toString('ascii', 8, 12) === 'WEBP')
       || (source.length >= 6 && /^GIF8[79]a$/.test(source.toString('ascii', 0, 6)))
     if (!isKnownImage && !contentType.startsWith('image/')) {
@@ -506,7 +528,7 @@ async function fetchCoverBytes(url) {
       : await encode(source, { maxWidth: 720, quality: 4 })
     if (!Buffer.isBuffer(bytes) || bytes.length < 3 || bytes.length > MAX_COVER_BYTES
       || bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) {
-      console.warn(`[Crunchy-automatic] Portada descartada ${url}: la conversión no dio un JPEG válido.`)
+      console.warn(`[Crunchy-automatic] Portada descartada ${url}: la conversión no dio un JPEG válido (<= 1 MB).`)
       return null
     }
     try { writeFileSync(cached, bytes) } catch {}
@@ -516,18 +538,14 @@ async function fetchCoverBytes(url) {
     return null
   }
 }
+
 async function getCoverImage(ep) {
   let seriesCover = ep?.coverImage
   if (!seriesCover && ep?.series) {
     try { seriesCover = (await getSeriesTitle(ep.series, ep.seasonNumber))?.cover || null } catch {}
   }
-  // La portada estable de la serie va primero; la imagen del episodio es respaldo.
-  const candidates = [seriesCover, ep?.image].map((u) => String(u || '').trim()).filter(Boolean)
-  // Si la primera ronda falla (red, CDN o conversión), se reintenta una vez
-  // tras una espera: una falla transitoria no debe dejar el episodio sin
-  // portada para siempre. La espera se puede acortar en pruebas con
-  // globalThis.__crAutoDlCoverRetryDelayMs.
-  const retryDelayMs = globalThis.__crAutoDlCoverRetryDelayMs ?? 20000
+  const candidates = [...new Set([seriesCover, ep?.image].map((u) => String(u || '').trim()).filter(Boolean))]
+  const retryDelayMs = globalThis.__crAutoDlCoverRetryDelayMs ?? 4000
   for (let round = 0; round < 2; round++) {
     for (const url of candidates) {
       const bytes = await fetchCoverBytes(url)
@@ -553,8 +571,6 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   const mimetype = ext === '.mkv' ? 'video/x-matroska' : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream'
   const inlineVideo = ext === '.mp4' && stat.size <= INLINE_VIDEO_MAX_BYTES && !forceDocument
   const hasCover = Buffer.isBuffer(coverImage) && coverImage.length > 0
-  // Los documentos (360p, forceDocument) van sin caption: solo el video
-  // lleva el texto. En /cr -test el 720p conserva su caption de prueba.
   const captionField = !forceDocument && typeof caption === 'string' && caption.trim() ? { caption } : {}
   const thumb = Buffer.isBuffer(videoThumbnail) && videoThumbnail.length ? { jpegThumbnail: videoThumbnail } : {}
   const recipients = [...new Set(targetJids.filter(Boolean))]
@@ -573,7 +589,6 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   for (const [index, jid] of recipients.entries()) {
     if (alreadySet.has(jid) && (!hasCover || coverAlreadySet.has(jid))) continue
     try {
-      // Las portadas se mantienen como imágenes separadas y no llevan caption.
       if (hasCover && !coverAlreadySet.has(jid)) {
         try {
           await withLiveSocket(live => live.sendMessage(jid, { image: coverImage }))
@@ -586,16 +601,18 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
         }
       }
 
-      // En un reintento parcial puede faltar solo la portada: si el video ya
-      // llegó, no se vuelve a enviar mientras se intenta completar la imagen.
       if (alreadySet.has(jid)) continue
 
       let message
       if (index > 0 && centralVideoMessage) {
         try {
           message = await withLiveSocket(live => {
-            if (typeof live.copyNForward !== 'function') throw new Error('FORWARD_UNAVAILABLE')
-            return live.copyNForward(jid, centralVideoMessage, true)
+            if (typeof live.relayMessage !== 'function') throw new Error('FORWARD_UNAVAILABLE')
+            const forwarded = generateForwardMessageContent(centralVideoMessage, false)
+            const userJid = live.user?.jid || live.user?.id
+            if (!userJid) throw new Error('FORWARD_UNAVAILABLE')
+            const waMsg = generateWAMessageFromContent(jid, forwarded, { userJid })
+            return live.relayMessage(jid, waMsg.message, { messageId: waMsg.key.id }).then(() => waMsg)
           })
         } catch (forwardError) {
           if (CONNECTION_ERROR_RE.test(forwardError.message)) throw forwardError
@@ -620,19 +637,11 @@ async function sendVideoToTargets(filePath, caption, targetJids, maxBytes, cover
   return { sent: sentJids.length, sentJids, failedJids, failedCoverJids, skipped: false }
 }
 
-// Calidades que se envían por episodio: la 720p (-q 3) se descarga con
-// AniDL; la de 360p se recomprime desde la 720p con dw4-compress.js
-// (la misma compresión de /dw4, con marca By:CID). La 360p se envía como
-// documento (no como video), con su nombre (360p).
-// El nombre de cada archivo lleva su calidad.
 const AUTO_DL_VARIANTS = [
   { label: '720p', quality: 3 },
   { label: '360p', from: '720p', asDocument: true },
 ]
-// Opciones exactas de AniDL por audio (CID): japonés con hardsub latino,
-// latino y castellano sin hardsub; todos en mp4. Los subtítulos siguen
-// siendo todos (--dlsubs all, por defecto de la librería). Otros audios
-// usan el mismo patrón: su dub y mp4.
+
 function buildAutoDlOptions(ep, quality = 3) {
   const q = Number(quality) || 3
   const text = {
@@ -644,11 +653,7 @@ function buildAutoDlOptions(ep, quality = 3) {
   const dub = normalizeDubLanguage(ep?.audioLocale || 'ja-JP')
   return parseOptions(`mp4 -q ${q}`, { dubLanguage: dub })
 }
-// Archivos ya obtenidos para un item de la cola, por calidad
-// ({ '720p': ruta, '360p': ruta }). Un reintento reutiliza
-// lo que ya se descargó o recomprimió en vez de volver a hacerlo todo.
-// Migra el campo viejo (un solo archivo 240p): esa calidad ya no se envía,
-// así que se borra el archivo y se empieza de cero.
+
 function getDownloadedFiles(item) {
   if (!item) return {}
   if (item.downloadedFile && !item.downloadedFiles) {
@@ -658,8 +663,7 @@ function getDownloadedFiles(item) {
   if (!item.downloadedFiles || typeof item.downloadedFiles !== 'object' || Array.isArray(item.downloadedFiles)) item.downloadedFiles = {}
   return item.downloadedFiles
 }
-// Estado de entrega ya guardado para una calidad ({ video: [], cover: [] }).
-// El formato viejo (plano, de un solo archivo) se ignora: era de la 240p.
+
 function getVariantSent(item, label) {
   const sub = item?.alreadySent && typeof item.alreadySent === 'object' && !Array.isArray(item.alreadySent)
     ? item.alreadySent[label]
@@ -670,13 +674,23 @@ function getVariantSent(item, label) {
     cover: Array.isArray(sub.cover) ? sub.cover : [],
   }
 }
+
+function isVariantFullyDelivered(item, label, recipients, needsCover) {
+  if (!item || !recipients.length) return false
+  const sent = getVariantSent(item, label)
+  const videoSet = new Set(sent.video)
+  if (!recipients.every(jid => videoSet.has(jid))) return false
+  if (!needsCover) return true
+  const coverSet = new Set(sent.cover)
+  return recipients.every(jid => coverSet.has(jid))
+}
+
 function deleteDownloadedFiles(item) {
   const files = item ? getDownloadedFiles(item) : {}
   for (const path of Object.values(files)) { try { if (path) unlinkSync(path) } catch {} }
   if (item) item.downloadedFiles = {}
 }
 
-// Descarga una calidad con AniDL y la renombra con su etiqueta.
 async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress }) {
   const options = buildAutoDlOptions(ep, variant.quality)
   const argv = buildCommand(setup.executable, episodeId, options)
@@ -691,9 +705,11 @@ async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress
     onProgress,
   })
   if (!result?.videos?.length) throw new Error(`AniDL no generó ningún video (${variant.label}).`)
-  // Esta configuración solicita un idioma/calidad; normalmente AniDL produce un
-  // único video. Si devuelve extras, el episodio conserva la primera salida.
-  const filePath = result.videos[0]
+  const [filePath, ...extraVideos] = result.videos
+  // Limpiar posibles salidas duplicadas que AniDL haya dejado junto al video principal.
+  for (const extra of extraVideos) {
+    if (extra && extra !== filePath) { try { unlinkSync(extra) } catch {} }
+  }
   const newName = buildAutoDlFileName(ep, extname(filePath), variant.label)
   let renamedPath = join(dirname(filePath), newName)
   if (renamedPath !== filePath) {
@@ -702,23 +718,28 @@ async function downloadAutoDlVariant({ setup, ep, episodeId, variant, onProgress
       renamedPath = join(dirname(filePath), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
       n++
     }
-    try { renameSync(filePath, renamedPath) } catch { renamedPath = filePath }
+    try { renameSync(filePath, renamedPath) } catch (err) { console.warn(`[Crunchy-automatic] No se pudo renombrar a ${renamedPath}: ${err?.message || err}`); renamedPath = filePath }
   }
   return renamedPath
 }
 
-// Recomprime una variante ya descargada a 360p con dw4-compress.js
-// (la misma compresión de /dw4: 360p, CRF 26, marca By:CID).
 async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
   const outPath = join(dirname(sourcePath), `${basename(sourcePath, extname(sourcePath))}-360p-tmp${extname(sourcePath) || '.mp4'}`)
   const doCompress = globalThis.__crAutoDlCompressDw4 || compressDw4
   console.log(`[Crunchy-automatic] Recomprimiendo a 360p ${ep.series || ''} Ep ${ep.epNum ?? ''}...`)
-  const result = await doCompress(sourcePath, outPath, {
-    label: 'DW4-360p',
-    onProgress: onProgress ? () => { try { onProgress({ stage: 'Comprimiendo a 360p' }) } catch {} } : undefined,
-  })
-  const produced = result?.filePath || outPath
-  if (!existsSync(produced)) throw new Error('La compresión a 360p no generó archivo.')
+  let produced = outPath
+  try {
+    const result = await doCompress(sourcePath, outPath, {
+      label: 'DW4-360p',
+      onProgress: onProgress ? () => { try { onProgress({ stage: 'Comprimiendo a 360p' }) } catch {} } : undefined,
+    })
+    produced = result?.filePath || outPath
+    if (!existsSync(produced)) throw new Error('La compresión a 360p no generó archivo.')
+  } catch (err) {
+    // Limpiar temporal parcial si ffmpeg falló a mitad.
+    try { if (existsSync(outPath)) unlinkSync(outPath) } catch {}
+    throw err
+  }
   const newName = buildAutoDlFileName(ep, extname(produced), '360p')
   let renamedPath = join(dirname(produced), newName)
   if (renamedPath !== produced) {
@@ -727,16 +748,11 @@ async function compressAutoDlVariant({ sourcePath, ep, onProgress }) {
       renamedPath = join(dirname(produced), newName.replace(/(\.[^.]+)$/, ` (${n})$1`))
       n++
     }
-    try { renameSync(produced, renamedPath) } catch { renamedPath = produced }
+    try { renameSync(produced, renamedPath) } catch (err) { console.warn(`[Crunchy-automatic] No se pudo renombrar a ${renamedPath}: ${err?.message || err}`); renamedPath = produced }
   }
   return renamedPath
 }
 
-// Texto del mensaje de estado de /cr -test: cabecera fija + fase actual.
-// El progreso de AniDL trae { stage, percent, completedParts, totalParts,
-// speedText }; la compresión solo trae el stage; la subida trae stage
-// 'uploading' con la variante.
-// Segunda línea del tablero según la fase (compartida por /cr -test y el worker).
 function formatDownloadPhase(progress) {
   if (!progress) return 'Esto tarda unos minutos.'
   const stage = progress.stage || ''
@@ -756,14 +772,11 @@ function formatTestStatus(ep, progress) {
   return `${head}\n${formatDownloadPhase(progress)}`
 }
 
-// Tablero del worker en el grupo central (no es una prueba).
 function formatAutoDlStatus(ep, progress) {
   const head = `⏳ Descargando *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})`
   return `${head}\n${formatDownloadPhase(progress)}`
 }
 
-// (cola) y el comando de prueba `cr -test`. Lanza si algo falla; los errores
-// de setup/disco llevan `code` para no gastar intentos en la cola.
 async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onProgress, item = null }) {
   const setup = resolveAniDLSetup()
   if (!setup.ready || !setup.workDir || !setup.outputDir || !setup.executable) {
@@ -784,6 +797,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
     throw err
   }
 
+  const recipients = [...new Set(targetJids.filter(Boolean))]
   const downloadedFiles = getDownloadedFiles(item)
   const producedPaths = []
   const ensureVariant = async (variant) => {
@@ -802,34 +816,40 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
     if (item) saveQueue()
     return produced
   }
-  // Las 2 variantes en orden: 720p descargada, 360p recomprimida
-  // desde la 720p. Un reintento reutiliza las que ya existen.
+
   const variantPaths = []
-  for (const variant of AUTO_DL_VARIANTS) {
-    variantPaths.push({ variant, path: await ensureVariant(variant) })
-  }
-  const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
-  const coverImage = await getCoverImage(ep)
-  const fileNames = []
-  let sentJids = []
   try {
+    for (const variant of AUTO_DL_VARIANTS) {
+      variantPaths.push({ variant, path: await ensureVariant(variant) })
+    }
+    const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
+    const firstAlreadyHasAllCovers = isVariantFullyDelivered(item, AUTO_DL_VARIANTS[0].label, recipients, true)
+    const coverImage = firstAlreadyHasAllCovers ? null : await getCoverImage(ep)
+    const fileNames = []
+    let sentJids = []
+
     for (let index = 0; index < variantPaths.length; index++) {
       const { variant, path: renamedPath } = variantPaths[index]
       fileNames.push(basename(renamedPath))
-      // Miniatura del propio video (primer fotograma con ffmpeg); si falla,
-      // el video se envía igual y WhatsApp genera la miniatura solo.
+
+      // Si esta variante ya se entregó completa en un intento previo, evitar ffmpeg y envío.
+      const needsCover = index === 0 && Boolean(coverImage)
+      if (isVariantFullyDelivered(item, variant.label, recipients, needsCover)) {
+        sentJids = [...recipients]
+        continue
+      }
+
       let videoThumbnail = null
       try {
         const createThumb = globalThis.__crAutoDlCreateThumbnail || jpegThumbnail.createJpegThumbnail
         videoThumbnail = await createThumb(renamedPath)
       } catch {}
+
       let sendResult
       try {
-        // Fase de subida: el envío por WhatsApp no reporta progreso, así
-        // que se anuncia la fase (el /cr -test la muestra en su mensaje).
         try { onProgress?.({ stage: 'uploading', stageLabel: `Subiendo ${variant.label}`, variant: variant.label }) } catch {}
         sendResult = await sendVideoToTargets(
-          renamedPath, caption, targetJids, maxBytes,
+          renamedPath, caption, recipients, maxBytes,
           index === 0 ? coverImage : null,
           videoThumbnail,
           getVariantSent(item, variant.label),
@@ -848,6 +868,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
         if (item?.alreadySent) sendError.crAutoDlAlreadySent = { ...item.alreadySent }
         throw sendError
       }
+
       sentJids = sendResult.sentJids || []
       if (sendResult.failedJids?.length || sendResult.failedCoverJids?.length || sendResult.skipped || sendResult.sent === 0) {
         const failureDetails = [
@@ -856,7 +877,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
         ].filter(Boolean).join('; ')
         const err = new Error(sendResult.skipped
           ? 'El video supera el tamaño máximo permitido por WhatsApp.'
-          : `Entrega parcial (${variant.label}): ${failureDetails || `faltó enviar a ${targetJids.length} grupo(s)`}.`)
+          : `Entrega parcial (${variant.label}): ${failureDetails || `faltó enviar a ${recipients.length} grupo(s)`}.`)
         err.code = sendResult.skipped ? 'FILE_TOO_LARGE' : 'PARTIAL_DELIVERY'
         err.crAutoDlAlreadySent = {
           ...(item?.alreadySent || {}),
@@ -868,53 +889,92 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
         throw err
       }
     }
+    console.log(`[Crunchy-automatic] Entrega completa ${episodeId} a ${sentJids.length} grupo(s).`)
+    return { fileNames, fileName: fileNames[0] || '', sentJids }
   } finally {
-    // Sin item (prueba manual): borrar lo que se produjo en este intento.
     if (!item) {
       for (const path of producedPaths) { try { unlinkSync(path) } catch {} }
     }
   }
-  console.log(`[Crunchy-automatic] Entrega completa ${episodeId} a ${sentJids.length} grupo(s).`)
-  return { fileNames, fileName: fileNames[0] || '', sentJids }
+}
+
+function removeQueueItem(item) {
+  const queue = loadQueue()
+  const idx = queue.findIndex(q => q === item || (q.key && q.key === item.key))
+  if (idx !== -1) queue.splice(idx, 1)
 }
 
 async function processAutoDlQueueOnce() {
   if (runtime.running) return { processed: false, reason: 'running' }
+  if (global.anidlRuntime?.activeJob) {
+    // Aviso una sola vez por racha: sin este log la cola se quedaría parada
+    // en silencio si otro trabajo de AniDL dejara un activeJob obsoleto.
+    if (!runtime.anidlBusyLogged) {
+      runtime.anidlBusyLogged = true
+      console.warn(`[Crunchy-automatic] AniDL ocupado (${global.anidlRuntime.activeJob?.target?.id || 'otro trabajo'}); la cola espera.`)
+    }
+    return { processed: false, reason: 'anidl_busy' }
+  }
+  runtime.anidlBusyLogged = false
   const queue = loadQueue()
   if (!queue.length) return { processed: false, reason: 'empty' }
-  // Solo los grupos donde se activó con `cr -on` reciben las descargas.
   const targetJids = getAutoDlTargets(loadCfg())
   if (!targetJids.length) return { processed: false, reason: 'no_targets' }
 
   const item = queue[0]
   runtime.running = true
   const startedAt = Date.now()
-  runtime.current = { episodeId: item.episodeId, series: item.episode?.series || '', epNum: item.episode?.epNum, seasonNumber: item.episode?.seasonNumber, startedAt, progress: null, queued: true }
-  // Tablero de progreso en el grupo central: se edita con cada fase y se
-  // borra al terminar (los archivos son la confirmación). Solo el central.
+  runtime.current = {
+    episodeId: item.episodeId,
+    series: item.episode?.series || '',
+    epNum: item.episode?.epNum,
+    seasonNumber: item.episode?.seasonNumber,
+    startedAt,
+    progress: null,
+    queued: true,
+    key: item.key,
+  }
+  global.anidlRuntime ??= { activeJob: null }
+  const workerJob = { target: { id: item.episodeId }, startedAt, source: 'autodl' }
+  global.anidlRuntime.activeJob = workerJob
+
+  // Tablero de progreso (best-effort sin withLiveSocket para nunca bloquear el worker 100s).
   const centralJid = targetJids[0]
   let boardKey = null
+  let boardClosed = false
   let lastBoardText = ''
   let lastBoardEditAt = 0
   let lastBoardStage = null
+
   const editBoard = async (text, force = false) => {
-    if (!boardKey || text === lastBoardText) return
+    if (boardClosed || !boardKey || text === lastBoardText) return
     if (!force && Date.now() - lastBoardEditAt < 4000) return
+    const live = getAutoDlConn()
+    if (!live) return
     lastBoardText = text
     lastBoardEditAt = Date.now()
-    try { await withLiveSocket(live => live.sendMessage(centralJid, { text, edit: boardKey })) } catch {}
+    try { await live.sendMessage(centralJid, { text, edit: boardKey }) } catch {}
   }
   const removeBoard = async () => {
+    boardClosed = true
     if (!boardKey) return
     const key = boardKey
     boardKey = null
-    try { await withLiveSocket(live => live.sendMessage(centralJid, { delete: key })) } catch {}
+    const live = getAutoDlConn()
+    if (!live) return
+    try { await live.sendMessage(centralJid, { delete: key }) } catch {}
   }
+
   try {
-    const boardMsg = await withLiveSocket(live => live.sendMessage(centralJid, { text: formatAutoDlStatus(item.episode, null) }))
-    boardKey = boardMsg?.key || null
-    lastBoardText = formatAutoDlStatus(item.episode, null)
+    const live = getAutoDlConn()
+    if (live) {
+      const initial = formatAutoDlStatus(item.episode, null)
+      const boardMsg = await live.sendMessage(centralJid, { text: initial })
+      boardKey = boardMsg?.key || null
+      lastBoardText = initial
+    }
   } catch {}
+
   try {
     const result = await downloadAndSendEpisode({
       ep: item.episode,
@@ -922,14 +982,13 @@ async function processAutoDlQueueOnce() {
       targetJids,
       item,
       onProgress: (progress) => {
-        runtime.current.progress = progress
-        // Cambio de fase: editar de inmediato; % dentro de la fase: cada 4 s.
+        if (runtime.current) runtime.current.progress = progress
         const stageChanged = progress?.stage !== lastBoardStage
         lastBoardStage = progress?.stage
         void editBoard(formatAutoDlStatus(item.episode, progress), stageChanged)
       },
     })
-    queue.shift()
+    removeQueueItem(item)
     deleteDownloadedFiles(item)
     clearAutoDlCooldown(item.episodeId)
     recordAutoDlSuccess(item.episode, result.sentJids?.length || targetJids.length, Date.now() - startedAt)
@@ -937,72 +996,77 @@ async function processAutoDlQueueOnce() {
     return { processed: true, episodeId: item.episodeId }
   } catch (err) {
     if (err?.crAutoDlAlreadySent) item.alreadySent = err.crAutoDlAlreadySent
-    // Setup/disco: transitorio, no gasta intentos.
     if (err?.code === 'LOW_DISK' || err?.code === 'NOT_READY') {
       return { processed: false, reason: err.code === 'LOW_DISK' ? 'low_disk' : 'anidl_not_ready' }
     }
-    item.attempts = (item.attempts || 0) + 1
+    const isPermanent = err?.code === 'FILE_TOO_LARGE'
+    item.attempts = isPermanent ? MAX_ATTEMPTS : (item.attempts || 0) + 1
     item.lastError = String(err?.message || err).slice(0, 300)
     runtime.lastError = item.lastError
     runtime.lastErrorAt = Date.now()
     recordAutoDlError(item.episode, err)
     console.error(`[Crunchy-automatic] Falló ${item.episodeId} (intento ${item.attempts}/${MAX_ATTEMPTS}): ${item.lastError}`)
     if (item.attempts >= MAX_ATTEMPTS) {
-      queue.shift()
+      removeQueueItem(item)
       setAutoDlCooldown(item.episodeId, err)
       forgetAutoDlSeen(item.episodeId)
       deleteDownloadedFiles(item)
-      console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${MAX_ATTEMPTS} intentos.`)
-      // Aviso de error: solo al grupo central; los demás quedan limpios.
-      // Un mismo error no se vuelve a avisar en 1 h (ej: token caído).
+      console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${item.attempts} intento(s).`)
       const noticeKey = item.lastError || ''
       if (noticeKey !== runtime.lastErrorNotice || Date.now() - (runtime.lastErrorNoticeAt || 0) >= 3600_000) {
         runtime.lastErrorNotice = noticeKey
         runtime.lastErrorNoticeAt = Date.now()
         const ep = item.episode || {}
         const epLabel = `Episodio ${ep.epNum ?? ''}${ep.seasonNumber > 1 ? ` (T${ep.seasonNumber})` : ''}`
-        void notifyCentralError(`❌ *Error en Crunchy-automatic*\n\n📺 *${ep.series || 'Sin título'}* — ${epLabel}\n💬 ${String(item.lastError || '').slice(0, 300)}\n🗑 Descartado tras ${MAX_ATTEMPTS} intentos.`)
+        void notifyCentralError(`❌ *Error en Crunchy-automatic*\n\n📺 *${ep.series || 'Sin título'}* — ${epLabel}\n💬 ${String(item.lastError || '').slice(0, 300)}\n🗑 Descartado tras ${item.attempts} ${item.attempts === 1 ? 'intento' : 'intentos'}.`)
       }
     }
     saveQueue()
     return { processed: false, reason: 'error', error: item.lastError }
   } finally {
     await removeBoard()
+    if (global.anidlRuntime?.activeJob === workerJob) global.anidlRuntime.activeJob = null
     runtime.running = false
     runtime.current = null
   }
 }
 
+function scheduleWorkerRun(delayMs = WORKER_INTERVAL_MS) {
+  if (!runtime.started || runtime.running || runtime.timer) return
+  runtime.timer = setTimeout(async () => {
+    if (!runtime.timer) return
+    runtime.timer = null
+    let result = null
+    try { result = await processAutoDlQueueOnce() } catch (err) {
+      console.error(`[Crunchy-automatic] Worker: ${err?.message || err}`)
+    } finally {
+      // Si se procesó un episodio y aún hay cola, seguir pronto (2 s) en vez de esperar 20 s.
+      const nextDelay = result?.processed && loadQueue().length > 0 ? 2_000 : WORKER_INTERVAL_MS
+      scheduleWorkerRun(nextDelay)
+    }
+  }, delayMs)
+  runtime.timer.unref?.()
+}
+
 function startAutoDlWorker() {
   if (runtime.started) return
   runtime.started = true
-  const scheduleWorker = (delay = WORKER_INTERVAL_MS) => {
-    if (!runtime.started || runtime.running || runtime.timer) return
-    runtime.timer = setTimeout(async () => {
-      runtime.timer = null
-      try { await processAutoDlQueueOnce() } catch (err) {
-        console.error(`[Crunchy-automatic] Worker: ${err?.message || err}`)
-      } finally {
-        scheduleWorker(WORKER_INTERVAL_MS)
-      }
-    }, delay)
-    runtime.timer.unref?.()
-  }
-  scheduleWorker()
+  scheduleWorkerRun()
   if (!runtime.watchdogTimer) {
     runtime.watchdogTimer = setInterval(() => {
       if (!runtime.started) return
       if (!runtime.timer && !runtime.running) {
         console.warn('[Crunchy-automatic] Watchdog: restaurando el temporizador de cola.')
-        scheduleWorker(1_000)
+        scheduleWorkerRun(1_000)
       }
     }, WATCHDOG_INTERVAL_MS)
     runtime.watchdogTimer.unref?.()
   }
 }
 
-// Crunchyroll-notify comparte sus episodios recién detectados con esta cola.
+// Hooks compartidos con crunchyroll-notify.js
 globalThis.__crAutoDlEnqueue = enqueueAutoDl
+globalThis.__crAutoDlIsQueueFull = () => loadQueue().length >= MAX_QUEUE
 globalThis.__crAutoDlIsEnabled = () => {
   const cfg = loadCfg()
   return cfg.autoDl !== false && getAutoDlTargets(cfg).length > 0
@@ -1014,8 +1078,6 @@ function normalizeGroupJid(jid) {
   return clean.endsWith('@g.us') ? clean : ''
 }
 
-// ID de grupo pasado a mano: acepta `12036...@g.us` o solo los dígitos.
-// Un @lid o @s.whatsapp.net es un usuario, no un grupo: se rechaza.
 function parseGroupArg(raw) {
   if (typeof raw !== 'string') return ''
   const clean = raw.trim()
@@ -1035,7 +1097,6 @@ function normalizeGroupList(jids) {
 }
 
 function getAutoDlTargets(cfg) {
-  // El primer grupo agregado es el central y recibe el episodio primero.
   return normalizeGroupList(cfg.autoDlJids)
 }
 
@@ -1097,6 +1158,7 @@ async function getGroupDisplayName(conn, jid) {
   }
   return 'Nombre no disponible'
 }
+
 async function buildAutoDlStatus(m, conn) {
   const cfg = loadCfg()
   const queue = loadQueue()
@@ -1169,9 +1231,6 @@ async function handler(m, { conn, command, args, isOwner }) {
   const action = sub.replace(/^-/, '')
   const groupJid = getCurrentGroupJid(m)
 
-  // Prueba manual: `cr -test [ID]` — descarga el último episodio (o el ID
-  // que le pases, buscado entre los últimos 50) y lo envía a este chat,
-  // con el mismo renombre del worker. Sirve para ver si AniDL descarga.
   if (action === 'test') {
     if (runtime.running) {
       return conn.sendMessage(m.chat, { text: '⏳ Ya hay una descarga en curso (worker). Espera a que termine y prueba de nuevo.' }, { quoted: m })
@@ -1179,9 +1238,18 @@ async function handler(m, { conn, command, args, isOwner }) {
     if (global.anidlRuntime?.activeJob) {
       return conn.sendMessage(m.chat, { text: '⏳ AniDL está ocupado con otra descarga. Espera a que termine y prueba de nuevo.' }, { quoted: m })
     }
-    const rawId = String(args[1] || '').replace(/[`'"]/g, '').trim()
+
+    // Reservar el lock ANTES de consultar Crunchyroll para evitar que el worker arranque en paralelo.
+    runtime.running = true
+    global.anidlRuntime ??= { activeJob: null }
+    const testJob = { target: { id: args[1] || 'latest' }, startedAt: Date.now(), chat: m.chat, sender: m.sender, source: 'test' }
+    global.anidlRuntime.activeJob = testJob
+
     let ep = null
+    let statusKey = null
+    let statusClosed = false
     try {
+      const rawId = String(args[1] || '').replace(/[`'"]/g, '').trim()
       const fetchLatest = globalThis.__crAutoDlGetLatest || getLatestEpisodes
       if (rawId) {
         const list = await fetchLatest(50)
@@ -1194,64 +1262,58 @@ async function handler(m, { conn, command, args, isOwner }) {
         ep = list[0] || null
         if (!ep) return conn.sendMessage(m.chat, { text: '❌ No encontré episodios recientes en Crunchyroll.' }, { quoted: m })
       }
+      testJob.target.id = ep.id
+
+      const initialStatus = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.`
+      const statusMsg = await conn.sendMessage(m.chat, { text: initialStatus }, { quoted: m })
+      statusKey = statusMsg?.key || null
+      let lastStatusText = initialStatus
+      let lastEditAt = 0
+      let lastStage = null
+
+      const editStatus = async (text, force = false) => {
+        if (statusClosed || !statusKey || text === lastStatusText) return
+        if (!force && Date.now() - lastEditAt < 4000) return
+        lastStatusText = text
+        lastEditAt = Date.now()
+        try { await conn.sendMessage(m.chat, { text, edit: statusKey }) } catch {}
+      }
+      const finishStatus = async (text) => {
+        statusClosed = true
+        if (statusKey) {
+          try { await conn.sendMessage(m.chat, { text, edit: statusKey }); return } catch {}
+        }
+        await conn.sendMessage(m.chat, { text }, { quoted: m })
+      }
+
+      runtime.current = { episodeId: ep.id, series: ep.series || '', epNum: ep.epNum, seasonNumber: ep.seasonNumber, startedAt: Date.now(), progress: null }
+      try {
+        await downloadAndSendEpisode({
+          ep,
+          episodeId: ep.id,
+          targetJids: [m.chat],
+          onProgress: (progress) => {
+            if (runtime.current) runtime.current.progress = progress
+            const stageChanged = progress?.stage !== lastStage
+            lastStage = progress?.stage
+            void editStatus(formatTestStatus(ep, progress), stageChanged)
+          },
+        })
+        statusClosed = true
+        if (statusKey) await conn.sendMessage(m.chat, { delete: statusKey }).catch(() => {})
+        return
+      } catch (err) {
+        const msg = String(err?.message || err).slice(0, 300)
+        const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
+          ? '\n\n💡 Puede ser el token de Crunchyroll: hay que re-hacer el login de AniDL.'
+          : ''
+        await finishStatus(`❌ *Falló la prueba:*\n${msg}${tokenHint}`)
+        return
+      }
     } catch (err) {
       return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
-    }
-
-    // /cr -test limpio: los dos archivos van sin caption (solo el nombre).
-    // El mensaje ⏳ es el tablero del proceso: se edita con cada fase
-    // (descarga, recompresión, subida); al final se borra si todo salió
-    // bien, o se edita con el error si falla. Sin texto ✅.
-    const initialStatus = `⏳ Probando descarga de *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} (${ep.id})…\nEsto tarda unos minutos.`
-    const statusMsg = await conn.sendMessage(m.chat, { text: initialStatus }, { quoted: m })
-    const statusKey = statusMsg?.key || null
-    let lastStatusText = initialStatus
-    let lastEditAt = 0
-    let lastStage = null
-    const editStatus = async (text, force = false) => {
-      if (!statusKey || text === lastStatusText) return
-      if (!force && Date.now() - lastEditAt < 4000) return
-      lastStatusText = text
-      lastEditAt = Date.now()
-      try { await conn.sendMessage(m.chat, { text, edit: statusKey }) } catch {}
-    }
-    // Error: intenta editar el tablero con el fallo; si no se puede, manda mensaje nuevo.
-    const finishStatus = async (text) => {
-      if (statusKey) {
-        try { await conn.sendMessage(m.chat, { text, edit: statusKey }); return } catch {}
-      }
-      await conn.sendMessage(m.chat, { text }, { quoted: m })
-    }
-
-    runtime.running = true
-    runtime.current = { episodeId: ep.id, series: ep.series || '', epNum: ep.epNum, seasonNumber: ep.seasonNumber, startedAt: Date.now(), progress: null }
-    global.anidlRuntime ??= { activeJob: null }
-    const testJob = { target: { id: ep.id }, startedAt: Date.now(), chat: m.chat, sender: m.sender }
-    global.anidlRuntime.activeJob = testJob
-    try {
-      await downloadAndSendEpisode({
-        ep,
-        episodeId: ep.id,
-        targetJids: [m.chat],
-        onProgress: (progress) => {
-          runtime.current.progress = progress
-          // Cambio de fase: editar de inmediato; % dentro de la fase: cada 4 s.
-          const stageChanged = progress?.stage !== lastStage
-          lastStage = progress?.stage
-          editStatus(formatTestStatus(ep, progress), stageChanged)
-        },
-      })
-      // Sin texto ✅: los archivos son la confirmación; se borra el tablero.
-      if (statusKey) await conn.sendMessage(m.chat, { delete: statusKey }).catch(() => {})
-      return
-    } catch (err) {
-      const msg = String(err?.message || err).slice(0, 300)
-      const tokenHint = /token|401|40016|outdated|auth/i.test(msg)
-        ? '\n\n💡 Puede ser el token de Crunchyroll: hay que re-hacer el login de AniDL.'
-        : ''
-      await finishStatus(`❌ *Falló la prueba:*\n${msg}${tokenHint}`)
-      return
     } finally {
+      statusClosed = true
       if (global.anidlRuntime?.activeJob === testJob) global.anidlRuntime.activeJob = null
       runtime.running = false
       runtime.current = null
@@ -1260,8 +1322,6 @@ async function handler(m, { conn, command, args, isOwner }) {
 
   if (action === 'on' || action === 'off') {
     const cfg = loadCfg()
-    // Añadir por ID: `/cr -on 12036...@g.us` o solo los dígitos. Sin ID,
-    // es el grupo actual. Un @lid es un usuario, no un grupo.
     const argJid = parseGroupArg(args[1])
     if (args[1] && !argJid) {
       return conn.sendMessage(m.chat, { text: `❌ Ese ID no es un grupo válido.\n\nUsa el ID del grupo: *120363240729608322@g.us* o solo los números *120363240729608322*.\nUn @lid es un usuario, no un grupo.` }, { quoted: m })
@@ -1269,10 +1329,10 @@ async function handler(m, { conn, command, args, isOwner }) {
     const targetJid = argJid || groupJid
     if (targetJid) {
       cfg.autoDlJids = normalizeGroupList(cfg.autoDlJids)
-      // Activación independiente: solo modifica los destinos de descargas.
-      // La lista targetJids pertenece exclusivamente a crunchyroll-notify.
       if (action === 'on') {
         if (!cfg.autoDlJids.includes(targetJid)) cfg.autoDlJids.push(targetJid)
+        // Reactivar bandera global si antes se usó crdl off.
+        if (cfg.autoDl === false) cfg.autoDl = true
       } else {
         cfg.autoDlJids = cfg.autoDlJids.filter(j => j !== targetJid)
       }
@@ -1297,14 +1357,28 @@ async function handler(m, { conn, command, args, isOwner }) {
     saveCfg(cfg)
     return conn.sendMessage(m.chat, { text: `📥 Auto-descarga global: *${cfg.autoDl ? 'ON ✅' : 'OFF ⏸️'}*` }, { quoted: m })
   }
+
   if (command === 'crdl' && action === 'clear') {
     const queue = loadQueue()
-    const n = queue.length
-    for (const item of queue) deleteDownloadedFiles(item)
-    runtime.queue = []
+    // Si el worker está descargando queue[0], conservar ese item activo y vaciar solo los pendientes.
+    const activeKey = runtime.running && runtime.current?.queued ? runtime.current.key : null
+    const kept = []
+    let removed = 0
+    for (const item of queue) {
+      if (activeKey && item.key === activeKey) {
+        kept.push(item)
+      } else {
+        deleteDownloadedFiles(item)
+        removed++
+      }
+    }
+    runtime.queue = kept
     saveQueue()
-    return conn.sendMessage(m.chat, { text: `🗑 Cola de auto-descarga vaciada (${n} episodio(s) descartados).` }, { quoted: m })
+    return conn.sendMessage(m.chat, {
+      text: `🗑 Cola de auto-descarga vaciada (${removed} episodio(s) descartados${kept.length ? '; la descarga en curso continúa' : ''}).`,
+    }, { quoted: m })
   }
+
   if (sub && !(action === 'dl' && command === 'cr')) {
     return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*.' }, { quoted: m })
   }
@@ -1317,7 +1391,6 @@ handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'crdl [on|off|cl
 handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
-// Exportados para pruebas locales (el cargador solo usa el default).
 export { enqueueAutoDl, processAutoDlQueueOnce, loadQueue, buildAutoDlFileName, parseSeasonText, resolveSeason, getCoverImage, buildAutoDlOptions, AUTO_DL_VARIANTS, downloadAndSendEpisode, formatTestStatus, formatAutoDlStatus }
 
 if (!IS_TEST_CONTEXT) startAutoDlWorker()

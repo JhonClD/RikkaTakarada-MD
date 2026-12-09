@@ -59,5 +59,6 @@ handler.help = ['kickall']
 handler.tags = ['group']
 handler.command = /^(kickall|purge)$/i
 handler.group = true
+handler.hidden = true // No se muestra en el menú (el comando sigue funcionando)
 
 export default handler

@@ -14,6 +14,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { downloadKey, hasDownload, startDownload } from '../../../src/rikka-support/funcion/download-registry.js'
@@ -38,6 +39,15 @@ const VOE_MIRRORS = [
 
 const PROXY_URL = String(process.env.HDL_PROXY_URL || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '').trim()
 const ONEFICHIER_API_KEY = String(process.env.ONEFICHIER_API_KEY || '').trim()
+
+// Respaldo cuando hentaila.com bloquea la IP del servidor (403): Firecrawl lee
+// la página desde su infraestructura y devuelve el HTML.
+// La clave NO va en el repo: variable de entorno FIRECRAWL_API_KEY o archivo
+// solo en el host en tmp/firecrawl-api-key.txt (igual que el Client ID de MAL
+// en tmp/cr-notify/mal-client-id.txt). Sin clave, Firecrawl funciona en modo
+// keyless pero con límite de uso y se satura rápido.
+const FIRECRAWL_API_URL = 'https://api.firecrawl.dev/v2/scrape'
+const FIRECRAWL_KEY_FILE = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'), 'tmp', 'firecrawl-api-key.txt')
 
 const PAGE_TIMEOUT_MS = 20_000
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000
@@ -307,6 +317,48 @@ function cacheSet(url, html) {
   htmlCache.set(url, { html, ts: Date.now() })
 }
 
+function readFirecrawlApiKey() {
+  const fromEnv = String(process.env.FIRECRAWL_API_KEY || '').trim()
+  if (fromEnv) return fromEnv
+  try {
+    return fs.readFileSync(FIRECRAWL_KEY_FILE, 'utf-8').trim()
+  } catch { return '' }
+}
+
+export async function fetchViaFirecrawl(url, signal) {
+  const apiKey = readFirecrawlApiKey()
+  const res = await globalThis.fetch(FIRECRAWL_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    },
+    body: JSON.stringify({ url, formats: ['html'], onlyMainContent: false }),
+    signal: combineSignal(signal, PAGE_TIMEOUT_MS * 3),
+  })
+  const json = await res.json().catch(() => null)
+  if (!res.ok || !json?.success) {
+    const detail = String(json?.error || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+    const err = new Error(`Firecrawl HTTP ${res.status}${detail ? `: ${detail}` : ''}`)
+    err.status = res.status
+    throw err
+  }
+  let html = String(json?.data?.html || '')
+  if (!html || html.length < 200) throw new Error('Firecrawl devolvió HTML vacío')
+  // Firecrawl absolutiza los enlaces (https://hentaila.com/media/...); el plugin
+  // espera hrefs relativos (/media/...). Se restauran solo en hrefs; el resto
+  // (og:image, etc.) queda absoluto como lo entrega el sitio.
+  html = html
+    .replace(/href="https:\/\/hentaila\.com\//g, 'href="/')
+    .replace(/href='https:\/\/hentaila\.com\//g, "href='/")
+  if (isCloudflareBlocked(html)) {
+    const err = new Error('Firecrawl devolvió desafío anti-bot (Cloudflare)')
+    err.status = 403
+    throw err
+  }
+  return html
+}
+
 export async function fetchText(url, options = {}) {
   const { cache = true, headers = {}, timeout = PAGE_TIMEOUT_MS, signal } = options
   if (cache) {
@@ -348,6 +400,19 @@ export async function fetchText(url, options = {}) {
     }
 
     if (attempt === 0) await sleep(700, signal)
+  }
+
+  // Último recurso cuando hentaila.com bloquea la IP del servidor (403):
+  // Firecrawl lee la página desde su infraestructura y devuelve el HTML.
+  if (isHentaiLa && lastError?.status === 403) {
+    try {
+      const html = await fetchViaFirecrawl(url, signal)
+      if (cache) cacheSet(url, html)
+      return html
+    } catch (fcErr) {
+      if (signal?.aborted) throw createAbortError()
+      console.warn(`[HDL] Firecrawl tampoco pudo con ${url}: ${fcErr.message}`)
+    }
   }
 
   throw lastError || new Error(`No se pudo obtener ${url}`)
@@ -433,7 +498,11 @@ function parseSeriesInfo(html, slug) {
     .trim()
   const title = h1 || cleanedTitle || slug.replace(/-/g, ' ')
 
-  const cover = $('meta[property="og:image"]').attr('content')?.trim() || null
+  // Firecrawl quita el <head> (sin og:image): la portada está como <img> en
+  // cdn.hentaila.com/covers/<id>.jpg
+  const coverImg = $('img[src*="/covers/"]').first()
+  const cover = $('meta[property="og:image"]').attr('content')?.trim() ||
+    coverImg.attr('src')?.trim() || coverImg.attr('data-src')?.trim() || null
   const desc = (
     $('meta[property="og:description"]').attr('content') ||
     $('meta[name="description"]').attr('content') ||
@@ -1795,8 +1864,19 @@ async function downloadAndSend(m, conn, mediaUrl, info, episode, react, signal, 
     throw err
   }
 
-  const links = parseEpisodeLinks(html)
-  const servers = buildServerQueue(links)
+  let links = parseEpisodeLinks(html)
+  let servers = buildServerQueue(links)
+  if (!servers.length) {
+    // La página del episodio carga los servidores por JS (SvelteKit): el HTML
+    // que devuelve Firecrawl no los trae, pero su __data.json sí.
+    try {
+      const dataJson = await fetchText(`${mediaUrl}/__data.json`, { signal })
+      links = parseEpisodeLinks(dataJson)
+      servers = buildServerQueue(links)
+    } catch (err) {
+      console.warn(`[HDL] __data.json de ${mediaUrl} falló: ${err.message}`)
+    }
+  }
   if (!servers.length) {
     return replyError(`❌ No se encontraron servidores de descarga.\n🔗 ${mediaUrl}`)
   }
