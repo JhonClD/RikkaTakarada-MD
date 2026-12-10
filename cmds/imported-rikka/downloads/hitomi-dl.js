@@ -57,8 +57,12 @@ const GG_CACHE_FILE = path.join(os.tmpdir(), 'hitomi-gg-cache.json')
 
 const PAGE_TIMEOUT_MS = 20_000
 const IMAGE_TIMEOUT_MS = 20_000
-const GG_TTL_MS = 6 * 60 * 60 * 1000
-const GG_DISK_TTL_MS = 24 * 60 * 60 * 1000
+// gg.js rota: el `b` (prefijo de la URL de imagen) y los cases del switch
+// cambian cada ~2 h. Con caché de 6 h/24 h las URLs salían 404 y TODAS las
+// páginas fallaban (visto en vivo 2026-12-09 23:01: 0/8 en `fun`). TTL de
+// 30 min (lo que recomienda el análisis del sitio) + refresco al 404.
+const GG_TTL_MS = 30 * 60 * 1000
+const GG_DISK_TTL_MS = 30 * 60 * 1000
 const PAGE_SIZE = 25
 const IMAGE_CONCURRENCY = 4
 const META_CONCURRENCY = 6
@@ -163,38 +167,51 @@ function parseGgJs(src) {
   const text = String(src || '')
   const bMatch = text.match(/b:\s*'([^']+)'/)
   if (!bMatch) throw new Error('gg.js sin `b:`')
-  // `m` devuelve 1 solo para los case listados antes de `o = 1; break;`
-  const head = text.split('o = 1; break;')[0]
+  // `m` es: var o = <init>; switch (g) { case ...: o = <set>; break; }
+  // return o. El formato ROTA con cada regeneración: a veces init=0/set=1,
+  // a veces init=1/set=0 (visto 2026-12-09 23:04: el parse viejo asumía
+  // init=0/set=1 y con init=1/set=0 TODAS las URLs salían 404 porque el
+  // subdominio quedaba al revés). Se lee el formato real, no se asume.
+  const initMatch = text.match(/var o\s*=\s*([01]);/)
+  const setMatch = text.match(/o\s*=\s*([01]);\s*break;/)
+  if (!initMatch || !setMatch) throw new Error('gg.js sin `o`')
+  const defaultValue = Number(initMatch[1])
+  const caseValue = Number(setMatch[1])
+  const head = text.split(`o = ${caseValue}; break;`)[0]
   const cases = new Set([...head.matchAll(/case (\d+):/g)].map((m) => Number(m[1])))
   if (!cases.size) throw new Error('gg.js sin cases')
-  return { b: bMatch[1], cases: [...cases], ts: Date.now() }
+  return { b: bMatch[1], cases: [...cases], caseValue, defaultValue, ts: Date.now() }
 }
 
-async function getGg(signal) {
-  if (ggCache && Date.now() - ggCache.ts < GG_TTL_MS) return ggCache
-  try {
-    const disk = JSON.parse(await fsp.readFile(GG_CACHE_FILE, 'utf-8'))
-    if (disk?.b && Array.isArray(disk?.cases) && disk.cases.length && Date.now() - (disk.ts || 0) < GG_DISK_TTL_MS) {
-      ggCache = { b: disk.b, cases: new Set(disk.cases), ts: disk.ts }
-      return ggCache
-    }
-  } catch { }
+async function getGg(signal, force = false) {
+  if (!force && ggCache && Date.now() - ggCache.ts < GG_TTL_MS) return ggCache
+  if (!force) {
+    try {
+      const disk = JSON.parse(await fsp.readFile(GG_CACHE_FILE, 'utf-8'))
+      if (disk?.b && Array.isArray(disk?.cases) && disk.cases.length && Date.now() - (disk.ts || 0) < GG_DISK_TTL_MS) {
+        ggCache = { b: disk.b, cases: new Set(disk.cases), caseValue: disk.caseValue ?? 1, defaultValue: disk.defaultValue ?? 0, ts: disk.ts }
+        return ggCache
+      }
+    } catch { }
+  }
   const res = await globalThis.fetch(GG_URL, {
     headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS, Referer: `${BASE}/` },
     signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
   })
   if (!res.ok) throw new Error(`gg.js HTTP ${res.status}`)
   const parsed = parseGgJs(await res.text())
-  ggCache = { b: parsed.b, cases: new Set(parsed.cases), ts: parsed.ts }
+  ggCache = { b: parsed.b, cases: new Set(parsed.cases), caseValue: parsed.caseValue, defaultValue: parsed.defaultValue, ts: parsed.ts }
   await fsp.writeFile(GG_CACHE_FILE, JSON.stringify(parsed)).catch(() => {})
   return ggCache
 }
 
 // g = parseInt(último char + 2 anteriores del hash, 16); s es ese mismo
-// número en decimal. Fórmula de common.js (url_from_hash + url_from_url).
+// número en decimal. Fórmula de common.js (url_from_hash + url_from_url):
+// m(g) = caseValue si g está en los cases, defaultValue si no; sub = w(1+m).
 function buildImageUrl(hash, gg) {
   const g = parseInt(hash.slice(-1) + hash.slice(-3, -1), 16)
-  const sub = `w${1 + (gg.cases.has(g) ? 1 : 0)}`
+  const m = gg.cases.has(g) ? (gg.caseValue ?? 1) : (gg.defaultValue ?? 0)
+  const sub = `w${1 + m}`
   return `https://${sub}.gold-usergeneratedcontent.net/${gg.b}${g}/${hash}.webp`
 }
 
@@ -527,11 +544,12 @@ async function pickRandomGalleryId(signal) {
 
 // ---------- descarga de imágenes ----------
 
-async function downloadImage(url, destPath, signal) {
+async function downloadImage(url, destPath, signal, onNotFound) {
   let lastError = null
+  let currentUrl = url
   for (let attempt = 0; attempt < IMAGE_ATTEMPTS; attempt++) {
     try {
-      const res = await globalThis.fetch(url, {
+      const res = await globalThis.fetch(currentUrl, {
         headers: {
           'User-Agent': FALLBACK_UA,
           Referer: `${BASE}/`,
@@ -550,6 +568,14 @@ async function downloadImage(url, destPath, signal) {
       if (signal?.aborted) throw createAbortError()
       lastError = err
       await fsp.rm(destPath, { force: true }).catch(() => {})
+      // 404 = la URL caducó: el `b` (y los cases) de gg.js rotan cada ~2 h.
+      // Refrescar gg y rearmar la URL antes de reintentar.
+      if (err.message.includes('HTTP 404') && onNotFound) {
+        try {
+          const freshUrl = await onNotFound()
+          if (freshUrl && freshUrl !== currentUrl) currentUrl = freshUrl
+        } catch { }
+      }
       if (attempt + 1 < IMAGE_ATTEMPTS) await sleep(1000 * (attempt + 1), signal)
     }
   }
@@ -991,8 +1017,22 @@ async function runGalleryDownload(m, conn, id, react) {
       return conn.sendMessage(m.chat, { text: `❌ La galería *${id}* no trae imágenes descargables.` }, { quoted: m })
     }
     const { title, artists } = galleryDisplayName(info)
-    const gg = await getGg(signal)
-    const urls = files.map((f) => buildImageUrl(f.hash, gg))
+    let currentGg = await getGg(signal)
+    const urls = files.map((f) => buildImageUrl(f.hash, currentGg))
+    // Si el `b` de gg.js rota a mitad de la descarga, las URLs salen 404:
+    // al primer 404 se refresca gg (una sola vez, aunque fallen varias a la
+    // vez) y se rearma la URL de esa página.
+    let ggRefresh = null
+    const rebuildUrl = async (file) => {
+      if (!ggRefresh) {
+        ggRefresh = (async () => {
+          try { currentGg = await getGg(signal, true) } finally { ggRefresh = null }
+          return currentGg
+        })()
+      }
+      await ggRefresh
+      return buildImageUrl(file.hash, currentGg)
+    }
     // Botón de Download de la página: se scrapea y se baja lo mismo que
     // baja el botón (las imágenes de galleryinfo, una por una, al ZIP).
     const hasButton = await scrapeDownloadButton(id, signal)
@@ -1034,7 +1074,7 @@ async function runGalleryDownload(m, conn, id, react) {
         const zipName = String(file.name).replace(/\.[^.]*$/, '.webp')
         const dest = path.join(workDir, `${String(i + 1).padStart(3, '0')}_${zipName}`)
         try {
-          const size = await downloadImage(urls[i], dest, signal)
+          const size = await downloadImage(urls[i], dest, signal, () => rebuildUrl(file))
           const crc = await crc32OfFile(dest)
           entries[i] = { name: zipName, path: dest, size, crc }
           done++
