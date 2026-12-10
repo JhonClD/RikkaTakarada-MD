@@ -39,7 +39,10 @@ const SERVICE = 'hitomi'
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 const BASE_HEADERS = { 'Accept-Language': 'es-419,es;q=0.9,en-US;q=0.8,en;q=0.7' }
 const FIRECRAWL_API_URL = 'https://api.firecrawl.dev/v2/scrape'
-const FIRECRAWL_KEY_FILE = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'), 'tmp', 'firecrawl-api-key.txt')
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+const FIRECRAWL_KEY_FILE = path.join(ROOT_DIR, 'tmp', 'firecrawl-api-key.txt')
+const FUN_SEEN_FILE = path.join(ROOT_DIR, 'src', 'database', 'hitomi-fun-seen.json')
+const FUN_SEEN_MAX = 500
 const GG_CACHE_FILE = path.join(os.tmpdir(), 'hitomi-gg-cache.json')
 
 const PAGE_TIMEOUT_MS = 20_000
@@ -330,6 +333,68 @@ async function fetchNozomiPage(file, pageUrl, page, signal) {
     ids = await fetchIdsViaFirecrawl(pageUrl, signal)
   }
   return fetchItemsForIds(ids, signal)
+}
+
+// ---------- /hitomi fun: galería aleatoria sin repetir ----------
+
+// IDs ya tocados por `fun`, en disco (últimos FUN_SEEN_MAX) para que no se
+// repita ni aunque el bot reinicie. Si el archivo no se puede guardar, la
+// deduplicación queda solo en memoria para esta sesión.
+let funSeenCache = null
+async function loadFunSeen() {
+  if (funSeenCache) return funSeenCache
+  funSeenCache = new Set()
+  try {
+    const data = JSON.parse(await fsp.readFile(FUN_SEEN_FILE, 'utf8'))
+    if (Array.isArray(data?.ids)) for (const id of data.ids) funSeenCache.add(Number(id))
+  } catch { }
+  return funSeenCache
+}
+async function saveFunSeen() {
+  try {
+    const ids = [...funSeenCache].slice(-FUN_SEEN_MAX)
+    await fsp.mkdir(path.dirname(FUN_SEEN_FILE), { recursive: true })
+    await fsp.writeFile(FUN_SEEN_FILE, JSON.stringify({ ids }), 'utf8')
+  } catch (err) {
+    console.warn(`[HITOMI] No se pudo guardar el historial de fun: ${err.message}`)
+  }
+}
+
+// Elige una galería al azar del índice completo (`index-all`): lee el total
+// con un Range 0-3, toma una página al azar y un ID al azar de esa página.
+// Reintenta si el ID ya salió en `fun` antes.
+async function pickRandomGalleryId(signal) {
+  const file = 'index-all'
+  const url = `${LTN}/n/${file}.nozomi`
+  let total = 0
+  try {
+    const res = await globalThis.fetch(url, {
+      headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS, Referer: `${BASE}/`, Range: 'bytes=0-3' },
+      signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+    })
+    const cr = res.headers.get('content-range') || ''
+    const m = cr.match(/\/(\d+)\s*$/)
+    if (m) total = Number(m[1])
+    if (!total) total = Number(res.headers.get('content-length')) || 0
+  } catch (err) {
+    console.warn(`[HITOMI] fun: no pude leer el total del índice: ${err.message}`)
+  }
+  if (!total || total < PAGE_SIZE * 4) throw new Error('No pude saber cuántas galerías hay (índice no disponible)')
+  const totalPages = Math.ceil(total / 4 / PAGE_SIZE)
+  const seen = await loadFunSeen()
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const page = 1 + Math.floor(Math.random() * totalPages)
+    const ids = await fetchNozomiIds(file, page, signal)
+    if (!ids.length) continue
+    const id = ids[Math.floor(Math.random() * ids.length)]
+    if (!seen.has(id)) {
+      seen.add(id)
+      if (seen.size > FUN_SEEN_MAX) funSeenCache = new Set([...seen].slice(-FUN_SEEN_MAX))
+      await saveFunSeen()
+      return id
+    }
+  }
+  throw new Error('No encontré una galería nueva para fun, inténtalo de nuevo')
 }
 
 // Resuelve un nombre de autor o grupo sin enlace: prueba
@@ -674,6 +739,7 @@ function createReactionController(conn, m) {
 function parseHitomiInput(rawText) {
   const text = String(rawText || '').trim()
   if (!text) return null
+  if (/^fun$/i.test(text)) return { kind: 'fun' }
   const indexMatch = text.match(/hitomi\.la\/index-([a-z]+)(?:\.html)?(?:\?page=(\d+))?/i)
   if (indexMatch) {
     return { kind: 'index', lang: indexMatch[1].toLowerCase(), page: Math.max(1, Number(indexMatch[2]) || 1) }
@@ -947,15 +1013,18 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | índice | autor>\n\n` +
       `*Ejemplos:*\n` +
       `• ${usedPrefix}${command} 148911\n` +
-      `• ${usedPrefix}${command} ${BASE}/manga/meguro-rinu-español-148911.html\n` +
-      `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472 _(lista esa página)_\n` +
-      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html _(galerías del autor)_\n` +
-      `• ${usedPrefix}${command} 18master _(por nombre de autor o grupo, pág. 1)_\n` +
-      `• ${usedPrefix}${command} 18master 2 _(pág. 2)_`,
+      `• ${usedPrefix}${command} ${BASE}/galleries/148911.html _(con link)_\n` +
+      `• ${usedPrefix}${command} fun _(una galería aleatoria)_`,
     )
   }
 
   try {
+    if (parsed.kind === 'fun') {
+      await react('🎲')
+      const id = await pickRandomGalleryId(null)
+      await runGalleryDownload(m, conn, id, react)
+      return
+    }
     if (parsed.kind === 'gallery') {
       await runGalleryDownload(m, conn, parsed.id, react)
       return
@@ -1015,7 +1084,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi <nombre de autor>']
+handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi <nombre de autor>', 'hitomi fun']
 handler.tags = ['nsfw']
 handler.command = /^(hitomi|hitomidl)$/i
 
