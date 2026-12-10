@@ -1,9 +1,8 @@
 // hitomi-dl.js — Descarga galerías de hitomi.la (doujinshi / manga / CG)
-// como PDF con las páginas dentro (el webp se convierte a JPEG con ffmpeg
-// porque el PDF no admite webp; si el PDF falla, cae al ZIP de antes).
-// El botón de descarga de Hitomi NO baja un ZIP del servidor: baja las
-// imágenes una por una (1/s) y las zipea en el navegador, así que el plugin
-// hace lo mismo directo (4 a la vez) sin pasar por el navegador.
+// como PDF: primero descarga el ZIP de Download (las páginas webp con su
+// nombre, igual que el botón de Hitomi) y el PDF se hace desde ese ZIP (el
+// webp se convierte a JPEG con ffmpeg porque el PDF no admite webp). Si la
+// conversión falla, se manda el ZIP tal cual.
 // También lista páginas del índice y galerías por autor o grupo, por enlace
 // o por nombre (`/hitomi 18master`).
 //
@@ -25,6 +24,7 @@
 //  - El ZIP se escribe a mano (solo store, sin compresión: el webp ya viene
 //    comprimido) para no depender de ninguna librería ni del binario `zip`.
 import { randomBytes } from 'node:crypto'
+import { inflateRawSync } from 'node:zlib'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -557,6 +557,61 @@ async function buildZipStoreOnly(zipPath, entries) {
   }
 }
 
+// Extrae las entradas de un ZIP (método 0 store o 8 deflate) a `destDir`.
+// Devuelve [{ name, path }] en el orden del directorio central.
+async function extractZipEntries(zipPath, destDir, signal) {
+  const fh = await fsp.open(zipPath, 'r')
+  try {
+    const { size } = await fh.stat()
+    if (size < 22) throw new Error('ZIP demasiado pequeño')
+    const tailLen = Math.min(size, 65557 + 22)
+    const tail = Buffer.alloc(tailLen)
+    await fh.read(tail, 0, tailLen, size - tailLen)
+    let eocd = -1
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+    }
+    if (eocd < 0) throw new Error('ZIP sin fin de directorio central')
+    const totalEntries = tail.readUInt16LE(eocd + 10)
+    const cdSize = tail.readUInt32LE(eocd + 12)
+    const cdOffset = tail.readUInt32LE(eocd + 16)
+    const cd = Buffer.alloc(cdSize)
+    await fh.read(cd, 0, cdSize, cdOffset)
+    const out = []
+    let p = 0
+    for (let n = 0; n < totalEntries; n++) {
+      if (cd.readUInt32LE(p) !== 0x02014b50) throw new Error('Directorio central corrupto')
+      const method = cd.readUInt16LE(p + 10)
+      const compSize = cd.readUInt32LE(p + 20)
+      const nameLen = cd.readUInt16LE(p + 28)
+      const extraLen = cd.readUInt16LE(p + 30)
+      const commentLen = cd.readUInt16LE(p + 32)
+      const localOff = cd.readUInt32LE(p + 42)
+      const name = cd.toString('utf8', p + 46, p + 46 + nameLen)
+      p += 46 + nameLen + extraLen + commentLen
+      const lh = Buffer.alloc(30)
+      await fh.read(lh, 0, 30, localOff)
+      if (lh.readUInt32LE(0) !== 0x04034b50) throw new Error('Cabecera local corrupta')
+      const dataOff = localOff + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28)
+      const comp = Buffer.alloc(compSize)
+      await fh.read(comp, 0, compSize, dataOff)
+      let data
+      if (method === 0) data = comp
+      else if (method === 8) data = inflateRawSync(comp)
+      else throw new Error(`Método ZIP ${method} no soportado`)
+      const safeName = path.basename(name)
+      const dest = path.join(destDir, safeName)
+      await fsp.writeFile(dest, data)
+      out.push({ name: safeName, path: dest })
+      if (signal?.aborted) throw createAbortError()
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    return out
+  } finally {
+    await fh.close()
+  }
+}
+
 // ---------- PDF (las galerías se entregan en PDF, no en ZIP) ----------
 
 // PDF a mano, sin librerías: una página por imagen JPEG (A4 vertical, la
@@ -806,6 +861,7 @@ async function runGalleryDownload(m, conn, id, react) {
   const signal = controller.signal
   let tmpDir = null
   let outPath = null
+  let zipPath = null
 
   try {
     await react('⏳')
@@ -896,24 +952,32 @@ async function runGalleryDownload(m, conn, id, react) {
       }, { quoted: m })
     }
 
-    // La galería se entrega en PDF directo de las imágenes (sin ZIP
-    // intermedio, que era trabajo doble); si el PDF falla, cae al ZIP.
+    // Primero se descarga el ZIP de Download (igual que el botón de Hitomi:
+    // las páginas webp con su nombre) y el PDF se hace desde ese ZIP. Si la
+    // conversión falla, se manda el ZIP tal cual.
     await react('📄')
     let outName = null
     let outMime = null
     let outSize = 0
     let pdfFailed = false
+    const zipName = sanitizeFilename(`${title} [hitomi-${id}].zip`)
+    zipPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${zipName}`)
+    await buildZipStoreOnly(zipPath, okEntries)
     try {
       if (statusKey) {
-        await conn.sendMessage(m.chat, { text: `📄 *${title}*\nConvirtiendo ${okEntries.length} páginas a PDF...`, edit: statusKey }).catch(() => {})
+        await conn.sendMessage(m.chat, { text: `📄 *${title}*\nConvirtiendo el ZIP a PDF (${okEntries.length} páginas)...`, edit: statusKey }).catch(() => {})
       }
-      const jpegs = new Array(okEntries.length).fill(null)
+      const extractDir = path.join(workDir, 'zip')
+      await fsp.mkdir(extractDir, { recursive: true })
+      const zipEntries = await extractZipEntries(zipPath, extractDir, signal)
+      if (!zipEntries.length) throw new Error('El ZIP salió vacío')
+      const jpegs = new Array(zipEntries.length).fill(null)
       let nextJpeg = 0
-      const converters = Array.from({ length: Math.min(PDF_CONCURRENCY, okEntries.length) }, async () => {
-        while (nextJpeg < okEntries.length) {
+      const converters = Array.from({ length: Math.min(PDF_CONCURRENCY, zipEntries.length) }, async () => {
+        while (nextJpeg < zipEntries.length) {
           if (signal.aborted) throw createAbortError()
           const i = nextJpeg++
-          const entry = okEntries[i]
+          const entry = zipEntries[i]
           const jpgPath = path.join(workDir, `${String(i + 1).padStart(3, '0')}.jpg`)
           await webpToJpeg(entry.path, jpgPath, signal)
           const jpeg = await fsp.readFile(jpgPath)
@@ -934,9 +998,6 @@ async function runGalleryDownload(m, conn, id, react) {
       if (signal.aborted) throw createAbortError()
       console.warn(`[HITOMI] PDF falló (${err.message}), enviando ZIP...`)
       pdfFailed = true
-      const zipName = sanitizeFilename(`${title} [hitomi-${id}].zip`)
-      const zipPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${zipName}`)
-      await buildZipStoreOnly(zipPath, okEntries)
       outSize = (await fsp.stat(zipPath)).size
       outPath = zipPath
       outName = zipName
@@ -994,6 +1055,7 @@ async function runGalleryDownload(m, conn, id, react) {
     release()
     if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     if (outPath) await fsp.rm(outPath, { force: true }).catch(() => {})
+    if (zipPath && zipPath !== outPath) await fsp.rm(zipPath, { force: true }).catch(() => {})
   }
 }
 
