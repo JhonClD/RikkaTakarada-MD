@@ -4,7 +4,7 @@
 
 ### Bot modular de WhatsApp con Node.js y Baileys
 
-<img src="./src/rikka-support/assets/menu.png" alt="Menú de Rikka Takarada MD" width="680">
+<img src="./src/assets/menu.png" alt="Menú de Rikka Takarada MD" width="680">
 
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](./LICENSE)
@@ -77,7 +77,7 @@ Para el código de vinculación, introduce el número en formato internacional, 
 
 ## Comandos y módulos
 
-Los comandos se encuentran en `cmds/imported-rikka/`, agrupados por función:
+Los comandos se encuentran en `cmds/`, agrupados por función:
 
 | Carpeta | Ejemplos de funciones |
 |---|---|

@@ -1,0 +1,471 @@
+import fetch from 'node-fetch'
+import { fetch as driveFetch } from 'undici'
+import fs from 'fs'
+import path from 'path'
+import os from 'os'
+import { pipeline } from 'stream/promises'
+import { Readable, Transform } from 'stream'
+import { listFiles, downloadFile, getFileMetadata } from 'better-gdrive'
+import animeInfoHandler from '../anime/search-animeinfo.js'
+import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
+import {
+  buildAniDDriveMetadata,
+  isGenericAnimeLabel,
+  repairMojibake,
+  resolveAniDAnimeTitles,
+} from '../../src/libraries/anid-drive-info.js'
+
+async function compatibleDriveFetch(...args) {
+  const response = await driveFetch(...args)
+  const body = response.body
+  if (body && typeof body.getReader !== 'function' && typeof body.pipe === 'function') {
+    return new Response(Readable.toWeb(body), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    })
+  }
+  return response
+}
+
+import { downloadKey, hasDownload, startDownload, finishDownload } from '../../src/funcion/download-registry.js'
+
+const MAX_SIZE = 2 * 1024 ** 3
+const MAX_FOLDER_FILES = 25
+const IDLE_TIMEOUT = 60000
+const EDIT_INTERVAL = 3000
+const ANID_AI_COOLDOWN_MS = 15 * 60 * 1000
+let anidAiCooldownUntil = 0
+const SIZE_LIMIT_MESSAGE =
+  '⚠️ ʟíᴍɪᴛᴇ ᴅᴇ ᴛᴀᴍᴀñᴏ sᴜᴘᴇʀᴀᴅᴏ 🧸\n\n' +
+  'ᴇʟ *ᴀʀᴄʜɪᴠᴏ* sᴜᴘᴇʀó ᴇʟ ʟíᴍɪᴛᴇ ᴅᴇ `2 ɢʙ` ᴅᴇ ᴡʜᴀᴛsᴀᴘᴘ.\n' +
+  '*ᴇsᴛᴀᴅᴏ:* 🚫 ɴᴏ sᴇ ᴇɴᴠɪó.'
+const RESTRICTED_ACCESS_MESSAGE =
+  '🔒 ᴀᴄᴄᴇsᴏ ʀᴇsᴛʀɪɴɢɪᴅᴏ 🧸\n\n' +
+  'ʟᴀ *ᴄᴀʀᴘᴇᴛᴀ* ᴏ ᴇʟ *ᴀʀᴄʜɪᴠᴏ* ɴᴏ ᴇs ᴘúʙʟɪᴄᴏ.\n' +
+  '*sᴏʟᴜᴄɪóɴ:* ᴄᴀᴍʙɪᴀ ʟᴏs ᴘᴇʀᴍɪsᴏs ᴇɴ ᴅʀɪᴠᴇ ᴀ "ᴄᴜᴀʟǫᴜɪᴇʀ ᴘᴇʀsᴏɴᴀ ᴄᴏɴ ᴇʟ ᴇɴʟᴀᴄᴇ".'
+
+function fmtBytes(b) {
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB'
+  if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB'
+  return (b / 1024).toFixed(2) + ' KB'
+}
+
+function progressBar(pct, width = 16) {
+  const filled = Math.round(width * pct / 100)
+  return '█'.repeat(filled) + '░'.repeat(width - filled)
+}
+
+function buildStatus(emoji, label, pct, done, total, speed) {
+  if (total > 0) {
+    return (
+      `${emoji} *${label}*\n` +
+      `\`[${progressBar(pct)}] ${pct.toFixed(1)}%\`\n` +
+      `📦 ${fmtBytes(done)} / ${fmtBytes(total)}\n` +
+      `⚡ ${fmtBytes(speed)}/s`
+    )
+  }
+  return (
+    `${emoji} *${label}*\n` +
+    `📦 ${fmtBytes(done)}\n` +
+    `⚡ ${fmtBytes(speed)}/s`
+  )
+}
+
+function sanitize(name) {
+  return repairMojibake(name).replace(/[/\\:*?"<>|\x00-\x1f]/g, '_').slice(0, 200)
+}
+
+async function sendAniDAnimeInfo(m, { conn, usedPrefix, files, rawFolderTitle = '', folderTitle = '', isFolder = true, signal }) {
+  const { candidates } = await resolveAniDAnimeTitles({
+    files,
+    rawFolderTitle,
+    folderTitle,
+    isFolder,
+    isCooldownActive: () => Date.now() < anidAiCooldownUntil,
+    onRateLimit: () => {
+      anidAiCooldownUntil = Date.now() + ANID_AI_COOLDOWN_MS
+    },
+    signal,
+  })
+
+  if (!candidates.length) {
+    console.log(`[aniD] ℹ️ No se detectó título en ${isFolder ? 'carpeta ni archivos' : 'el archivo'}; se omite la ficha del anime.`)
+    return false
+  }
+
+  const aniDMetadata = buildAniDDriveMetadata(files, rawFolderTitle || folderTitle)
+  for (const candidate of candidates) {
+    if (signal?.aborted) return false
+    console.log(`[aniD] 🔎 Buscando ficha de anime (${isFolder ? 'carpeta' : 'archivo'}): ${candidate}`)
+    const sent = await animeInfoHandler(m, {
+      conn,
+      text: candidate,
+      usedPrefix,
+      command: 'animeinfo',
+      silentNotFound: true,
+      forceSynopsisSummary: true,
+      aniDMetadata,
+    })
+    if (sent) return true
+  }
+
+  console.log(`[aniD] ℹ️ AniList no devolvió ficha para los candidatos: ${candidates.join(' | ')}`)
+  return false
+}
+
+async function getDriveFolderTitle(url, signal) {
+  try {
+    const response = await fetch(url, {
+      signal,
+      headers: { 'user-agent': 'Mozilla/5.0 (compatible; RikkaTakaradaMD/1.0)' },
+    })
+    if (!response.ok) return { title: '', rawTitle: '' }
+    const html = await response.text()
+    const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+    if (!match) return { title: '', rawTitle: '' }
+    const rawTitle = repairMojibake(match[1])
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+      .replace(/&#x([\da-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
+      .replace(/\s*[-–—|]\s*Google Drive\s*$/i, '')
+      .trim()
+    return {
+      rawTitle,
+      title: isGenericAnimeLabel(rawTitle) ? '' : rawTitle,
+    }
+  } catch {
+    return { title: '', rawTitle: '' }
+  }
+}
+
+function isAbort(e) {
+  return (
+    e?.name === 'AbortError' ||
+    e?.name === 'CanceledError' ||
+    e?.code === 'ERR_CANCELED' ||
+    e?.code === 'ABORT_ERR' ||
+    e?.type === 'aborted' ||
+    e?.message === 'Aborted'
+  )
+}
+
+function createSpeedSampler(windowSize = 5) {
+  const samples = []
+  return {
+    sample(bytes, elapsedMs) {
+      const speed = bytes / (elapsedMs / 1000 || 0.001)
+      samples.push(speed)
+      if (samples.length > windowSize) samples.shift()
+      return samples.reduce((a, b) => a + b, 0) / samples.length
+    }
+  }
+}
+
+function makeWatchdog(controller) {
+  let last = Date.now()
+  const timer = setInterval(() => {
+    if (Date.now() - last > IDLE_TIMEOUT) {
+      controller.abort()
+      clearInterval(timer)
+    }
+  }, 5000)
+  timer.unref?.()
+  return {
+    ping() { last = Date.now() },
+    stop() { clearInterval(timer) }
+  }
+}
+
+function parseGDriveError(e) {
+  const msg = e?.message || String(e)
+  if (msg.includes('quota') || msg.includes('Too many')) return '❌ Límite de descarga de Google Drive alcanzado. Intenta más tarde.'
+  if (msg.includes('404') || msg.includes('notFound')) return '❌ Archivo no encontrado en Google Drive.'
+  if (msg.includes('403') || msg.includes('private') || msg.includes('permission')) return RESTRICTED_ACCESS_MESSAGE
+  return `❌ Error de Google Drive: ${msg}`
+}
+
+function isGDriveFolderUrl(url) {
+  return /drive\.google\.com\/drive\/folders\//i.test(String(url || ''))
+}
+async function gdriveFolderList(url, signal) {
+  const entries = await listFiles(url, { signal, fetch: compatibleDriveFetch })
+  const files = entries.filter(entry => entry?.id).map((entry, index) => ({
+    id: entry.id,
+    fileName: sanitize(repairMojibake(entry.name || `archivo_${index + 1}`)),
+  }))
+  if (!files.length) throw new Error('La carpeta está vacía, es privada o no contiene archivos compatibles.')
+  if (files.length > MAX_FOLDER_FILES) throw new Error(`La carpeta contiene ${files.length} archivos. El límite es ${MAX_FOLDER_FILES}.`)
+  return files
+}
+
+async function gdriveDl(url, signal) {
+  if (!url?.match(/drive\.google/i)) throw new Error('URL no válida de Google Drive.')
+
+  const idMatch = url.match(/\/d\/(.*?)\//) || url.match(/[?&]id=([^&]+)/)
+  const id = idMatch?.[1]
+  if (!id) throw new Error('No se pudo extraer el ID del archivo.')
+
+  const res = await fetch(`https://drive.google.com/uc?id=${id}&authuser=0&export=download`, {
+    method: 'post',
+    signal,
+    headers: {
+      'accept-encoding': 'gzip, deflate, br',
+      'content-length': '0',
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'origin': 'https://drive.google.com',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+      'x-drive-first-party': 'DriveWebUi',
+      'x-json-requested': 'true',
+    },
+  })
+
+  const raw = await res.text()
+  let parsed
+  try {
+    parsed = JSON.parse(raw.slice(4))
+  } catch {
+    throw new Error('Respuesta inválida de Google Drive. Verifica el enlace.')
+  }
+
+  const { fileName, sizeBytes, downloadUrl } = parsed || {}
+  if (!downloadUrl) throw new Error('Límite de descarga alcanzado o el archivo es privado.')
+
+  const head = await fetch(downloadUrl, { method: 'HEAD', signal })
+  if (!head.ok) throw new Error(`Error HTTP al verificar el archivo: ${head.statusText}`)
+
+  return {
+    downloadUrl,
+    fileName: repairMojibake(fileName || 'archivo'),
+    sizeBytes: Number(sizeBytes) || 0,
+    mimetype: head.headers.get('content-type') || 'application/octet-stream',
+  }
+}
+
+const handler = async (m, { conn, args, usedPrefix, command, isOwner }) => {
+  const animeDriveCommand = /^anid$/i.test(command)
+  if (!args[0]) {
+    throw (
+      `🔮 ʀɪᴋᴋᴀ ᴅʀɪᴠᴇ ᴅᴏᴡɴʟᴏᴀᴅᴇʀ 🧸\n\n` +
+      `ᴇɴᴠíᴀ ᴇʟ ᴇɴʟᴀᴄᴇ ᴅᴇ ᴜɴ *ᴀʀᴄʜɪᴠᴏ* ᴏ *ᴄᴀʀᴘᴇᴛᴀ* ᴘúʙʟɪᴄᴀ ᴅᴇ ɢᴏᴏɢʟᴇ ᴅʀɪᴠᴇ.\n` +
+      `*ᴀʀᴄʜɪᴠᴏ:* \`${usedPrefix + command} <enlace>\`\n` +
+      `*ᴀɴɪᴍᴇ + ᴅᴇsᴄᴀʀɢᴀs:* \`${usedPrefix}aniD <enlace archivo|carpeta>\``
+    )
+  }
+
+  const folderUrl = isGDriveFolderUrl(args[0])
+  if ((animeDriveCommand || folderUrl) && !isOwner) {
+    return conn.sendMessage(m.chat, { text: '⛔ Solo el owner puede usar /aniD o descargar carpetas de Google Drive.' })
+  }
+
+  const userKey = downloadKey(m)
+  if (hasDownload(userKey, 'gdrive')) {
+    return m.reply('⚠️ Ya tienes una descarga en curso. Usa *.cancelar* para detenerla.')
+  }
+
+  const controller = new AbortController()
+  const { signal } = controller
+  let tempPath
+  let watchdog
+  let statusKey
+
+  const statusMsg = await conn.sendMessage(m.chat, {
+    text: '🔄 _Obteniendo información del archivo..._',
+  })
+  statusKey = statusMsg.key
+
+  const editStatus = async (txt) => {
+    try {
+      await conn.sendMessage(m.chat, { text: txt, edit: statusKey })
+    } catch {}
+  }
+
+  try {
+    if (folderUrl) {
+      let files
+      try {
+        files = await gdriveFolderList(args[0], signal)
+      } catch (err) {
+        if (isAbort(err)) throw err
+        throw parseGDriveError(err)
+      }
+      startDownload(userKey, 'gdrive', controller, { label: '📁 Google Drive' })
+      await editStatus(`📁 *Carpeta encontrada*\n📄 ${files.length} archivo(s)\n🔄 _Calculando tamaños..._`)
+      const details = []
+      let totalBytes = 0
+      for (const file of files) {
+        const meta = await getFileMetadata(file.id, { signal, fetch: compatibleDriveFetch }).catch(() => ({}))
+        const size = Number(meta.size) || 0
+        totalBytes += size
+        if (size > MAX_SIZE) throw SIZE_LIMIT_MESSAGE
+        details.push({ ...file, fileName: sanitize(repairMojibake(meta.filename || file.fileName)), mimetype: meta.mimeType || 'application/octet-stream' })
+      }
+      if (animeDriveCommand) {
+        const { title: folderTitle, rawTitle: rawFolderTitle } = await getDriveFolderTitle(args[0], signal)
+        await sendAniDAnimeInfo(m, {
+          conn,
+          usedPrefix,
+          files: details,
+          rawFolderTitle,
+          folderTitle,
+          isFolder: true,
+          signal,
+        })
+      }
+      await editStatus(`📁 *Descargando carpeta*\n📄 ${details.length} archivo(s)\n⚖️ ${fmtBytes(totalBytes)}\n_Se enviará archivo por archivo._`)
+      for (let index = 0; index < details.length; index++) {
+        const file = details[index]
+        if (signal.aborted) throw new Error('Aborted')
+        const folderPath = path.join(os.tmpdir(), `gdrive_folder_${Date.now()}_${sanitize(file.fileName)}`)
+        try {
+          await editStatus(`📥 *${index + 1}/${details.length}* — ${file.fileName}\n_Descargando desde Google Drive..._`)
+          const downloadStartedAt = Date.now()
+          const logPrefix = animeDriveCommand ? '[aniD]' : '[GDrive]'
+          console.log(`\n${logPrefix} 📥 Descargando ${index + 1}/${details.length}: ${file.fileName}`)
+          await downloadFile(file.id, folderPath, { signal, fetch: compatibleDriveFetch })
+          const realSize = fs.statSync(folderPath).size
+          console.log(`${logPrefix} ✅ Descarga completa: ${file.fileName} | ${fmtBytes(realSize)} | ${((Date.now() - downloadStartedAt) / 1000).toFixed(1)} s`)
+          if (realSize > MAX_SIZE) throw SIZE_LIMIT_MESSAGE
+          await editStatus(`📤 *${index + 1}/${details.length}* — ${file.fileName}\n_Subiendo a WhatsApp..._`)
+          const jpegThumbnail = animeDriveCommand
+            ? await jpegThumbnailLibrary.createJpegThumbnail(folderPath)
+            : null
+          if (animeDriveCommand) console.log(`${logPrefix} 🖼️ Miniatura JPEG ${jpegThumbnail ? 'generada' : 'no disponible'}: ${file.fileName}`)
+          console.log(`${logPrefix} 📤 Enviando ${index + 1}/${details.length} a WhatsApp: ${file.fileName}`)
+          const uploadStartedAt = Date.now()
+          await conn.sendMessage(m.chat, {
+            document: { url: folderPath },
+            fileName: file.fileName,
+            mimetype: file.mimetype,
+            ...(jpegThumbnail ? { jpegThumbnail } : {}),
+          })
+          console.log(`${logPrefix} ✅ Envío completo: ${file.fileName} | ${((Date.now() - uploadStartedAt) / 1000).toFixed(1)} s`)
+        } finally {
+          try { if (fs.existsSync(folderPath)) fs.unlinkSync(folderPath) } catch {}
+        }
+      }
+      await editStatus(`✅ *Carpeta enviada correctamente.*\n📄 ${details.length} archivo(s)`)
+      return
+    }
+
+    let info
+    try {
+      info = await gdriveDl(args[0], signal)
+    } catch (err) {
+      if (isAbort(err)) throw err
+      throw parseGDriveError(err)
+    }
+
+    if (info.sizeBytes > MAX_SIZE) {
+      await editStatus(SIZE_LIMIT_MESSAGE)
+      return
+    }
+
+    startDownload(userKey, 'gdrive', controller, { label: '📁 Google Drive' })
+
+    if (animeDriveCommand) {
+      await sendAniDAnimeInfo(m, {
+        conn,
+        usedPrefix,
+        files: [{ fileName: info.fileName, mimetype: info.mimetype }],
+        isFolder: false,
+        signal,
+      })
+    }
+
+    await editStatus(
+      `📁 *${info.fileName}*\n` +
+      (info.sizeBytes > 0 ? `⚖️ ${fmtBytes(info.sizeBytes)}\n` : '⚖️ _Tamaño desconocido_\n') +
+      `🔄 _Iniciando descarga..._\n` +
+      `_Usa_ *.cancelar* _para detener._`
+    )
+
+    tempPath = path.join(os.tmpdir(), `gdrive_${Date.now()}_${sanitize(info.fileName)}`)
+
+    const fileRes = await fetch(info.downloadUrl, { signal })
+    if (!fileRes.ok) throw new Error(`Error al descargar: ${fileRes.statusText}`)
+
+    watchdog = makeWatchdog(controller)
+
+    let dlBytes = 0
+    const dlStart = Date.now()
+    let lastWAUpdate = 0
+    const dlSampler = createSpeedSampler()
+
+    const dlStream = new Transform({
+      transform(chunk, _, cb) {
+        dlBytes += chunk.length
+        watchdog.ping()
+        const now = Date.now()
+        const speed = dlSampler.sample(dlBytes, now - dlStart)
+        const pct = info.sizeBytes > 0 ? (dlBytes / info.sizeBytes) * 100 : 0
+
+        process.stdout.write(
+          `\r[GDrive] 📥 ${pct.toFixed(1)}% | ${fmtBytes(dlBytes)} | ${fmtBytes(speed)}/s`
+        )
+
+        if (now - lastWAUpdate > EDIT_INTERVAL) {
+          lastWAUpdate = now
+          editStatus(buildStatus('📥', 'Descargando de Drive', pct, dlBytes, info.sizeBytes, speed))
+        }
+        cb(null, chunk)
+      },
+    })
+
+    try {
+      await pipeline(fileRes.body, dlStream, fs.createWriteStream(tempPath), { signal })
+    } catch (err) {
+      if (isAbort(err)) throw err
+      throw parseGDriveError(err)
+    }
+    watchdog.stop()
+    watchdog = null
+    const logPrefix = animeDriveCommand ? '[aniD]' : '[GDrive]'
+    console.log(`\n${logPrefix} ✅ Descarga completa: ${info.fileName}`)
+
+    await editStatus('✅ _Descarga completa._\n📤 _Subiendo a WhatsApp..._')
+
+    const jpegThumbnail = animeDriveCommand
+      ? await jpegThumbnailLibrary.createJpegThumbnail(tempPath)
+      : null
+    if (animeDriveCommand) console.log(`${logPrefix} 🖼️ Miniatura JPEG ${jpegThumbnail ? 'generada' : 'no disponible'}: ${info.fileName}`)
+
+    await conn.sendMessage(
+      m.chat,
+      {
+        // Baileys abre esta ruta internamente y evita el choque Node/Web stream.
+        document: { url: tempPath },
+        fileName: info.fileName,
+        mimetype: info.mimetype,
+        ...(jpegThumbnail ? { jpegThumbnail } : {}),
+      }
+    )
+    console.log(`\n${logPrefix} 🚀 Enviado a ${m.sender}`)
+    await editStatus('✅ *¡Listo!* Archivo enviado correctamente.')
+  } catch (e) {
+    if (isAbort(e)) {
+      console.log('\n[GDrive] 🛑 Descarga cancelada.')
+      await editStatus('🚫 *Descarga cancelada.*')
+    } else {
+      const msg = typeof e === 'string' ? e : `❌ *Error:* ${e.message}`
+      await editStatus(msg)
+      console.error('\n[GDrive ERROR]', e)
+    }
+  } finally {
+    if (watchdog) watchdog.stop()
+    finishDownload(userKey, 'gdrive', controller)
+    if (tempPath && fs.existsSync(tempPath)) {
+      try { fs.unlinkSync(tempPath) } catch {}
+    }
+  }
+}
+
+handler.help = ['gdrive <enlace archivo|carpeta>', 'aniD <enlace archivo|carpeta>']
+handler.tags = ['downloader']
+handler.command = /^(gdrive|gd|drive|anid)$/i
+
+export default handler
