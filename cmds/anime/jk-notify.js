@@ -1169,6 +1169,40 @@ function isRecentBadge(text) {
     || normalized.includes('recien')
 }
 
+const MESES_ES = {
+  ene: 0, feb: 1, mar: 2, abr: 3, may: 4, jun: 5,
+  jul: 6, ago: 7, sep: 8, oct: 9, nov: 10, dic: 11,
+}
+
+// Minutos estimados desde que se publicó el episodio según el badge de fecha
+// de la tarjeta ("Hace 2 horas", "Hoy", "Ayer", "9 Dic"). "Hoy"/"Ayer" no
+// traen hora, así que se usa el punto medio del día como estimación: lo que
+// importa es el orden relativo, no el minuto exacto. La portada de JKAnime
+// no viene ordenada por fecha, así que sin esto el "más reciente" era solo
+// la primera tarjeta del DOM (caso Hyouken II ep 10 vs Gensou Suikoden ep 10).
+export function badgeRecencyMinutes(text, now = new Date()) {
+  const t = String(text || '').trim().toLowerCase()
+  if (!t) return Number.POSITIVE_INFINITY
+  if (t.includes('recién') || t.includes('recien')) return 0
+  let m = t.match(/hace\s+(\d+)\s*min/)
+  if (m) return Number(m[1])
+  m = t.match(/hace\s+(\d+)\s*horas?/)
+  if (m) return Number(m[1]) * 60
+  m = t.match(/hace\s+(\d+)\s*d[ií]as?/)
+  if (m) return Number(m[1]) * 1440
+  m = t.match(/hace\s+(\d+)\s*semanas?/)
+  if (m) return Number(m[1]) * 10080
+  if (t.includes('hoy')) return 720
+  if (t.includes('ayer')) return 2160
+  m = t.match(/(\d{1,2})\s+([a-záéíóú]+)/)
+  if (m && MESES_ES[m[2].slice(0, 3)] !== undefined) {
+    const fecha = new Date(now.getFullYear(), MESES_ES[m[2].slice(0, 3)], Number(m[1]), 12)
+    if (fecha > now) fecha.setFullYear(fecha.getFullYear() - 1)
+    return Math.max(0, Math.round((now - fecha) / 60000))
+  }
+  return Number.POSITIVE_INFINITY
+}
+
 export function parseLatestEpisodesHtml(html, baseUrl = JKANIME_URL) {
   const $ = cheerio.load(String(html || ''))
   const lista = []
@@ -1177,9 +1211,11 @@ export function parseLatestEpisodesHtml(html, baseUrl = JKANIME_URL) {
   const addEpisode = ($card, aTag) => {
     const href = aTag.attr('href') || ''
     if (!href) return
-    const esReciente = $card.find('.badge-secondary, .badge').toArray()
-      .some(badge => isRecentBadge($(badge).text()))
-    if (!esReciente) return
+    const badges = $card.find('.badge-secondary, .badge').toArray()
+      .map(badge => $(badge).text())
+    const fechaBadge = badges.find(text => isRecentBadge(text)) || ''
+    if (!fechaBadge) return
+    const recencyMin = badgeRecencyMinutes(fechaBadge)
     const episodio = parseJkAnimeEpisodeUrl(href, baseUrl)
     if (!episodio) return
     const { slug, epNum, epUrl } = episodio
@@ -1200,7 +1236,7 @@ export function parseLatestEpisodesHtml(html, baseUrl = JKANIME_URL) {
     const imgSrc = imgEl.attr('src') || imgEl.attr('data-src') || imgEl.attr('data-animepic') || ''
     const imgUrl = safeHttpUrl(imgSrc, baseUrl) || ''
 
-    lista.push({ id, slug, titulo, epNum, epUrl, imgUrl })
+    lista.push({ id, slug, titulo, epNum, epUrl, imgUrl, fechaBadge, recencyMin })
   }
 
   const cardSelector = $('#animes .dir1').length ? '#animes .dir1' : '#animes .card'
@@ -1216,6 +1252,12 @@ export function parseLatestEpisodesHtml(html, baseUrl = JKANIME_URL) {
       if ($card.length) addEpisode($card, $a)
     })
   }
+
+  // La portada no viene ordenada por fecha: una tarjeta de "Ayer" puede ir
+  // antes que una de "Hoy". Se ordena por la fecha real del badge (el sort
+  // es estable, así que a igualdad de fecha se conserva el orden del DOM)
+  // para que el primero de la lista sea de verdad el más reciente.
+  lista.sort((a, b) => a.recencyMin - b.recencyMin)
 
   return lista
 }
@@ -2514,9 +2556,48 @@ if (IS_TEST_RUN) {
     `
     const episodes = parseLatestEpisodesHtml(html)
     assert.equal(episodes.length, 2)
-    assert.deepEqual(episodes.map(e => e.id), ['jk-dandadan-5', 'jk-frieren-2'])
-    assert.equal(episodes[0].imgUrl, 'https://jkanime.net/img/dandadan.jpg')
-    assert.equal(episodes[1].imgUrl, 'https://cdn.jkanime.net/f.jpg')
+    // Ahora se ordena por fecha real del badge: "Hace 2 horas" (120 min)
+    // va antes que "Hoy" (~720 min), aunque en el DOM vaya después.
+    assert.deepEqual(episodes.map(e => e.id), ['jk-frieren-2', 'jk-dandadan-5'])
+    assert.equal(episodes[0].imgUrl, 'https://cdn.jkanime.net/f.jpg')
+    assert.equal(episodes[1].imgUrl, 'https://jkanime.net/img/dandadan.jpg')
+    assert.equal(episodes[0].recencyMin, 120)
+    assert.equal(episodes[1].recencyMin, 720)
+  })
+
+  test('badgeRecencyMinutes convierte el badge de fecha a minutos', () => {
+    assert.equal(badgeRecencyMinutes('Recién'), 0)
+    assert.equal(badgeRecencyMinutes('Hace 30 minutos'), 30)
+    assert.equal(badgeRecencyMinutes('Hace 2 horas'), 120)
+    assert.equal(badgeRecencyMinutes('Hoy'), 720)
+    assert.equal(badgeRecencyMinutes('Ayer'), 2160)
+    assert.equal(badgeRecencyMinutes('Hace 3 días'), 4320)
+    assert.equal(badgeRecencyMinutes('Hace 1 semana'), 10080)
+    assert.equal(badgeRecencyMinutes(''), Number.POSITIVE_INFINITY)
+    const now = new Date(2026, 11, 10, 12, 0, 0) // 10 dic 2026 12:00
+    assert.equal(badgeRecencyMinutes('9 Dic', now), 1440)
+    assert.ok(badgeRecencyMinutes('12 Ene', now) > badgeRecencyMinutes('9 Dic', now))
+  })
+
+  test('ordena por fecha real del badge: Hyouken "Hoy" antes que Gensou "Ayer" aunque vaya después en la portada', () => {
+    const html = `
+      <div id="animes">
+        <div class="dir1">
+          <a href="/gensou-suikoden/10/" title="Gensou Suikoden"><img src="/img/gensou.jpg"></a>
+          <div class="card-title">Gensou Suikoden</div>
+          <span class="badge-secondary">Ayer</span>
+        </div>
+        <div class="dir1">
+          <a href="/hyouken-no-majutsushi-ga-sekai-wo-suberu-ii/10/" title="Hyouken no Majutsushi ga Sekai wo Suberu II"><img src="/img/hyouken.jpg"></a>
+          <div class="card-title">Hyouken no Majutsushi ga Sekai wo Suberu II</div>
+          <span class="badge-secondary">Hoy</span>
+        </div>
+      </div>
+    `
+    const episodes = parseLatestEpisodesHtml(html)
+    assert.equal(episodes.length, 2)
+    assert.deepEqual(episodes.map(e => e.id), ['jk-hyouken-no-majutsushi-ga-sekai-wo-suberu-ii-10', 'jk-gensou-suikoden-10'])
+    assert.equal(episodes[0].fechaBadge, 'Hoy')
   })
 
   test('detecta el feed actual cuando la insignia del episodio aparece antes de la fecha', () => {
