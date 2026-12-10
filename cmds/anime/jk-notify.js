@@ -19,7 +19,6 @@ import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
 import { downloadMp4UploadFile } from '../downloads/mp4upload-dl.js'
 import { downloadVoeWithMirrorFailover, isKnownVoeMirrorUrl, parseVoeUrl } from '../downloads/voe-dl.js'
-import { getStoredProxyUrls } from '../tools/proxy-pfp.js'
 
 // ─── Constantes y configuración ───────────────────────────────────────────────
 
@@ -36,24 +35,23 @@ const SOURCE_LABEL = 'JKAnime 🇯🇵'
 
 const WREQ_BROWSER = 'chrome'
 const WREQ_OS = 'windows'
-const WREQ_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:'])
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
 const ACCEPT_LANG = 'es-419,es;q=0.9,en;q=0.8'
 
 // Anti-Cloudflare (opcionales; si tu IP es de datacenter y Cloudflare pide desafío):
-//   JK_PROXY_URL=http://user:pass@host:8888 (o socks5://host:1080)
 //   JK_FLARESOLVERR_URL / FLARESOLVERR_URL=http://host:8191
 //   JK_COOKIE=cf_clearance=...  (acompañada de JK_UA del mismo navegador e IP)
+// JKAnime va DIRECTO, sin proxy (orden de CID 2026-12-10): el proxy guardado
+// murió y tumbaba todo JKAnime, así que ni proxy-pfp ni JK_PROXY_URL se usan aquí.
+// Los proxies guardados siguen existiendo para AniDL (`ani -proxy`).
 // APIs de scraping (respaldo automático cuando JKAnime bloquea la petición directa):
 //   SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY, OPENGRAPH_APP_ID
 //   FIRECRAWL_API_KEY (opcional: sin clave funciona en modo keyless, 1.000 créditos/mes),
 //   FIRECRAWL_API_URL (opcional: p. ej. http://localhost:3002/v2/scrape con Firecrawl Local)
 //   (JK_SCRAPER_APIS=0 las desactiva)
-const JK_PROXY_URL = String(process.env.JK_PROXY_URL || '').trim()
 const JK_TIMEZONE = String(process.env.JK_TIMEZONE || process.env.DBS_TIMEZONE || 'America/Lima').trim()
 
 const HTTP_TIMEOUT_MS = 18_000
-const JK_PROXY_REFRESH_MS = 30_000
 const JK_MIN_REQUEST_INTERVAL_MS = 700
 const IDLE_TIMEOUT_MS = 90_000
 const DL_TIMEOUT_MS = 3 * 60 * 60 * 1000
@@ -344,13 +342,6 @@ let activeUa = FALLBACK_UA
 let jkSessionPromise = null
 let jkSessionProxyUrl = undefined
 let jkSessionRefreshQueue = Promise.resolve()
-let storedJkProxyUrls = []
-let storedJkProxyCheckedAt = 0
-// Proxies que ya fallaron con error de túnel/conexión en este proceso: no se
-// vuelven a probar hasta reiniciar el bot. `refresh -px` los marca inactivos
-// en el almacén de proxy-pfp de forma permanente.
-const bannedJkProxies = new Set()
-let jkEnvProxyBanned = false
 let webSessionPromise = null
 let flareSolvePromise = null
 
@@ -397,38 +388,11 @@ function getEffectiveUa(forJk = false) {
   return (forJk && jkRuntime.ua) ? jkRuntime.ua : activeUa
 }
 
+// JKAnime sin proxy: siempre directo (orden de CID 2026-12-10). Se conserva
+// la función porque `jkstatus` y la sesión la consultan; devuelve '' y la
+// sesión se crea sin proxy.
 async function getJkProxyUrl() {
-  if (Date.now() - storedJkProxyCheckedAt >= JK_PROXY_REFRESH_MS) {
-    try {
-      const proxyUrls = await getStoredProxyUrls()
-      storedJkProxyUrls = proxyUrls.filter((url) => {
-        try { return WREQ_PROXY_PROTOCOLS.has(new URL(url).protocol) && !bannedJkProxies.has(url) } catch (_) { return false }
-      })
-    } catch (error) {
-      console.warn(`[jk-notify] no se pudo leer el almacén proxy-pfp: ${error.message}`)
-    }
-    storedJkProxyCheckedAt = Date.now()
-  }
-  return storedJkProxyUrls[0] || (jkEnvProxyBanned ? '' : JK_PROXY_URL)
-}
-
-// Un proxy muerto (túnel rechazado, conexión rehusada) no debe tumbar JKAnime:
-// se banea en memoria, se cierra la sesión que lo usaba y la siguiente
-// petición se reintenta con el siguiente proxy o directo.
-function isProxyError(err) {
-  return /ProxyConnect|tunnel error|Connection refused|ECONNREFUSED/i.test(String(err?.message || ''))
-}
-
-function dropDeadJkProxy() {
-  const bad = jkSessionProxyUrl || ''
-  if (bad) bannedJkProxies.add(bad)
-  if (bad === JK_PROXY_URL) jkEnvProxyBanned = true
-  storedJkProxyUrls = storedJkProxyUrls.filter((url) => url !== bad)
-  const old = jkSessionPromise
-  jkSessionPromise = null
-  jkSessionProxyUrl = undefined
-  if (old) old.then((s) => { if (s && !s.closed) return s.close().catch(() => {}) }).catch(() => {})
-  return bad
+  return ''
 }
 
 async function getJkSession() {
@@ -922,7 +886,6 @@ async function httpRequest(url, options = {}) {
   let flareTried = false
   let scraperTried = false
   let scraperError = null
-  let proxyRetried = false
   let lastError = null
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
@@ -1001,16 +964,6 @@ async function httpRequest(url, options = {}) {
       if (signal?.aborted) throw createAbortError()
       lastError = err
       if (err?.isCloudflare) break
-      // El proxy guardado murió (túnel rechazado): descartarlo y reintentar
-      // sin él, sin gastar un intento. Si era el único, la siguiente
-      // petición va directa (o con JK_PROXY_URL si no es el muerto).
-      if (forJk && !proxyRetried && isProxyError(err)) {
-        proxyRetried = true
-        const bad = dropDeadJkProxy()
-        console.warn(`[jk-notify] proxy muerto (${bad || 'sin proxy'}), reintentando sin él`)
-        attempt -= 1
-        continue
-      }
     }
   }
 
@@ -1020,7 +973,7 @@ async function httpRequest(url, options = {}) {
     if (cfBlocked && scraperError) {
       detail = `JKAnime devolvió HTTP 403 (desafío Cloudflare) y las APIs de scraping fallaron (${String(scraperError.message).slice(0, 240)}).`
     } else if (cfBlocked && !jkRuntime.flareUrl) {
-      detail = 'JKAnime devolvió HTTP 403 (desafío Cloudflare). Configura JK_FLARESOLVERR_URL (o FLARESOLVERR_URL), una API de scraping (SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY, FIRECRAWL_API_KEY — Firecrawl también funciona sin clave, 1.000 créditos/mes), JK_PROXY_URL residencial, o aporta JK_COOKIE y JK_UA vigentes del mismo navegador/IP.'
+      detail = 'JKAnime devolvió HTTP 403 (desafío Cloudflare). Configura JK_FLARESOLVERR_URL (o FLARESOLVERR_URL), una API de scraping (SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY, FIRECRAWL_API_KEY — Firecrawl también funciona sin clave, 1.000 créditos/mes), o aporta JK_COOKIE y JK_UA vigentes del mismo navegador/IP.'
     } else {
       detail = `No se pudo acceder a JKAnime: ${lastError?.message || 'error desconocido'}`
     }
@@ -2301,14 +2254,13 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   if (command === 'jkstatus') {
     await getWreq()
-    const activeProxy = await getJkProxyUrl()
     const active = global.jkActiveChats.has(m.chat)
     const entry = global.jkActiveChats.get(m.chat)
     const cola = global.jkEpisodeQueue.filter(i => i.chatId === m.chat)
     const vistos = (loadSeen()[m.chat] || []).length
     const httpLabel = wreqUnavailable ? 'fetch nativo (fallback)' : `wreq-js (${activeProfile})`
     const extras = [
-      activeProxy ? (storedJkProxyUrls.includes(activeProxy) ? 'proxy-pfp' : 'proxy manual') : null,
+      'directo (sin proxy)',
       jkRuntime.flareUrl ? 'FlareSolverr' : null,
       jkRuntime.cookie ? 'cookie' : null,
       scraperApisAvailable() ? `scraping: ${activeScraperLabels().join(' → ')}` : null,
@@ -2694,34 +2646,8 @@ if (IS_TEST_RUN) {
     }
   })
 
-  test('proxy muerto (Connection refused) se descarta y la petición reintenta directa', async () => {
-    const server = http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end('<html>portada ok</html>')
-    })
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-    const base = `http://127.0.0.1:${server.address().port}`
-    const deadProxy = 'http://127.0.0.1:1'
-    const prevStored = storedJkProxyUrls
-    const prevCheckedAt = storedJkProxyCheckedAt
-    try {
-      storedJkProxyUrls = [deadProxy]
-      storedJkProxyCheckedAt = Date.now()
-      jkSessionPromise = null
-      jkSessionProxyUrl = undefined
-      const r = await httpRequest(`${base}/ok`, { forceJk: true, retries: 0 })
-      assert.equal(r.status, 200)
-      assert.match(r.data, /portada ok/)
-      assert.ok(bannedJkProxies.has(deadProxy))
-      assert.equal(await getJkProxyUrl(), JK_PROXY_URL || '')
-    } finally {
-      bannedJkProxies.delete(deadProxy)
-      storedJkProxyUrls = prevStored
-      storedJkProxyCheckedAt = prevCheckedAt
-      jkSessionPromise = null
-      jkSessionProxyUrl = undefined
-      await new Promise(resolve => server.close(resolve))
-    }
+  test('JKAnime va directo, sin proxy (orden de CID 2026-12-10)', async () => {
+    assert.equal(await getJkProxyUrl(), '')
   })
 
   test('downloadDirectHttp descarga MP4 binario válido y rechaza respuestas HTML falsas', async () => {
