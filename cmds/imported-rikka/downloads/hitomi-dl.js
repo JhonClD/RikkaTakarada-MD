@@ -1112,12 +1112,19 @@ async function sendNozomiList(conn, m, react, { heading, items, pageUrl, usedPre
   await react('✅')
 }
 
-// Tarjeta de uso con el diseño de CID (`/hitomi -list` y sin argumentos).
+// Tarjeta corta de uso (`/hitomi` sin argumentos).
 function usageText(usedPrefix, command) {
   const c = `${usedPrefix}${command}`
   return (
     `✿ \`${c}\`\n` +
-    `> ➥ _*URL┆ID ┆ Título ┆ Fun*_\n\n` +
+    `> ➥ _*URL┆ID ┆ Título ┆ Fun*_`
+  )
+}
+
+// Lista de ejemplos (`/hitomi -list`), complemento de la tarjeta corta.
+function listText(usedPrefix, command) {
+  const c = `${usedPrefix}${command}`
+  return (
     `✿ \`${c} 148911\`\n` +
     `> ➥ _Por ID_\n` +
     `✿ \`${c} ${BASE}/galleries/148911.html\`\n` +
@@ -1143,7 +1150,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   try {
     if (parsed.kind === 'usage') {
-      return m.reply(usageText(usedPrefix, command))
+      return m.reply(listText(usedPrefix, command))
     }
     if (parsed.kind === 'fun') {
       await react('🎲')
