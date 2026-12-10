@@ -105,19 +105,6 @@ function getCpuModel() {
 }
 
 function getServerName() {
-  if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_SERVICE_NAME) return "🚆 Railway";
-  if (process.env.RENDER)           return "🟣 Render";
-  if (process.env.HEROKU_APP_NAME || process.env.DYNO) return "🟤 Heroku";
-  if (process.env.KOYEB_SERVICE_NAME) return "🔵 Koyeb";
-  if (process.env.FLY_APP_NAME)     return "🪂 Fly.io";
-  if (process.env.CODESPACE_NAME)   return "💻 GitHub Codespaces";
-  if (process.env.REPL_ID || process.env.REPL_SLUG) return "🔵 Replit";
-  if (process.env.VERCEL)           return "▲ Vercel";
-  if (process.env.AWS_LAMBDA_FUNCTION_NAME) return "☁️ AWS Lambda";
-  if (process.env.GOOGLE_CLOUD_PROJECT)     return "☁️ Google Cloud";
-  if (process.env.WEBSITE_SITE_NAME)        return "☁️ Azure";
-  if (os.platform() === "android" || process.env.PREFIX?.includes("com.termux")) return "📱 Termux (Android)";
-  
   // Se eliminó os.hostname() para evitar que se filtre la IP del servidor
   const platMap  = { linux: "🐧 Linux", win32: "🪟 Windows", darwin: "🍎 macOS" };
   return `${platMap[os.platform()] || "🖥️ " + os.platform()}`;
@@ -152,9 +139,14 @@ const handler = async (m, { conn, usedPrefix, command }) => {
   const totalusrReg = users.filter((u) => u.registered === true).length;
   const totalusr    = users.length;
 
-  const allChats = Object.entries(conn.chats ?? {}).filter(([id, data]) => id && data?.isChats);
-  const groups   = allChats.filter(([id]) => id.endsWith("@g.us"));
-  const privados = allChats.length - groups.length;
+  // conn.chats nunca se llena en este bot (no hay store): se pregunta directo a WhatsApp
+  let totalGroups = 0;
+  if (typeof conn?.groupFetchAllParticipating === 'function') {
+    try {
+      const participating = await conn.groupFetchAllParticipating();
+      totalGroups = Object.keys(participating ?? {}).filter((id) => id.endsWith('@g.us')).length;
+    } catch {}
+  }
 
   const settings = global.db?.data?.settings?.[conn.user?.jid] ?? {};
   const { restrict, antiCall, antiprivado } = settings;
@@ -166,7 +158,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
 
 𓂃 ࣪˖ *Propietario*
-  ˖ *Nombre:* ᭄🅜֟፝ıηͨσ‍ͥяͩυ🧸⃝꙰ཻུ⸙͎
+  ˖ *Nombre:* Jhon CID
   ˖ *WA:* +51925092348
   ˖ *Enlace:* ${linkUrl}
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
@@ -190,9 +182,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
 
 𓂃 ࣪˖ *Chats*
-  ˖ *Privados:* ${privados}
-  ˖ *Grupos:* ${groups.length}
-  ˖ *Total:* ${allChats.length}
+  ˖ *Grupos:* ${totalGroups}
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
 
 𓂃 ࣪˖ *Flags*
