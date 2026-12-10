@@ -55,7 +55,7 @@ const GG_DISK_TTL_MS = 24 * 60 * 60 * 1000
 const PAGE_SIZE = 25
 const IMAGE_CONCURRENCY = 4
 const META_CONCURRENCY = 6
-const IMAGE_ATTEMPTS = 2
+const IMAGE_ATTEMPTS = 3
 const MAX_ZIP_BYTES = 2 * 1024 ** 3
 const FFMPEG_BIN = ffmpegStatic || process.env.FFMPEG_PATH || 'ffmpeg'
 const PDF_CONCURRENCY = 3
@@ -444,7 +444,7 @@ async function downloadImage(url, destPath, signal) {
       if (signal?.aborted) throw createAbortError()
       lastError = err
       await fsp.rm(destPath, { force: true }).catch(() => {})
-      if (attempt + 1 < IMAGE_ATTEMPTS) await sleep(600, signal)
+      if (attempt + 1 < IMAGE_ATTEMPTS) await sleep(1000 * (attempt + 1), signal)
     }
   }
   throw lastError || new Error('Descarga falló')
@@ -885,6 +885,7 @@ async function runGalleryDownload(m, conn, id, react) {
     const statusKey = statusSent?.key
     let done = 0
     let failed = 0
+    const failedPages = []
     let lastEdit = 0
 
     const editStatus = async (force = false) => {
@@ -918,6 +919,7 @@ async function runGalleryDownload(m, conn, id, react) {
           if (signal.aborted) throw createAbortError()
           console.warn(`[HITOMI] pág. ${i + 1} de ${id} falló: ${err.message}`)
           failed++
+          failedPages.push(i + 1)
         }
         await editStatus()
       }
@@ -932,7 +934,10 @@ async function runGalleryDownload(m, conn, id, react) {
         text: `❌ No se pudo descargar ninguna página de *${title}*.\n🔗 ${BASE}/galleries/${id}.html`,
       }, { quoted: m })
     }
-    if (failed > 0 && failed > files.length * 0.1) {
+    // Solo se aborta si falló más de la mitad; con unas pocas páginas
+    // fallidas se manda el PDF con lo que se pudo bajar (y el aviso de
+    // cuáles faltan), en vez de no enviar nada.
+    if (failed > 0 && failed > files.length * 0.5) {
       await react('❌')
       return conn.sendMessage(m.chat, {
         text: `❌ Demasiadas páginas fallaron (${failed}/${files.length}) en *${title}*. No se envió nada.`,
@@ -1031,7 +1036,7 @@ async function runGalleryDownload(m, conn, id, react) {
       (artists && artists !== 'N/A' ? `✍️ ${artists}\n` : '') +
       `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}\n` +
       `🔗 ${galleryUrl}` +
-      (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar.` : '') +
+      (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar (págs. ${failedPages.slice(0, 12).join(', ')}${failedPages.length > 12 ? ` y ${failedPages.length - 12} más` : ''}).` : '') +
       (pdfFailed ? '\n⚠️ No se pudo armar el PDF, va en ZIP.' : '')
     if (statusKey) {
       await conn.sendMessage(m.chat, { text: finalText, edit: statusKey, ...(previewCtx ? { contextInfo: previewCtx } : {}) }).catch(() => {})
