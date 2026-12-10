@@ -550,43 +550,97 @@ function pdfText(str) {
 }
 
 // `images`: [{ jpeg: Buffer, width, height }] en orden. Escribe el PDF en
-// `pdfPath` y devuelve su tamaño en bytes.
+// `pdfPath` y devuelve su tamaño en bytes. Primero van las páginas de
+// miniaturas (20 por hoja, 4x5, con su número de página) y luego las páginas
+// completas. Las miniaturas reutilizan la misma imagen del PDF, así que no
+// pesan nada extra.
 async function buildPdfFromJpegs(pdfPath, images, title) {
   const PAGE_W = 595.28
   const PAGE_H = 841.89
   const n = images.length
   if (!n) throw new Error('Sin imágenes para el PDF')
-  // Objetos: 1 Catálogo, 2 Páginas, 3+2i Página, 4+2i Contenido,
-  // 3+2n+i Imagen, 3+3n Info.
-  const totalObjects = 3 + 3 * n
-  const infoObj = totalObjects
+  const SHEET_COLS = 4
+  const SHEET_ROWS = 5
+  const PER_SHEET = SHEET_COLS * SHEET_ROWS
+  const sheetCount = Math.ceil(n / PER_SHEET)
+  // Objetos: 1 Catálogo, 2 Páginas, 3 Fuente, luego por cada hoja (miniaturas
+  // y completas) su Página y su Contenido, luego una Imagen por página y el
+  // Info al final.
+  let nextObj = 1
+  const catalogObj = nextObj++
+  const pagesObj = nextObj++
+  const fontObj = nextObj++
+  const sheetPages = []
+  for (let s = 0; s < sheetCount; s++) {
+    sheetPages.push({ pageObj: nextObj++, contentObj: nextObj++, start: s * PER_SHEET, count: Math.min(PER_SHEET, n - s * PER_SHEET) })
+  }
+  const fullPages = []
+  for (let i = 0; i < n; i++) fullPages.push({ pageObj: nextObj++, contentObj: nextObj++, imgIdx: i })
+  const imgObjs = []
+  for (let i = 0; i < n; i++) imgObjs.push(nextObj++)
+  const infoObj = nextObj++
+  const totalObjects = nextObj - 1
   const chunks = []
   let offset = 0
   const offsets = new Array(totalObjects + 1).fill(0)
   const push = (b) => { const buf = Buffer.isBuffer(b) ? b : Buffer.from(b, 'latin1'); chunks.push(buf); offset += buf.length }
   const obj = (num, body) => { offsets[num] = offset; push(`${num} 0 obj\n`); push(body); push('\nendobj\n') }
+  const fmt = (v) => Number(v).toFixed(2)
   push('%PDF-1.4\n')
-  const kids = []
-  for (let i = 0; i < n; i++) kids.push(`${3 + 2 * i} 0 R`)
-  obj(1, '<< /Type /Catalog /Pages 2 0 R >>')
-  obj(2, `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${n} >>`)
-  for (let i = 0; i < n; i++) {
-    const img = images[i]
-    const pageObj = 3 + 2 * i
-    const contentObj = 4 + 2 * i
-    const imgObj = 3 + 2 * n + i
+  const kids = [...sheetPages, ...fullPages].map((p) => `${p.pageObj} 0 R`)
+  obj(catalogObj, '<< /Type /Catalog /Pages 2 0 R >>')
+  obj(pagesObj, `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${kids.length} >>`)
+  obj(fontObj, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+  // Hojas de miniaturas.
+  const M = 36
+  const cellW = (PAGE_W - 2 * M) / SHEET_COLS
+  const cellH = (PAGE_H - 2 * M) / SHEET_ROWS
+  const labelH = 16
+  for (const sheet of sheetPages) {
+    const xobj = []
+    const ops = []
+    for (let j = 0; j < sheet.count; j++) {
+      const imgIdx = sheet.start + j
+      const img = images[imgIdx]
+      const col = j % SHEET_COLS
+      const row = Math.floor(j / SHEET_COLS)
+      const boxX = M + col * cellW + 4
+      const boxW = cellW - 8
+      const boxTop = PAGE_H - M - row * cellH
+      const boxH = cellH - labelH - 8
+      const scale = Math.min(boxW / img.width, boxH / img.height)
+      const dw = img.width * scale
+      const dh = img.height * scale
+      const x = boxX + (boxW - dw) / 2
+      const y = boxTop - 4 - dh
+      xobj.push(`/Im${j} ${imgObjs[imgIdx]} 0 R`)
+      ops.push(`q ${fmt(dw)} 0 0 ${fmt(dh)} ${fmt(x)} ${fmt(y)} cm /Im${j} Do Q`)
+      const label = String(imgIdx + 1)
+      const textW = label.length * 11 * 0.556
+      const tx = M + col * cellW + (cellW - textW) / 2
+      const ty = boxTop - cellH + 5
+      ops.push(`BT /F1 11 Tf 1 0 0 1 ${fmt(tx)} ${fmt(ty)} Tm (${label}) Tj ET`)
+    }
+    obj(sheet.pageObj, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /XObject << ${xobj.join(' ')} >> /Font << /F1 ${fontObj} 0 R >> >> /Contents ${sheet.contentObj} 0 R >>`)
+    const stream = ops.join('\n')
+    obj(sheet.contentObj, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
+  }
+  // Páginas completas, una imagen por página.
+  for (const fp of fullPages) {
+    const img = images[fp.imgIdx]
+    const imgObj = imgObjs[fp.imgIdx]
     const scale = Math.min(PAGE_W / img.width, PAGE_H / img.height)
     const dw = img.width * scale
     const dh = img.height * scale
     const x = (PAGE_W - dw) / 2
     const y = (PAGE_H - dh) / 2
-    obj(pageObj, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /Contents ${contentObj} 0 R >>`)
-    const stream = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)} cm /Im0 Do Q`
-    obj(contentObj, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
+    obj(fp.pageObj, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /Contents ${fp.contentObj} 0 R >>`)
+    const stream = `q ${fmt(dw)} 0 0 ${fmt(dh)} ${fmt(x)} ${fmt(y)} cm /Im0 Do Q`
+    obj(fp.contentObj, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
   }
   for (let i = 0; i < n; i++) {
     const img = images[i]
-    const imgObj = 3 + 2 * n + i
+    const imgObj = imgObjs[i]
     const dict = `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.jpeg.length} >>`
     offsets[imgObj] = offset
     push(`${imgObj} 0 obj\n${dict}\nstream\n`)
