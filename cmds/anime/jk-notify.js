@@ -1,7 +1,7 @@
 // plugins/jk-notify.js — Notificador automático unificado de nuevos episodios (JKAnime)
 // Incluye extractores JKAnime (sin evaluar JS remoto), cliente HTTP sobre wreq-js
 // con huella Chrome real, respaldo anti-Cloudflare con APIs de scraping
-// (scrape.do, ScraperAPI, WebScrapingAPI, OpenGraph.io, Firecrawl), descargas paralelas/HLS
+// (Firecrawl, scrape.do, ScraperAPI, WebScrapingAPI, OpenGraph.io), descargas paralelas/HLS
 // y suite de tests embebida
 // (ejecutable con `node --test plugins/jk-notify.js`).
 
@@ -570,8 +570,8 @@ async function solveWithFlareSolverr(targetUrl) {
 
 // ─── APIs de scraping (respaldo anti-Cloudflare) ──────────────────────────────
 // Se usan SOLO cuando JKAnime bloquea la petición directa (HTTP 403/desafío) y
-// FlareSolverr no está configurado o falla. Orden: scrape.do → ScraperAPI →
-// WebScrapingAPI → OpenGraph.io (scrape) → Firecrawl. Cada proveedor prueba primero el modo
+// FlareSolverr no está configurado o falla. Orden: Firecrawl → scrape.do →
+// ScraperAPI → WebScrapingAPI → OpenGraph.io (scrape). Cada proveedor prueba primero el modo
 // normal y escala a premium/residencial solo si Cloudflare sigue bloqueando.
 // Las claves se pueden sobrescribir con variables de entorno; JK_SCRAPER_APIS=0
 // desactiva todo este respaldo.
@@ -593,6 +593,31 @@ const scraperRuntime = {
   lastGood: '',
   cache: new Map(),
   providers: [
+    {
+      id: 'firecrawl',
+      label: 'Firecrawl',
+      // PRIMERO (orden de CID 2026-12-10, para probarlo en vivo): base es la
+      // URL completa del endpoint scrape (nube o Local); sin FIRECRAWL_API_KEY
+      // usa el modo keyless (1.000 créditos/mes) y no se manda Authorization.
+      // 'keyless' es solo un marcador interno para que el proveedor cuente
+      // como disponible; nunca se envía como clave.
+      base: envKey('FIRECRAWL_API_URL', 'https://api.firecrawl.dev/v2/scrape'),
+      key: envKey('FIRECRAWL_API_KEY', 'keyless'),
+      levels: 1,
+      forwardHeaders: false,
+      method: 'POST',
+      buildBody: (provider, url) => JSON.stringify({ url, formats: ['html'], onlyMainContent: false }),
+      extract: (text) => {
+        let json
+        try { json = JSON.parse(text) } catch (_) { return text }
+        if (json && json.success === false) {
+          throw new Error(String(json?.error || 'Firecrawl: scrape fallido'))
+        }
+        const html = json?.data?.html
+        if (typeof html === 'string' && html.trim()) return html
+        throw new Error('Firecrawl: sin HTML en la respuesta')
+      },
+    },
     {
       id: 'scrapedo',
       label: 'scrape.do',
@@ -657,30 +682,6 @@ const scraperRuntime = {
         } catch (_) {
           return text
         }
-      },
-    },
-    {
-      id: 'firecrawl',
-      label: 'Firecrawl',
-      // base es la URL completa del endpoint scrape (nube o Local); sin
-      // FIRECRAWL_API_KEY usa el modo keyless (1.000 créditos/mes) y no se
-      // manda Authorization. 'keyless' es solo un marcador interno para que
-      // el proveedor cuente como disponible; nunca se envía como clave.
-      base: envKey('FIRECRAWL_API_URL', 'https://api.firecrawl.dev/v2/scrape'),
-      key: envKey('FIRECRAWL_API_KEY', 'keyless'),
-      levels: 1,
-      forwardHeaders: false,
-      method: 'POST',
-      buildBody: (provider, url) => JSON.stringify({ url, formats: ['html'], onlyMainContent: false }),
-      extract: (text) => {
-        let json
-        try { json = JSON.parse(text) } catch (_) { return text }
-        if (json && json.success === false) {
-          throw new Error(String(json?.error || 'Firecrawl: scrape fallido'))
-        }
-        const html = json?.data?.html
-        if (typeof html === 'string' && html.trim()) return html
-        throw new Error('Firecrawl: sin HTML en la respuesta')
       },
     },
   ],
@@ -795,6 +796,10 @@ async function fetchViaScraperApis(targetUrl, { headers = {}, isAjax = false, si
   const pool = scraperRuntime.providers.filter(p => p.key && (p.cooldownUntil || 0) <= now)
   const lastIdx = pool.findIndex(p => p.id === scraperRuntime.lastGood)
   if (lastIdx > 0) pool.unshift(...pool.splice(lastIdx, 1)) // primero el que funcionó la última vez
+  // Firecrawl siempre primero mientras esté disponible (orden de CID, para probarlo):
+  // si otro proveedor fue el último bueno, no debe saltarse la fila.
+  const fcIdx = pool.findIndex(p => p.id === 'firecrawl')
+  if (fcIdx > 0) pool.unshift(...pool.splice(fcIdx, 1))
 
   const errors = []
   for (const provider of pool) {
@@ -2763,7 +2768,11 @@ if (IS_TEST_RUN) {
       byId.scrapedo.base = `${base}/sd/`
       byId.scraperapi.key = 'test-key-sa'
       byId.scraperapi.base = `${base}/sa/`
-      byId.firecrawl.key = 'test-key-fc'
+      // Firecrawl es el primero en producción, pero aquí empieza desactivado
+      // para que los pasos 1-4 prueben la rotación scrape.do → ScraperAPI;
+      // el paso 5 lo reactiva y verifica que rescata la petición.
+      assert.equal(scraperRuntime.providers[0].id, 'firecrawl')
+      byId.firecrawl.key = ''
       byId.firecrawl.base = `${base}/fc/`
 
       // 1) scrape.do responde 401 (cuota) → ScraperAPI normal bloqueado → ScraperAPI premium OK
