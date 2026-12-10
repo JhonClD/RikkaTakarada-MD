@@ -360,11 +360,11 @@ async function saveFunSeen() {
   }
 }
 
-// Elige una galería al azar del índice completo (`index-all`): lee el total
-// con un Range 0-3, toma una página al azar y un ID al azar de esa página.
-// Reintenta si el ID ya salió en `fun` antes.
+// Elige una galería al azar del índice en español (`index-spanish`): lee el
+// total con un Range 0-3, toma una página al azar y un ID al azar de esa
+// página. Reintenta si el ID ya salió en `fun` antes.
 async function pickRandomGalleryId(signal) {
-  const file = 'index-all'
+  const file = 'index-spanish'
   const url = `${LTN}/n/${file}.nozomi`
   let total = 0
   try {
@@ -1014,7 +1014,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       `*Ejemplos:*\n` +
       `• ${usedPrefix}${command} 148911\n` +
       `• ${usedPrefix}${command} ${BASE}/galleries/148911.html _(con link)_\n` +
-      `• ${usedPrefix}${command} fun _(una galería aleatoria)_`,
+      `• ${usedPrefix}${command} fun _(una galería aleatoria en español)_`,
     )
   }
 
