@@ -2214,6 +2214,17 @@ function detectNotifications(current, seen, tracks) {
 
     const previous = tracks[episode.id]
     if (!previous) {
+      // Un doblaje en español que entró en vistos en silencio (lo adoptó
+      // el chequeo por serie con el padre viejo: versions[] no trae fecha
+      // del doblaje) y aparece por primera vez como fila propia en el
+      // browse: es un estreno tardío, no historial. Se avisa como episodio
+      // nuevo para que también lo descargue Crunchy-automatic (casos
+      // GE00384357ES419 y Beerus ep 5 ES419, 2026-12-10). Sin tracks
+      // previas no hay nada que comparar: la primera vista ES el estreno.
+      // El resto de versiones adoptadas sigue sin avisar (sin spam).
+      if (SPANISH_AUDIO_LOCALES.has(episode.audioLocale)) {
+        notifications.push({ type: 'episode', key: `ep:${episode.id}`, episode, browseIndex })
+      }
       rememberEpisodeTracks(tracks, episode)
       trackStateChanged = true
       continue
