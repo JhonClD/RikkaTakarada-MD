@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { createRequire } from 'module'
 import { createJpegPreview, createLinkPreview } from '../../src/libraries/preview.js'
+import db from '../../lib/system/database.js'
 const require = createRequire(import.meta.url)
 const cheerio = require('cheerio')
 
@@ -98,17 +99,20 @@ async function translateText(text, retries = 3) {
   return text
 }
 
-function getDB() {
-  if (!global.db?.data) return null
-  global.db.data.rss = global.db.data.rss || {}
-  return global.db.data.rss
+// Los feeds viven en la fila del chat (campo rssFeeds) de la DB real:
+// getChat/updateChat la crean y la guardan; antes se usaba global.db,
+// que nunca existe, así que nada se guardaba y el poller no hacía nada.
+function feedsOf(chatId) {
+  const chat = db.getChat(chatId)
+  if (!Array.isArray(chat.rssFeeds)) {
+    db.updateChat(chatId, 'rssFeeds', [])
+    return []
+  }
+  return chat.rssFeeds
 }
 
-function feedsOf(chatId) {
-  const db = getDB()
-  if (!db) return null
-  if (!Array.isArray(db[chatId])) db[chatId] = []
-  return db[chatId]
+function saveFeeds(chatId, feeds) {
+  db.updateChat(chatId, 'rssFeeds', feeds)
 }
 
 function isHttpUrl(u) {
@@ -394,20 +398,20 @@ if (!global._rssPoller) global._rssPoller = { started: false, timer: null, initT
 async function checkAllFeeds() {
   if (global._rssPoller.running) return
   global._rssPoller.running = true
-  let dbDirty = false
+  const dirtyChats = new Set()
 
   try {
     const conn = global.conn
-    const db   = getDB()
-    if (!conn || !db) return
+    if (!conn) return
 
     const urlMap = {}
-    for (const [chatId, feeds] of Object.entries(db)) {
+    for (const chat of db.getChat()) {
+      const feeds = chat.rssFeeds
       if (!Array.isArray(feeds) || !feeds.length) continue
       for (const feed of feeds) {
         if (!feed?.url || feed.paused) continue
         if (!urlMap[feed.url]) urlMap[feed.url] = []
-        urlMap[feed.url].push({ chatId, feed })
+        urlMap[feed.url].push({ chatId: chat.id, feed })
       }
     }
 
@@ -424,7 +428,7 @@ async function checkAllFeeds() {
       for (const { chatId, feed } of subscribers) {
         if (!Array.isArray(feed.seenGuids) || !feed.seenGuids.length) {
           feed.seenGuids = items.map(i => i.guid).slice(0, MAX_SEEN_GUIDS)
-          dbDirty = true
+          dirtyChats.add(chatId)
           continue
         }
 
@@ -449,13 +453,13 @@ async function checkAllFeeds() {
           ...overflow,
           ...feed.seenGuids
         ].slice(0, MAX_SEEN_GUIDS)
-        dbDirty = true
+        dirtyChats.add(chatId)
       }
     }
   } finally {
     global._rssPoller.running = false
-    if (dbDirty) {
-      try { await global.db.write() } catch (e) { console.error('[RSS] db.write error:', e.message) }
+    for (const chatId of dirtyChats) {
+      try { saveFeeds(chatId, db.getChat(chatId).rssFeeds) } catch (e) { console.error('[RSS] saveFeeds error:', e.message) }
     }
   }
 }
@@ -524,7 +528,7 @@ async function doAdd(m, feeds, canManage, usedPrefix, url) {
     if (!items.length) return m.reply('❌ No se encontraron noticias en ese feed.')
     const label = channelTitle || new URL(url).hostname
     feeds.push({ url, label, seenGuids: items.map(i => i.guid).slice(0, MAX_SEEN_GUIDS), paused: false })
-    await global.db.write()
+    saveFeeds(m.chat, feeds)
     return m.reply(`✅ Agregado: *${capitalize(label)}*\n📌 ${items.length} items. Notificará solo los nuevos.`)
   } catch (e) {
     return m.reply(`❌ No se pudo conectar: ${e.message}`)
@@ -588,15 +592,14 @@ async function testHere(m, conn, chatId, feeds, arg) {
 
 async function testAll(conn, isOwner) {
   if (!isOwner) return { ok: false, msg: '⛔ Solo el dueño puede usar esto.' }
-  const db = getDB()
-  if (!db) return { ok: false, msg: '❌ Sin datos RSS.' }
   const urlMap = {}
-  for (const [cid, cfeeds] of Object.entries(db)) {
+  for (const chat of db.getChat()) {
+    const cfeeds = chat.rssFeeds
     if (!Array.isArray(cfeeds)) continue
     for (const feed of cfeeds) {
       if (!feed?.url || feed.paused) continue
       if (!urlMap[feed.url]) urlMap[feed.url] = []
-      urlMap[feed.url].push({ chatId: cid, feed })
+      urlMap[feed.url].push({ chatId: chat.id, feed })
     }
   }
   for (const [url, subscribers] of Object.entries(urlMap)) {
@@ -618,7 +621,6 @@ async function testAll(conn, isOwner) {
 let handler = async (m, { conn, text, usedPrefix, isOwner, isAdmin, isROwner }) => {
   const chatId    = m.chat
   const feeds     = feedsOf(chatId)
-  if (!feeds) return m.reply('⏳ Base de datos no lista. Intenta de nuevo.')
   const canManage = isOwner || isAdmin || isROwner
 
   const raw = (text || '').trim()
@@ -651,7 +653,7 @@ let handler = async (m, { conn, text, usedPrefix, isOwner, isAdmin, isROwner }) 
     const p = pickFeed(feeds, rest[0])
     if (!p) return m.reply('❌ Número inválido. Mira *.rss list*')
     feeds.splice(p.idx, 1)
-    await global.db.write()
+    saveFeeds(chatId, feeds)
     return m.reply(`🗑️ Eliminado: *${p.feed.label}*`)
   }
 
@@ -661,7 +663,7 @@ let handler = async (m, { conn, text, usedPrefix, isOwner, isAdmin, isROwner }) 
     if (!p) return m.reply('❌ Número inválido. Mira *.rss list*')
     const isPause = sub === 'pause'
     p.feed.paused = isPause
-    await global.db.write()
+    saveFeeds(chatId, feeds)
     return m.reply(`${isPause ? '⏸️ Pausado' : '▶️ Reanudado'}: *${p.feed.label}*`)
   }
 

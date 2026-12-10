@@ -1,4 +1,5 @@
 const { default: WAMessageStubType } = await import('baileys');
+import db from "../../lib/system/database.js";
 
 const DEFAULT_PP = 'https://i.ibb.co/7JWfJBQ/avatar.jpg';
 
@@ -45,7 +46,7 @@ const handler = async (m, { conn, args, usedPrefix, isAdmin, isOwner }) => {
   if (!m.isGroup) return m.reply('❌ Este comando solo funciona en grupos.');
   if (!isAdmin && !isOwner) return m.reply('❌ Solo administradores pueden usar este comando.');
 
-  const chat = global.db.data.chats[m.chat];
+  const chat = db.getChat(m.chat);
   const sub = args[0]?.toLowerCase();
 
   if (!sub) {
@@ -70,30 +71,32 @@ const handler = async (m, { conn, args, usedPrefix, isAdmin, isOwner }) => {
   }
 
   if (sub === 'on') {
-    chat.welcome = true;
+    db.updateChat(m.chat, 'welcome', true);
     return m.reply('╭━━━『 ✅ 』━━━╮\n┃ *Bienvenida/Despedida activada.*\n╰━━━━━━━━━━━╯');
   }
 
   if (sub === 'off') {
-    chat.welcome = false;
+    db.updateChat(m.chat, 'welcome', false);
     return m.reply('╭━━━『 ❌ 』━━━╮\n┃ *Bienvenida/Despedida desactivada.*\n╰━━━━━━━━━━━╯');
   }
 
   if (sub === 'msg') {
     if (!args[1]) return m.reply(`❓ Uso: *${usedPrefix}welcome msg* <texto>\nVariables: @user @subject @desc`);
-    chat.sWelcome = args.slice(1).join(' ');
-    return m.reply(`╭━━━『 ✅ 𝗕𝗶𝗲𝗻𝘃𝗲𝗻𝗶𝗱𝗮 』━━━╮\n┃ Mensaje guardado:\n┃\n┃ ${chat.sWelcome}\n╰━━━━━━━━━━━━━━━━━╯`);
+    const text = args.slice(1).join(' ');
+    db.updateChat(m.chat, 'sWelcome', text);
+    return m.reply(`╭━━━『 ✅ 𝗕𝗶𝗲𝗻𝘃𝗲𝗻𝗶𝗱𝗮 』━━━╮\n┃ Mensaje guardado:\n┃\n┃ ${text}\n╰━━━━━━━━━━━━━━━━━╯`);
   }
 
   if (sub === 'bye') {
     if (!args[1]) return m.reply(`❓ Uso: *${usedPrefix}welcome bye* <texto>\nVariables: @user @subject`);
-    chat.sBye = args.slice(1).join(' ');
-    return m.reply(`╭━━━『 ✅ 𝗗𝗲𝘀𝗽𝗲𝗱𝗶𝗱𝗮 』━━━╮\n┃ Mensaje guardado:\n┃\n┃ ${chat.sBye}\n╰━━━━━━━━━━━━━━━━━╯`);
+    const text = args.slice(1).join(' ');
+    db.updateChat(m.chat, 'sBye', text);
+    return m.reply(`╭━━━『 ✅ 𝗗𝗲𝘀𝗽𝗲𝗱𝗶𝗱𝗮 』━━━╮\n┃ Mensaje guardado:\n┃\n┃ ${text}\n╰━━━━━━━━━━━━━━━━━╯`);
   }
 
   if (sub === 'reset') {
-    chat.sWelcome = '';
-    chat.sBye = '';
+    db.updateChat(m.chat, 'sWelcome', '');
+    db.updateChat(m.chat, 'sBye', '');
     return m.reply('🔄 *Mensajes restablecidos al valor por defecto.*');
   }
 
@@ -126,7 +129,7 @@ handler.before = async function (m, { conn, participants, groupMetadata }) {
   if (!m.isGroup) return;
   if (!m.messageStubType) return;
 
-  const chat = global.db.data.chats?.[m.chat];
+  const chat = db.getChat(m.chat);
   if (!chat?.welcome) return;
 
   const stubType = m.messageStubType;

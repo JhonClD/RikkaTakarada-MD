@@ -1,3 +1,5 @@
+import db from "../../lib/system/database.js";
+
 const HELP_MSG = (type, usedPrefix, command) =>
   `ꕤ *Set ${type === 'welcome' ? 'Welcome' : 'Goodbye'}*\n\n` +
   `*❒ Variables disponibles:*\n` +
@@ -10,9 +12,9 @@ const HELP_MSG = (type, usedPrefix, command) =>
 
 const handler = async (m, { command, usedPrefix, args }) => {
   const chatId = m.chat;
-  const chat   = global.db.data.chats[chatId] ||= {};
+  const chat   = db.getChat(chatId);
   const isWel  = command === 'setwelcome';
-  const field  = isWel ? 'sWelcome' : 'sGoodbye';
+  const field  = isWel ? 'sWelcome' : 'sBye';
   const label  = isWel ? 'bienvenida' : 'despedida';
   const type   = isWel ? 'welcome' : 'goodbye';
 
@@ -21,12 +23,13 @@ const handler = async (m, { command, usedPrefix, args }) => {
   if (args[0] === 'clear') {
     if (!chat[field]?.trim())
       return m.reply(`✎ No hay ningún mensaje de ${label} configurado.`);
-    chat[field] = '';
+    db.updateChat(chatId, field, '');
     return m.reply(`✐ Mensaje de ${label} *eliminado*.`);
   }
 
-  chat[field] = args.join(' ');
-  return m.reply(`ꕥ Mensaje de *${label}* establecido correctamente.\n\n_Preview:_\n${chat[field]}`);
+  const text = args.join(' ');
+  db.updateChat(chatId, field, text);
+  return m.reply(`ꕥ Mensaje de *${label}* establecido correctamente.\n\n_Preview:_\n${text}`);
 };
 
 handler.command = ['setwelcome', 'setgoodbye'];

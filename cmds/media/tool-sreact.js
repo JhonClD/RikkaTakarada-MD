@@ -20,6 +20,7 @@ import {
   resolveJidToPhone,
 } from '../../src/funcion/lid-resolver.js';
 import { DATA_DIR } from '../../src/funcion/paths.js';
+import db from '../../lib/system/database.js';
 import {
   createSticker,
   isAnimatedWebp,
@@ -843,9 +844,11 @@ function parseSaveArguments(rawArgs) {
 }
 
 function isBlockedInContext(chatId, senderJid) {
-  const chatData = global.db?.data?.chats?.[chatId];
-  if (chatData?.isBanned) return true;
-  const userData = senderJid ? global.db?.data?.users?.[senderJid] : null;
+  // Antes leía global.db, que nunca existe: ningún baneo se respetaba.
+  // El campo real de grupo es bannedGrupo (lo usa handler.js).
+  const chatData = chatId ? db.getChat(chatId) : null;
+  if (chatData?.bannedGrupo) return true;
+  const userData = senderJid ? db.getUser(senderJid) : null;
   if (userData?.banned) return true;
   return false;
 }
@@ -864,7 +867,11 @@ async function processIncomingReaction({
   if (isBaileysMessageId(reactionMsgKey?.id)) return;
 
   const isFromMe = Boolean(reactionMsgKey?.fromMe);
-  if (global.opts?.self && !isFromMe) return;
+  // Antes: global.opts?.self, que nunca existe: la compuerta de modo
+  // privado estaba muerta. Ahora lee el settings.self real, como /ping.
+  const rawBotId = conn?.user?.id || '';
+  const botJid = rawBotId ? rawBotId.split(':')[0].split('@')[0] + '@s.whatsapp.net' : '';
+  if (botJid && db.getSettings(botJid).self && !isFromMe) return;
 
   if (timestampMs > 0 && Date.now() - timestampMs > MAX_REACTION_AGE_MS) return;
 

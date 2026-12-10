@@ -7,6 +7,7 @@
 */
 
 import axios from 'axios';
+import db from '../../lib/system/database.js';
 import {
   downloadKey,
   hasDownload,
@@ -787,7 +788,7 @@ const handler = async (m, { conn, usedPrefix, command, text, args }) => {
     }
 
     const userName =
-      global.db?.data?.users?.[m.sender]?.name ??
+      db.getUser(m.sender)?.name ??
       m.pushName ??
       m.sender.split('@')[0];
     const totalSize = downloaded.reduce((acc, it) => acc + (it.size || 0), 0);
