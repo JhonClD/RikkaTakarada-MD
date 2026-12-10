@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import db from "../../../lib/system/database.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
@@ -16,7 +17,9 @@ const clockString = (milliseconds) => {
 };
 
 const handler = async (m, { conn, usedPrefix }) => {
-  const settings = global.db?.data?.settings?.[conn.user.jid] || {};
+  const rawId = conn.user?.id || '';
+  const botJid = rawId ? rawId.split(':')[0].split('@')[0] + '@s.whatsapp.net' : '';
+  const settings = botJid ? db.getSettings(botJid) : {};
   const bannerUrl = settings.banner?.startsWith('http') ? settings.banner : null;
   const prefix = usedPrefix || '/';
   const command = (name) => `${prefix}${name}`;
@@ -26,7 +29,7 @@ const handler = async (m, { conn, usedPrefix }) => {
     timeZone: 'America/Lima',
   }).format(new Date());
   const uptime = clockString(process.uptime() * 1000);
-  const userData = global.db?.data?.users?.[m.sender] || {};
+  const userData = m.sender ? db.getUser(m.sender) : {};
   const resolveLid = (jid) => {
     if (typeof jid !== 'string' || !jid.endsWith('@lid')) return jid;
     const lidKey = jid.split('@')[0];

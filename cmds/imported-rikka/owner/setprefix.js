@@ -1,7 +1,11 @@
+import db from "../../../lib/system/database.js";
+
 const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
   if (!isOwner) return m.reply('꒰ ✗ ꒱ Solo el *owner* puede usar este comando.');
 
-  const settings = global.db.data.settings[conn.user.jid] || {};
+  const rawId = conn.user?.id || '';
+  const botJid = rawId ? rawId.split(':')[0].split('@')[0] + '@s.whatsapp.net' : '';
+  const settings = botJid ? db.getSettings(botJid) : {};
   const value = args.join(' ').trim();
   const defaultPrefix = ['/'];
 
@@ -22,14 +26,12 @@ const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
   }
 
   if (value.toLowerCase() === 'reset') {
-    settings.prefijo = defaultPrefix;
-    global.db.data.settings[conn.user.jid] = settings;
+    db.updateSettings(botJid, 'prefijo', defaultPrefix);
     return m.reply(`╰─► ✰ Prefijos restaurados › *${defaultPrefix.join(' ')}* ༉‧₊˚✧`);
   }
 
   if (value.toLowerCase() === 'noprefix') {
-    settings.prefijo = true;
-    global.db.data.settings[conn.user.jid] = settings;
+    db.updateSettings(botJid, 'prefijo', true);
     return m.reply('╰─► ✰ Modo *sin prefijos* activado ♡\n┊ ↳ El bot responderá a comandos sin prefijos.');
   }
 
@@ -45,8 +47,7 @@ const handler = async (m, { conn, args, isOwner, usedPrefix, command }) => {
   if (lista.length === 0) return m.reply('꒰ ✗ ꒱ No se detectaron prefijos válidos. Incluye al menos un símbolo o emoji.');
   if (lista.length > 6) return m.reply('꒰ ✗ ꒱ Máximo 6 prefijos permitidos.');
 
-  settings.prefijo = lista;
-  global.db.data.settings[conn.user.jid] = settings;
+  db.updateSettings(botJid, 'prefijo', lista);
   return m.reply(
     `꒰ ✰ ꒱ *Prefijo actualizado* ♡\n` +
     `┊ೃ ⇢ Nuevo prefijo › *${lista.join(' ')}*\n` +

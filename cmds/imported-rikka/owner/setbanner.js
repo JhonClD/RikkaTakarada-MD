@@ -3,6 +3,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import fetch from 'node-fetch';
 import FormData from 'form-data';
+import db from "../../../lib/system/database.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BANNER_PATH = join(__dirname, '../../../src/rikka-support/banner.jpg');
@@ -55,9 +56,9 @@ const handler = async (m, { conn, isOwner, args }) => {
     const url = await uploadToImgBB(buffer);
     writeFileSync(BANNER_PATH, buffer);
     global.bannerBuffer = buffer;
-    const settings = global.db.data.settings[conn.user.jid] || {};
-    settings.banner = url;
-    global.db.data.settings[conn.user.jid] = settings;
+    const rawId = conn.user?.id || '';
+    const botJid = rawId ? rawId.split(':')[0].split('@')[0] + '@s.whatsapp.net' : '';
+    db.updateSettings(botJid, 'banner', url);
 
     await m.reply(
       `⭑ ₊ ⭒ \`BANNER ACTUALIZADO\` ꩜\n\n` +
