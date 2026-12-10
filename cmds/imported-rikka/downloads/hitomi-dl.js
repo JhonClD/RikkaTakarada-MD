@@ -869,17 +869,43 @@ async function runGalleryDownload(m, conn, id, react) {
     }
 
     // Sin caption aparte: todo el proceso se edita en el mensaje de arriba.
+    // La portada se muestra como link preview de la galería.
+    let previewThumb = null
+    const coverEntry = okEntries[0]
+    if (coverEntry?.path) {
+      try {
+        const thumbPath = path.join(tmpDir, 'thumb.jpg')
+        await spawnProcess(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', coverEntry.path, '-vf', 'scale=320:-1', '-q:v', '5', thumbPath], PDF_CONVERT_TIMEOUT_MS, signal, 'ffmpeg')
+        previewThumb = await fsp.readFile(thumbPath)
+        await fsp.rm(thumbPath, { force: true }).catch(() => {})
+      } catch (err) {
+        console.warn(`[HITOMI] No se pudo armar la miniatura de ${id}: ${err.message}`)
+      }
+    }
+    const galleryUrl = `${BASE}/galleries/${id}.html`
+    const previewCtx = previewThumb ? {
+      externalAdReply: {
+        title,
+        body: `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}`,
+        thumbnail: previewThumb,
+        mediaType: 1,
+        mediaUrl: galleryUrl,
+        sourceUrl: galleryUrl,
+        renderLargerThumbnail: true,
+        showAdAttribution: false,
+      },
+    } : undefined
     const finalText =
       `📖 *${title}*\n` +
       (artists && artists !== 'N/A' ? `✍️ ${artists}\n` : '') +
       `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}\n` +
-      `🔗 ${BASE}/galleries/${id}.html` +
+      `🔗 ${galleryUrl}` +
       (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar.` : '') +
       (pdfFailed ? '\n⚠️ No se pudo armar el PDF, va en ZIP.' : '')
     if (statusKey) {
-      await conn.sendMessage(m.chat, { text: finalText, edit: statusKey }).catch(() => {})
+      await conn.sendMessage(m.chat, { text: finalText, edit: statusKey, ...(previewCtx ? { contextInfo: previewCtx } : {}) }).catch(() => {})
     } else {
-      await conn.sendMessage(m.chat, { text: finalText }, { quoted: m })
+      await conn.sendMessage(m.chat, { text: finalText, ...(previewCtx ? { contextInfo: previewCtx } : {}) }, { quoted: m })
     }
 
     await react('📤')
