@@ -1,5 +1,6 @@
 // hitomi-dl.js — Descarga galerías de hitomi.la (doujinshi / manga / CG)
-// como ZIP con las imágenes en webp, igual que el botón Download del sitio.
+// como PDF con las páginas dentro (el webp se convierte a JPEG con ffmpeg
+// porque el PDF no admite webp; si el PDF falla, cae al ZIP de antes).
 // También lista páginas del índice y galerías por autor o grupo, por enlace
 // o por nombre (`/hitomi 18master`).
 //
@@ -21,11 +22,13 @@
 //  - El ZIP se escribe a mano (solo store, sin compresión: el webp ya viene
 //    comprimido) para no depender de ninguna librería ni del binario `zip`.
 import { randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ffmpegStatic from 'ffmpeg-static'
 import { downloadKey, hasDownload, startDownload } from '../../../src/rikka-support/funcion/download-registry.js'
 
 const BASE = 'https://hitomi.la'
@@ -48,6 +51,9 @@ const IMAGE_CONCURRENCY = 4
 const META_CONCURRENCY = 6
 const IMAGE_ATTEMPTS = 2
 const MAX_ZIP_BYTES = 2 * 1024 ** 3
+const FFMPEG_BIN = ffmpegStatic || process.env.FFMPEG_PATH || 'ffmpeg'
+const PDF_CONCURRENCY = 3
+const PDF_CONVERT_TIMEOUT_MS = 60_000
 const MIN_VALID_BYTES = 1 * 1024
 
 let ggCache = null
@@ -483,6 +489,119 @@ async function buildZipStoreOnly(zipPath, entries) {
   }
 }
 
+// ---------- PDF (las galerías se entregan en PDF, no en ZIP) ----------
+
+// PDF a mano, sin librerías: una página por imagen JPEG (A4 vertical, la
+// imagen ajustada y centrada). El webp no se puede incrustar en un PDF, así
+// que cada página se convierte a JPEG con ffmpeg antes de armarlo.
+function spawnProcess(bin, args, timeoutMs, signal, label) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(createAbortError())
+    const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let errBuf = ''
+    proc.stderr.on('data', (d) => { errBuf = (errBuf + d.toString()).slice(-8192) })
+    const onAbort = () => { proc.kill('SIGKILL'); reject(createAbortError()) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => { proc.kill('SIGKILL'); reject(new Error(`${label} timeout`)) }, timeoutMs)
+    proc.on('close', (code) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (code === 0) resolve()
+      else reject(new Error(errBuf.trim() || `${label} código ${code}`))
+    })
+    proc.on('error', (err) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      reject(err)
+    })
+  })
+}
+
+async function webpToJpeg(src, dest, signal) {
+  await spawnProcess(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-q:v', '3', dest], PDF_CONVERT_TIMEOUT_MS, signal, 'ffmpeg')
+  const stat = await fsp.stat(dest)
+  if (stat.size < MIN_VALID_BYTES) throw new Error('JPEG convertido demasiado pequeño')
+}
+
+// Ancho y alto de un JPEG, leyendo el marcador SOF0/SOF2.
+function jpegDimensions(buf) {
+  if (!buf || buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return null
+  let i = 2
+  while (i + 9 <= buf.length) {
+    if (buf[i] !== 0xFF) break
+    const marker = buf[i + 1]
+    const len = buf.readUInt16BE(i + 2)
+    if (marker === 0xC0 || marker === 0xC2) {
+      return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) }
+    }
+    if (marker === 0xD9 || marker === 0xDA) break
+    i += 2 + len
+  }
+  return null
+}
+
+// Texto para el diccionario Info del PDF, en UTF-16BE hexadecimal.
+function pdfText(str) {
+  const s = String(str || '')
+  const buf = Buffer.alloc(2 + s.length * 2)
+  buf.writeUInt16BE(0xFEFF, 0)
+  for (let i = 0; i < s.length; i++) buf.writeUInt16BE(s.charCodeAt(i), 2 + i * 2)
+  return `<${buf.toString('hex').toUpperCase()}>`
+}
+
+// `images`: [{ jpeg: Buffer, width, height }] en orden. Escribe el PDF en
+// `pdfPath` y devuelve su tamaño en bytes.
+async function buildPdfFromJpegs(pdfPath, images, title) {
+  const PAGE_W = 595.28
+  const PAGE_H = 841.89
+  const n = images.length
+  if (!n) throw new Error('Sin imágenes para el PDF')
+  // Objetos: 1 Catálogo, 2 Páginas, 3+2i Página, 4+2i Contenido,
+  // 3+2n+i Imagen, 3+3n Info.
+  const totalObjects = 3 + 3 * n
+  const infoObj = totalObjects
+  const chunks = []
+  let offset = 0
+  const offsets = new Array(totalObjects + 1).fill(0)
+  const push = (b) => { const buf = Buffer.isBuffer(b) ? b : Buffer.from(b, 'latin1'); chunks.push(buf); offset += buf.length }
+  const obj = (num, body) => { offsets[num] = offset; push(`${num} 0 obj\n`); push(body); push('\nendobj\n') }
+  push('%PDF-1.4\n')
+  const kids = []
+  for (let i = 0; i < n; i++) kids.push(`${3 + 2 * i} 0 R`)
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>')
+  obj(2, `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${n} >>`)
+  for (let i = 0; i < n; i++) {
+    const img = images[i]
+    const pageObj = 3 + 2 * i
+    const contentObj = 4 + 2 * i
+    const imgObj = 3 + 2 * n + i
+    const scale = Math.min(PAGE_W / img.width, PAGE_H / img.height)
+    const dw = img.width * scale
+    const dh = img.height * scale
+    const x = (PAGE_W - dw) / 2
+    const y = (PAGE_H - dh) / 2
+    obj(pageObj, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /Contents ${contentObj} 0 R >>`)
+    const stream = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)} cm /Im0 Do Q`
+    obj(contentObj, `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`)
+  }
+  for (let i = 0; i < n; i++) {
+    const img = images[i]
+    const imgObj = 3 + 2 * n + i
+    const dict = `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.jpeg.length} >>`
+    offsets[imgObj] = offset
+    push(`${imgObj} 0 obj\n${dict}\nstream\n`)
+    push(img.jpeg)
+    push('\nendstream\nendobj\n')
+  }
+  obj(infoObj, `<< /Title ${pdfText(title)} /Creator (hitomi-dl) >>`)
+  const xrefOffset = offset
+  push(`xref\n0 ${totalObjects + 1}\n0000000000 65535 f \n`)
+  for (let num = 1; num <= totalObjects; num++) push(`${String(offsets[num]).padStart(10, '0')} 00000 n \n`)
+  push(`trailer\n<< /Size ${totalObjects + 1} /Root 1 0 R /Info ${infoObj} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`)
+  await fsp.writeFile(pdfPath, Buffer.concat(chunks))
+  return (await fsp.stat(pdfPath)).size
+}
+
 // ---------- helpers de chat ----------
 
 function createReactionController(conn, m) {
@@ -563,7 +682,7 @@ async function runGalleryDownload(m, conn, id, react) {
   const release = startDownload(userKey, SERVICE, controller, { label: `Hitomi · ${id}` })
   const signal = controller.signal
   let tmpDir = null
-  let zipPath = null
+  let outPath = null
 
   try {
     await react('⏳')
@@ -637,7 +756,7 @@ async function runGalleryDownload(m, conn, id, react) {
     if (failed > 0 && failed > files.length * 0.1) {
       await react('❌')
       return conn.sendMessage(m.chat, {
-        text: `❌ Demasiadas páginas fallaron (${failed}/${files.length}) en *${title}*. No se envió el ZIP.`,
+        text: `❌ Demasiadas páginas fallaron (${failed}/${files.length}) en *${title}*. No se envió nada.`,
       }, { quoted: m })
     }
 
@@ -649,18 +768,59 @@ async function runGalleryDownload(m, conn, id, react) {
       }, { quoted: m })
     }
 
-    await react('📦')
-    const zipName = sanitizeFilename(`${title} [hitomi-${id}].zip`)
-    zipPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${zipName}`)
-    await buildZipStoreOnly(zipPath, okEntries)
-    const zipStats = await fsp.stat(zipPath)
+    // La galería se entrega en PDF; si el PDF falla, cae al ZIP de antes.
+    await react('📄')
+    let outName = null
+    let outMime = null
+    let outSize = 0
+    let pdfFailed = false
+    try {
+      if (statusKey) {
+        await conn.sendMessage(m.chat, { text: `📄 *${title}*\nConvirtiendo ${okEntries.length} páginas a PDF...`, edit: statusKey }).catch(() => {})
+      }
+      const jpegs = new Array(okEntries.length).fill(null)
+      let nextJpeg = 0
+      const converters = Array.from({ length: Math.min(PDF_CONCURRENCY, okEntries.length) }, async () => {
+        while (nextJpeg < okEntries.length) {
+          if (signal.aborted) throw createAbortError()
+          const i = nextJpeg++
+          const entry = okEntries[i]
+          const jpgPath = path.join(workDir, `${String(i + 1).padStart(3, '0')}.jpg`)
+          await webpToJpeg(entry.path, jpgPath, signal)
+          const jpeg = await fsp.readFile(jpgPath)
+          const dims = jpegDimensions(jpeg)
+          if (!dims) throw new Error(`JPEG sin dimensiones (pág. ${i + 1})`)
+          jpegs[i] = { jpeg, width: dims.width, height: dims.height }
+        }
+      })
+      await Promise.all(converters)
+      const pdfName = sanitizeFilename(`${title} [hitomi-${id}].pdf`, 'hitomi.pdf')
+      const pdfPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${pdfName}`)
+      outSize = await buildPdfFromJpegs(pdfPath, jpegs, title)
+      if (outSize > MAX_ZIP_BYTES) throw new Error('El PDF supera el límite de 2 GB')
+      outPath = pdfPath
+      outName = pdfName
+      outMime = 'application/pdf'
+    } catch (err) {
+      if (signal.aborted) throw createAbortError()
+      console.warn(`[HITOMI] PDF falló (${err.message}), enviando ZIP...`)
+      pdfFailed = true
+      const zipName = sanitizeFilename(`${title} [hitomi-${id}].zip`)
+      const zipPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${zipName}`)
+      await buildZipStoreOnly(zipPath, okEntries)
+      outSize = (await fsp.stat(zipPath)).size
+      outPath = zipPath
+      outName = zipName
+      outMime = 'application/zip'
+    }
 
     const caption =
       `📖 *${title}*\n` +
       `✍️ ${artists}\n` +
-      `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(zipStats.size)}\n` +
+      `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}\n` +
       `🔗 ${BASE}/galleries/${id}.html` +
-      (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar.` : '')
+      (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar.` : '') +
+      (pdfFailed ? '\n⚠️ No se pudo armar el PDF, va en ZIP.' : '')
 
     const coverPath = okEntries[0]?.path
     if (coverPath) {
@@ -678,15 +838,15 @@ async function runGalleryDownload(m, conn, id, react) {
 
     await react('📤')
     await conn.sendMessage(m.chat, {
-      document: { url: zipPath },
-      fileName: zipName,
-      mimetype: 'application/zip',
+      document: { url: outPath },
+      fileName: outName,
+      mimetype: outMime,
     }, { quoted: m })
     await react('✅')
   } finally {
     release()
     if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-    if (zipPath) await fsp.rm(zipPath, { force: true }).catch(() => {})
+    if (outPath) await fsp.rm(outPath, { force: true }).catch(() => {})
   }
 }
 
