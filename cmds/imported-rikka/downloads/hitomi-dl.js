@@ -845,6 +845,28 @@ function galleryDisplayName(info) {
   return { title, artists: artists.join(', ') || 'N/A' }
 }
 
+// Scrapea el botón de Download de la página de la galería
+// (`<a href="#" id="dl-button">`). El botón no tiene enlace: su descarga es
+// el JS de download.js, que baja las imágenes una por una (galleryinfo +
+// url_from_url_from_hash) y las zipea en el navegador — eso mismo hace el
+// plugin (vía directa con el .js de la galería). Si la página no carga o no
+// trae el botón, devuelve false y se sigue por la vía directa.
+async function scrapeDownloadButton(id, signal) {
+  const url = `${BASE}/galleries/${id}.html`
+  try {
+    const res = await globalThis.fetch(url, {
+      headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!res.ok) return false
+    const html = await res.text()
+    return html.includes('id="dl-button"')
+  } catch (err) {
+    if (signal?.aborted) throw createAbortError()
+    return false
+  }
+}
+
 async function runGalleryDownload(m, conn, id, react) {
   const userKey = downloadKey(m)
   if (hasDownload(userKey, SERVICE)) {
@@ -874,6 +896,10 @@ async function runGalleryDownload(m, conn, id, react) {
     const { title, artists } = galleryDisplayName(info)
     const gg = await getGg(signal)
     const urls = files.map((f) => buildImageUrl(f.hash, gg))
+    // Botón de Download de la página: se scrapea y se baja lo mismo que
+    // baja el botón (las imágenes de galleryinfo, una por una, al ZIP).
+    const hasButton = await scrapeDownloadButton(id, signal)
+    if (!hasButton) console.warn(`[HITOMI] No se pudo leer el botón de Download de ${id}, sigo por la vía directa`)
 
     const workDir = path.join(os.tmpdir(), `hitomi_${id}_${Date.now()}_${randomBytes(3).toString('hex')}`)
     tmpDir = workDir
