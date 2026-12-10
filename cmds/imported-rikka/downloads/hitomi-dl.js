@@ -1,5 +1,6 @@
 // hitomi-dl.js — Descarga galerías de hitomi.la (doujinshi / manga / CG)
 // como ZIP con las imágenes en webp, igual que el botón Download del sitio.
+// También lista páginas del índice y galerías por autor.
 //
 // Cómo funciona (verificado 2026-12-09 contra el sitio real):
 //  - Galería:  https://ltn.gold-usergeneratedcontent.net/galleries/<id>.js
@@ -252,16 +253,18 @@ async function fetchGalleryInfo(id, signal) {
 
 // ---------- índice nozomi ----------
 
-async function fetchIndexIds(lang, page, signal) {
+// `file` es la ruta nozomi sin `.nozomi`: `index-spanish` o
+// `artist/meguro%20linu-all` (misma forma para group/series/type/tag).
+async function fetchNozomiIds(file, page, signal) {
   const start = (page - 1) * PAGE_SIZE * 4
   const end = start + PAGE_SIZE * 4 - 1
-  const url = `${LTN}/n/index-${lang}.nozomi`
+  const url = `${LTN}/n/${file}.nozomi`
   const res = await globalThis.fetch(url, {
     headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS, Referer: `${BASE}/`, Range: `bytes=${start}-${end}` },
     signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
   })
   if (res.status === 404) {
-    const err = new Error(`Índice no encontrado (index-${lang})`)
+    const err = new Error(`Índice no encontrado (${file})`)
     err.status = 404
     throw err
   }
@@ -273,9 +276,8 @@ async function fetchIndexIds(lang, page, signal) {
   return ids
 }
 
-async function fetchIndexIdsViaFirecrawl(lang, page, signal) {
-  const url = `${BASE}/index-${lang}.html${page > 1 ? `?page=${page}` : ''}`
-  const text = await fetchViaFirecrawl(url, signal, ['markdown'])
+async function fetchIdsViaFirecrawl(pageUrl, signal) {
+  const text = await fetchViaFirecrawl(pageUrl, signal, ['markdown'])
   const ids = []
   const seen = new Set()
   for (const m of text.matchAll(/hitomi\.la\/[^/\s"']+-(\d+)\.html/g)) {
@@ -288,14 +290,14 @@ async function fetchIndexIdsViaFirecrawl(lang, page, signal) {
   return ids.slice(0, PAGE_SIZE)
 }
 
-async function fetchIndexPage(lang, page, signal) {
+async function fetchNozomiPage(file, pageUrl, page, signal) {
   let ids = []
   try {
-    ids = await fetchIndexIds(lang, page, signal)
+    ids = await fetchNozomiIds(file, page, signal)
   } catch (err) {
     if (signal?.aborted) throw createAbortError()
     console.warn(`[HITOMI] nozomi falló (${err.message}), probando Firecrawl...`)
-    ids = await fetchIndexIdsViaFirecrawl(lang, page, signal)
+    ids = await fetchIdsViaFirecrawl(pageUrl, signal)
   }
   if (!ids.length) return []
   // Títulos en paralelo, con límite.
@@ -478,6 +480,24 @@ function parseHitomiInput(rawText) {
   if (indexMatch) {
     return { kind: 'index', lang: indexMatch[1].toLowerCase(), page: Math.max(1, Number(indexMatch[2]) || 1) }
   }
+  // Autor: /artist/<nombre>-<idioma>.html — el slug va tal cual al nozomi
+  // (`artist/meguro%20linu-all.nozomi`). El nombre para mostrar sale del
+  // slug sin el `-<idioma>` final.
+  const artistMatch = text.match(/hitomi\.la\/artist\/([^/?#\s]+?)(?:\.html)?(?:\?page=(\d+))?\s*$/i)
+  if (artistMatch) {
+    const slug = artistMatch[1]
+    const dash = slug.lastIndexOf('-')
+    const name = dash > 0 ? slug.slice(0, dash) : slug
+    let display = name
+    try { display = decodeURIComponent(name) } catch { }
+    return {
+      kind: 'artist',
+      file: `artist/${slug}`,
+      pageUrl: `${BASE}/artist/${slug}.html`,
+      name: display,
+      page: Math.max(1, Number(artistMatch[2]) || 1),
+    }
+  }
   const galleryMatch = text.match(/hitomi\.la\/(?:galleries\/|reader\/|[^/\s]+\/[^/\s]*-)(\d+)(?:\.html)?/i)
   if (galleryMatch) return { kind: 'gallery', id: Number(galleryMatch[1]) }
   if (/^\d+$/.test(text)) return { kind: 'gallery', id: Number(text) }
@@ -642,11 +662,12 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   const parsed = parseHitomiInput(text)
   if (!parsed) {
     return m.reply(
-      `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | url de índice>\n\n` +
+      `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | índice | autor>\n\n` +
       `*Ejemplos:*\n` +
       `• ${usedPrefix}${command} 148911\n` +
       `• ${usedPrefix}${command} ${BASE}/manga/meguro-rinu-español-148911.html\n` +
-      `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472 _(lista esa página)_`,
+      `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472 _(lista esa página)_\n` +
+      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html _(galerías del autor)_`,
     )
   }
 
@@ -655,16 +676,23 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       await runGalleryDownload(m, conn, parsed.id, react)
       return
     }
-    if (parsed.kind === 'index') {
+    if (parsed.kind === 'index' || parsed.kind === 'artist') {
       await react('⏳')
-      const items = await fetchIndexPage(parsed.lang, parsed.page, null)
+      const file = parsed.kind === 'index' ? `index-${parsed.lang}` : parsed.file
+      const pageUrl = parsed.kind === 'index'
+        ? `${BASE}/index-${parsed.lang}.html${parsed.page > 1 ? `?page=${parsed.page}` : ''}`
+        : `${parsed.pageUrl}${parsed.page > 1 ? `?page=${parsed.page}` : ''}`
+      const items = await fetchNozomiPage(file, pageUrl, parsed.page, null)
+      const heading = parsed.kind === 'index'
+        ? `📚 *Hitomi.la — ${parsed.lang} · pág. ${parsed.page}*`
+        : `✍️ *Hitomi.la — Autor: ${parsed.name} · pág. ${parsed.page}*`
       if (!items.length) {
-        return replyError(`❌ No se encontraron galerías en index-${parsed.lang} pág. ${parsed.page}.`)
+        return replyError(`❌ No se encontraron galerías en ${heading.replace(/\*/g, '')}.`)
       }
       const lines = items.map((it, i) => `${i + 1}. *${it.title}*${it.type ? ` _(${it.type})_` : ''}\n   └ ${usedPrefix}${command} ${it.id}`)
       await conn.sendMessage(m.chat, {
         text:
-          `📚 *Hitomi.la — ${parsed.lang} · pág. ${parsed.page}*\n\n` +
+          `${heading}\n\n` +
           lines.join('\n') +
           `\n\n💡 Descarga una con \`${usedPrefix}${command} <id>\`.`,
       }, { quoted: m })
@@ -673,9 +701,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     return replyError(
       `❌ No entendí *"${parsed.query}"*.\n\n` +
-      `Pásame un enlace de galería, un ID numérico o un enlace de índice, ej:\n` +
+      `Pásame un enlace de galería, un ID numérico, un enlace de índice o uno de autor, ej:\n` +
       `• ${usedPrefix}${command} 148911\n` +
-      `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472`,
+      `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472\n` +
+      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html`,
     )
   } catch (err) {
     if (isAbortError(err)) {
@@ -688,7 +717,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['hitomi <url|id>', 'hitomi <url de índice>']
+handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>']
 handler.tags = ['nsfw']
 handler.command = /^(hitomi|hitomidl)$/i
 
