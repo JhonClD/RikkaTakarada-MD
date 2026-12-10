@@ -30,7 +30,6 @@ class ProxyError extends Error {
   }
 }
 const RANK = { auth: 4, tunnel: 3, connect: 2, timeout: 1 };
-const FATAL = new Set(['auth', 'connect', 'timeout']);
 
 function netErrorText(e) {
   const map = {
@@ -389,7 +388,10 @@ async function probe(proxy, protocol, targets, insecure, ctx) {
       return { ip, ms: Date.now() - t0, protocol };
     } catch (e) {
       lastError = e instanceof ProxyError ? e : new ProxyError(netErrorText(e), 'tunnel');
-      if (FATAL.has(lastError.kind)) throw lastError;
+      // Solo 'auth' no tiene sentido reintentarlo con otro destino: las
+      // credenciales fallarían igual. Cualquier otro error (túnel rechazado,
+      // conexión, timeout, destino caído) prueba el siguiente destino.
+      if (lastError.kind === 'auth') throw lastError;
     } finally {
       if (tunnel) tunnel.destroy();
     }
@@ -402,43 +404,34 @@ async function checkProxy(proxy, opts = {}) {
   const targets = opts.targets ?? CHECK.targets;
   const insecure = opts.insecure ?? CHECK.insecure;
   const candidates = proxy.protocol ? [proxy.protocol] : AUTO_PROTOCOLS;
-  const ctx = { sockets: new Set(), closed: false };
-
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new ProxyError('tiempo agotado', 'timeout')), timeout);
-  });
-  deadline.catch(() => {});
-
-  const attempts = candidates.map((protocol) =>
-    Promise.race([probe(proxy, protocol, targets, insecure, ctx), deadline]));
-
-  try {
-
-    const outcome = await new Promise((resolve) => {
-      const errors = new Array(attempts.length);
-      let remaining = attempts.length;
-      attempts.forEach((attempt, i) => {
-        attempt.then(
-          (hit) => resolve({ hit }),
-          (err) => {
-            errors[i] = err;
-            if (err && (err.kind === 'auth' || err.kind === 'tunnel')) return resolve({ errors: [err] });
-            remaining -= 1;
-            if (remaining === 0) resolve({ errors });
-            return undefined;
-          },
-        );
-      });
-    });
-    if (outcome.hit) return { ok: true, ip: outcome.hit.ip, ms: outcome.hit.ms, protocol: outcome.hit.protocol };
-    const best = [...outcome.errors].sort((a, b) => (RANK[b && b.kind] || 0) - (RANK[a && a.kind] || 0))[0];
-    return { ok: false, error: (best && best.message) || 'sin respuesta' };
-  } finally {
-    clearTimeout(timer);
-    ctx.closed = true;
-    for (const s of ctx.sockets) s.destroy();
+  // Secuencial, no en paralelo: antes los 3 protocolos corrían a la vez y
+  // el primer error 'tunnel'/'auth' resolvía la verificación entera,
+  // descartando un proxy que sí funcionaba por otro protocolo (ej. HTTP
+  // devuelve 400 al CONNECT pero SOCKS5 en el mismo puerto sí abre el
+  // túnel). Ahora cada protocolo se prueba entero y solo si todos fallan
+  // se devuelve el mejor error (auth > tunnel > connect > timeout).
+  const errors = [];
+  for (const protocol of candidates) {
+    const ctx = { sockets: new Set(), closed: false };
+    let timer;
+    try {
+      const hit = await Promise.race([
+        probe(proxy, protocol, targets, insecure, ctx),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new ProxyError('tiempo agotado', 'timeout')), timeout);
+        }),
+      ]);
+      return { ok: true, ip: hit.ip, ms: hit.ms, protocol: hit.protocol };
+    } catch (e) {
+      errors.push(e instanceof ProxyError ? e : new ProxyError(netErrorText(e), 'tunnel'));
+    } finally {
+      clearTimeout(timer);
+      ctx.closed = true;
+      for (const s of ctx.sockets) s.destroy();
+    }
   }
+  const best = [...errors].sort((a, b) => (RANK[b && b.kind] || 0) - (RANK[a && a.kind] || 0))[0];
+  return { ok: false, error: (best && best.message) || 'sin respuesta' };
 }
 
 async function mapLimit(items, limit, fn) {
