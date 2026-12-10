@@ -1,7 +1,7 @@
 // plugins/jk-notify.js — Notificador automático unificado de nuevos episodios (JKAnime)
 // Incluye extractores JKAnime (sin evaluar JS remoto), cliente HTTP sobre wreq-js
 // con huella Chrome real, respaldo anti-Cloudflare con APIs de scraping
-// (scrape.do, ScraperAPI, WebScrapingAPI, OpenGraph.io), descargas paralelas/HLS
+// (scrape.do, ScraperAPI, WebScrapingAPI, OpenGraph.io, Firecrawl), descargas paralelas/HLS
 // y suite de tests embebida
 // (ejecutable con `node --test plugins/jk-notify.js`).
 
@@ -46,6 +46,8 @@ const ACCEPT_LANG = 'es-419,es;q=0.9,en;q=0.8'
 //   JK_COOKIE=cf_clearance=...  (acompañada de JK_UA del mismo navegador e IP)
 // APIs de scraping (respaldo automático cuando JKAnime bloquea la petición directa):
 //   SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY, OPENGRAPH_APP_ID
+//   FIRECRAWL_API_KEY (opcional: sin clave funciona en modo keyless, 1.000 créditos/mes),
+//   FIRECRAWL_API_URL (opcional: p. ej. http://localhost:3002/v2/scrape con Firecrawl Local)
 //   (JK_SCRAPER_APIS=0 las desactiva)
 const JK_PROXY_URL = String(process.env.JK_PROXY_URL || '').trim()
 const JK_TIMEZONE = String(process.env.JK_TIMEZONE || process.env.DBS_TIMEZONE || 'America/Lima').trim()
@@ -581,10 +583,13 @@ async function solveWithFlareSolverr(targetUrl) {
 // ─── APIs de scraping (respaldo anti-Cloudflare) ──────────────────────────────
 // Se usan SOLO cuando JKAnime bloquea la petición directa (HTTP 403/desafío) y
 // FlareSolverr no está configurado o falla. Orden: scrape.do → ScraperAPI →
-// WebScrapingAPI → OpenGraph.io (scrape). Cada proveedor prueba primero el modo
+// WebScrapingAPI → OpenGraph.io (scrape) → Firecrawl. Cada proveedor prueba primero el modo
 // normal y escala a premium/residencial solo si Cloudflare sigue bloqueando.
 // Las claves se pueden sobrescribir con variables de entorno; JK_SCRAPER_APIS=0
 // desactiva todo este respaldo.
+// Firecrawl es POST (no GET como los demás) y devuelve JSON { success, data: { html } };
+// sin FIRECRAWL_API_KEY funciona en modo keyless (1.000 créditos/mes) y con
+// FIRECRAWL_API_URL se puede apuntar a un Firecrawl Local (localhost:3002).
 
 const SCRAPER_TIMEOUT_MS = 70_000
 const SCRAPER_QUOTA_COOLDOWN_MS = 30 * 60 * 1000
@@ -666,6 +671,30 @@ const scraperRuntime = {
         }
       },
     },
+    {
+      id: 'firecrawl',
+      label: 'Firecrawl',
+      // base es la URL completa del endpoint scrape (nube o Local); sin
+      // FIRECRAWL_API_KEY usa el modo keyless (1.000 créditos/mes) y no se
+      // manda Authorization. 'keyless' es solo un marcador interno para que
+      // el proveedor cuente como disponible; nunca se envía como clave.
+      base: envKey('FIRECRAWL_API_URL', 'https://api.firecrawl.dev/v2/scrape'),
+      key: envKey('FIRECRAWL_API_KEY', 'keyless'),
+      levels: 1,
+      forwardHeaders: false,
+      method: 'POST',
+      buildBody: (provider, url) => JSON.stringify({ url, formats: ['html'], onlyMainContent: false }),
+      extract: (text) => {
+        let json
+        try { json = JSON.parse(text) } catch (_) { return text }
+        if (json && json.success === false) {
+          throw new Error(String(json?.error || 'Firecrawl: scrape fallido'))
+        }
+        const html = json?.data?.html
+        if (typeof html === 'string' && html.trim()) return html
+        throw new Error('Firecrawl: sin HTML en la respuesta')
+      },
+    },
   ],
 }
 
@@ -707,14 +736,24 @@ function parseJsonLoose(value) {
 
 async function callScraperProvider(provider, targetUrl, level, { headers = {}, signal } = {}) {
   const forward = Boolean(provider.forwardHeaders && Object.keys(headers).length)
+  // Firecrawl es POST con JSON; los demás son GET con la URL en query.
+  const isPost = provider.method === 'POST'
   const endpoint = provider.buildUrl
     ? provider.buildUrl(provider, targetUrl, level)
-    : `${provider.base}?${new URLSearchParams(provider.params(provider.key, targetUrl, level, forward))}`
+    : isPost
+      ? provider.base
+      : `${provider.base}?${new URLSearchParams(provider.params(provider.key, targetUrl, level, forward))}`
+  const postHeaders = isPost ? {
+    'content-type': 'application/json',
+    accept: 'application/json',
+    ...(provider.key && provider.key !== 'keyless' ? { authorization: `Bearer ${provider.key}` } : {}),
+  } : {}
 
   let res
   try {
     res = await rawFetch(endpoint, {
-      headers: forward ? headers : {},
+      ...(isPost ? { method: 'POST', body: provider.buildBody(provider, targetUrl, level) } : {}),
+      headers: { ...(forward ? headers : {}), ...postHeaders },
       timeout: SCRAPER_TIMEOUT_MS,
       signal,
       disableDefaultHeaders: true,
@@ -946,7 +985,7 @@ async function httpRequest(url, options = {}) {
     if (cfBlocked && scraperError) {
       detail = `JKAnime devolvió HTTP 403 (desafío Cloudflare) y las APIs de scraping fallaron (${String(scraperError.message).slice(0, 240)}).`
     } else if (cfBlocked && !jkRuntime.flareUrl) {
-      detail = 'JKAnime devolvió HTTP 403 (desafío Cloudflare). Configura JK_FLARESOLVERR_URL (o FLARESOLVERR_URL), una API de scraping (SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY), JK_PROXY_URL residencial, o aporta JK_COOKIE y JK_UA vigentes del mismo navegador/IP.'
+      detail = 'JKAnime devolvió HTTP 403 (desafío Cloudflare). Configura JK_FLARESOLVERR_URL (o FLARESOLVERR_URL), una API de scraping (SCRAPEDO_TOKEN, SCRAPERAPI_KEY, WEBSCRAPINGAPI_KEY, FIRECRAWL_API_KEY — Firecrawl también funciona sin clave, 1.000 créditos/mes), JK_PROXY_URL residencial, o aporta JK_COOKIE y JK_UA vigentes del mismo navegador/IP.'
     } else {
       detail = `No se pudo acceder a JKAnime: ${lastError?.message || 'error desconocido'}`
     }
@@ -2691,6 +2730,21 @@ if (IS_TEST_RUN) {
         res.end('boom')
         return
       }
+      if (u.pathname.startsWith('/fc/')) {
+        if (req.method !== 'POST') {
+          res.writeHead(405)
+          res.end('method not allowed')
+          return
+        }
+        let body = ''
+        req.on('data', (c) => { body += c })
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}')
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ success: true, data: { html: `<html>desbloqueado por firecrawl: ${parsed.url}</html>` } }))
+        })
+        return
+      }
       if (u.pathname.startsWith('/cf-')) {
         res.writeHead(403, { 'Content-Type': 'text/html', 'cf-mitigated': 'challenge' })
         res.end('<html><title>Just a moment...</title></html>')
@@ -2718,6 +2772,8 @@ if (IS_TEST_RUN) {
       byId.scrapedo.base = `${base}/sd/`
       byId.scraperapi.key = 'test-key-sa'
       byId.scraperapi.base = `${base}/sa/`
+      byId.firecrawl.key = 'test-key-fc'
+      byId.firecrawl.base = `${base}/fc/`
 
       // 1) scrape.do responde 401 (cuota) → ScraperAPI normal bloqueado → ScraperAPI premium OK
       const r1 = await httpRequest(`${base}/cf-one`, { forceJk: true, retries: 0 })
@@ -2738,6 +2794,8 @@ if (IS_TEST_RUN) {
       assert.deepEqual(apiHits(), [])
 
       // 4) todo falla → error JKANIME_FETCH_FAILED sin exponer claves
+      // (Firecrawl desactivado aquí para que no rescate la petición)
+      byId.firecrawl.key = ''
       byId.scraperapi.base = `${base}/bad/`
       await assert.rejects(
         () => httpRequest(`${base}/cf-three`, { forceJk: true, retries: 0 }),
@@ -2746,6 +2804,15 @@ if (IS_TEST_RUN) {
           && !/test-key/.test(err.message),
       )
       assert.equal(redactScraperKeys('https://x/?api_key=test-key-sa'), 'https://x/?api_key=***')
+
+      // 5) con los demás fallando, Firecrawl (POST + JSON) rescata la petición
+      hits.length = 0
+      byId.firecrawl.key = 'test-key-fc'
+      byId.firecrawl.base = `${base}/fc/`
+      const r5 = await httpRequest(`${base}/cf-four`, { forceJk: true, retries: 0 })
+      assert.equal(r5.status, 200)
+      assert.match(r5.data, /desbloqueado por firecrawl/)
+      assert.ok(apiHits().includes('/fc/'))
     } finally {
       for (const s of saved) {
         s.p.base = s.base
