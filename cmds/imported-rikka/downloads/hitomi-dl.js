@@ -1097,16 +1097,9 @@ async function runGalleryDownload(m, conn, id, react) {
         text: `❌ No se pudo descargar ninguna página de *${title}*.\n🔗 ${BASE}/galleries/${id}.html`,
       }, { quoted: m })
     }
-    // Solo se aborta si falló más de la mitad; con unas pocas páginas
-    // fallidas se manda el PDF con lo que se pudo bajar (y el aviso de
-    // cuáles faltan), en vez de no enviar nada.
-    if (failed > 0 && failed > files.length * 0.5) {
-      await react('❌')
-      return conn.sendMessage(m.chat, {
-        text: `❌ Demasiadas páginas fallaron (${failed}/${files.length}) en *${title}*. No se envió nada.`,
-      }, { quoted: m })
-    }
-
+    // Como el botón de Download: nunca se queda sin enviar nada por unas
+    // páginas fallidas — se manda el PDF/ZIP con lo que se pudo bajar y el
+    // resumen avisa cuáles págs. faltan. Solo si no bajó NI UNA se da error.
     const totalBytes = okEntries.reduce((acc, e) => acc + e.size, 0)
     if (totalBytes > MAX_ZIP_BYTES) {
       await react('❌')
