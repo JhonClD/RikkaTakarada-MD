@@ -74,6 +74,10 @@ const _stats = {
   consecutiveErrors: 0, consecutiveRateLimits: 0,
   lastCycleMs: 0, lastNewCount: 0, lastTrackCount: 0, lastDeepScanAt: 0,
   lastPagesFetched: 0,
+  lastSeriesPollAt: 0, lastSeriesPolled: 0, lastSeriesSeasons: 0,
+  lastSeriesNew: 0, lastSeriesErrors: 0,
+  lastDiscoveryAt: 0, lastDiscoveryAdded: 0,
+  lastAnilistCheckAt: 0, lastAnilistLagged: 0,
 }
 
 let BASIC_ANON = BASIC_ANON_FALLBACK
@@ -886,6 +890,7 @@ function normalizeEpisode(p) {
 
   return {
     id: epId,
+    identifier: p.identifier || meta.identifier || '',
     series: seriesName.trim(),
     seriesTitleEn: '',
     seriesId: p.series_id || meta.series_id || '',
@@ -1081,7 +1086,33 @@ function normalizeTitleKey(s) {
     .replace(/\b(season|temporada)\s*\d+\b/g, ' ')
     .replace(/\s+/g, ' ').trim()
 }
+// Clave compacta de título (Adriano-w/anime-release-calendar, match.js):
+// solo letras y dígitos, sin acentos ni puntuación ni espacios. Es la que
+// hace casar "So What's Wrong..." con su slug aunque el apóstrofo se
+// puntúe distinto en cada lado. Se usa solo como vía rápida de igualdad
+// exacta en titleSimilarity: nunca baja la puntuación de nadie.
+function compactTitleKey(s) {
+  return normalizeTitleKey(s).replace(/[^a-z0-9]/g, '')
+}
+// Quita marcadores de temporada/parte al final del título normalizado
+// (Adriano-w SEASON_TAIL, adaptado al vocabulario que ya entiende el bot,
+// incluido "temporada"). Se aplica en bucle hasta estabilizar.
+const SEASON_TAIL_RE = /\s(?:(?:the )?final season|season \d+|\d+(?:st|nd|rd|th) season|part \d+|cour \d+|temporada \d+|\d+ a? ?temporada|s\d{1,2})$/
+function stripSeasonTail(normalized) {
+  let out = String(normalized || '')
+  let previous
+  do {
+    previous = out
+    out = out.replace(SEASON_TAIL_RE, '').trim()
+  } while (out && out !== previous)
+  return out || normalized
+}
 function titleSimilarity(a, b) {
+  const keyA = compactTitleKey(stripSeasonTail(normalizeTitleKey(a)))
+  const keyB = compactTitleKey(stripSeasonTail(normalizeTitleKey(b)))
+  // Igualdad exacta tras quitar temporada y compactar (mín. 4 caracteres,
+  // como Adriano-w): el título ES el mismo aunque la puntuación difiera.
+  if (keyA.length >= 4 && keyA === keyB) return 1
   const ta = new Set(normalizeTitleKey(a).split(' ').filter(Boolean))
   const tb = new Set(normalizeTitleKey(b).split(' ').filter(Boolean))
   if (!ta.size || !tb.size) return 0
@@ -1480,7 +1511,614 @@ async function fetchBrowseEpisodes(minPages = getPageCount(), { maxPages = minPa
   return episodes
 }
 
-// --- Estado de pistas por episodio ---
+
+// --- Chequeo por serie (2026-12-06, modelo Cruncharr) ---
+// El browse global devuelve una fila por cada doblaje y entierra episodios
+// fuera de las páginas que se leen (caso Dragon Ball Super: Beerus ep 9,
+// 2026-12-06: el bot de Telegram lo vio a las 11:01 y Rikka ~1 h después;
+// sonda en vivo 2026-12-06 12:33: el ep 9 YA estaba en la página 1 del
+// browse es-419, o sea que `newly_added` no lo surfaca a la hora del
+// estreno — el orden no es la hora de emisión). Los proyectos activos
+// (Cruncharr, anime-airing-notify, Watchroll, plugin de Kodi de smirgol)
+// no sondean el listado global: siguen una lista de series y leen los
+// episodios de cada serie por separado. Aquí igual: la lista se siembra
+// sola desde el browse y en cada deep scan se revisa serie por serie con
+// /content/v2/cms/series/{id}/seasons y
+// /content/v2/cms/seasons/{id}/episodes (endpoints confirmados en vivo
+// 2026-12-06 con token anónimo: la lista de una temporada trae TODOS sus
+// episodios en una sola llamada, una fila por episodio canónico con sus
+// doblajes en `versions[]`; los params n/start se ignoran, no pagina).
+// El browse sigue siendo la fuente de descubrimiento; el chequeo por serie
+// es la red de seguridad. Si el chequeo por serie falla, la revisión sigue
+// solo con el browse.
+// Referencias: Spirrwell/crunchyroll-release-calendar (descubrimiento
+// profundo por browse) y Adriano-w/anime-release-calendar (cross-check
+// AniList + claves compactas de título), ambas de oct 2026.
+const SERIES_PATH = join(TMP_DIR, 'crunchyroll-series.json')
+const MAX_SERIES = 500
+const SERIES_POLL_MAX = 20
+const SERIES_SEASONS_TTL_MS = 60 * 60_000
+const SERIES_POLL_CONCURRENCY = 5
+const SERIES_PAGE_SIZE = 100
+const SERIES_PAGE_MAX = 10
+// Adopción silenciosa: al seguir una serie nueva, sus episodios viejos se
+// marcan vistos sin avisar (sin spam de historial); solo los estrenados en
+// las últimas 72 h se avisan como estrenos perdidos por el browse.
+const SERIES_ADOPT_RECENT_MS = 72 * 60 * 60_000
+// "Catalog add" (Spirrwell, CATALOG_GAP_DAYS = 180): el episodio salió en
+// Crunchyroll más de 180 días después de su emisión original. Solo se usa
+// para el comentario de adopción: un estreno perdido se mide en horas, un
+// añadido de catálogo en meses.
+const SERIES_CATALOG_GAP_DAYS = 180
+const SERIES_CANONICAL_MAX = 1500
+// Descubrimiento profundo semanal (Spirrwell, loadSince): pagina el browse
+// hasta cubrir la semana (4–6 requests por semana actual, ~4 más por cada
+// semana atrás; tope 40 ≈ 10 semanas). Aquí: 7 días, tope 10 páginas.
+const DISCOVERY_INTERVAL_MS = 7 * 24 * 60 * 60_000
+const DISCOVERY_MAX_PAGES = 10
+const DISCOVERY_SINCE_DAYS = 7
+// Cross-check AniList (Adriano-w): la hora de AniList es el estreno japonés;
+// el desbloqueo en Crunchyroll va de 1 a ~150 min después (medido). Solo se
+// marca retraso cuando el episodio ya debería estar desbloqueado.
+const ANILIST_CHECK_INTERVAL_MS = 60 * 60_000
+const ANILIST_CR_DELAY_MS = 150 * 60_000
+const ANILIST_PAGE_SIZE = 50
+const ANILIST_MAX_PAGES = 8
+// Series que el bot ya conoce por reporte directo de CID (caso Beerus): se
+// siembran cuando el archivo de series se crea por primera vez. Quitar una
+// es borrar su entrada de crunchyroll-series.json.
+const SERIES_BOOTSTRAP = [
+  { seriesId: 'GT00389311', title: 'Dragon Ball Super: Beerus', source: 'beerus-case' },
+]
+// Series que AniList dice que van por delante de Crunchyroll (cross-check):
+// se revisan primero en el próximo deep scan. Solo orden, nunca avisos.
+const _seriesLag = new Set()
+
+function resolveSeriesFetch(fetchFn) {
+  return fetchFn || globalThis.__crSeriesFetchFn || crFetch
+}
+
+function cleanSeriesEntry(id, entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const canonical = {}
+  if (entry.canonical && typeof entry.canonical === 'object' && !Array.isArray(entry.canonical)) {
+    for (const [key, locales] of Object.entries(entry.canonical)) {
+      if (typeof key !== 'string' || !key) continue
+      const list = [...new Set((Array.isArray(locales) ? locales : []).map(String).filter(Boolean))]
+      if (list.length) canonical[key] = list
+    }
+  }
+  return {
+    title: String(entry.title || id),
+    seasonIds: [...new Set((Array.isArray(entry.seasonIds) ? entry.seasonIds : []).map(String).filter(Boolean))],
+    addedAt: Number(entry.addedAt) || 0,
+    seasonsRefreshedAt: Number(entry.seasonsRefreshedAt) || 0,
+    lastPolledAt: Number(entry.lastPolledAt) || 0,
+    lastError: typeof entry.lastError === 'string' ? entry.lastError : null,
+    latestSeason: Number(entry.latestSeason) > 0 ? Number(entry.latestSeason) : null,
+    maxEpisode: Number(entry.maxEpisode) > 0 ? Number(entry.maxEpisode) : 0,
+    canonical,
+  }
+}
+
+function loadSeriesWatchlist() {
+  try {
+    const raw = JSON.parse(readFileSync(SERIES_PATH, 'utf-8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { series: {}, lastDiscoveryAt: 0 }
+    const input = raw.series && typeof raw.series === 'object' && !Array.isArray(raw.series) ? raw.series : {}
+    const clean = {}
+    for (const [id, entry] of Object.entries(input)) {
+      const cleaned = cleanSeriesEntry(id, entry)
+      if (cleaned) clean[id] = cleaned
+    }
+    return { series: clean, lastDiscoveryAt: Number(raw.lastDiscoveryAt) || 0 }
+  } catch {
+    // Sin archivo: siembra las series que el bot ya conoce por reporte
+    // directo (caso Beerus) y guarda el archivo para que quede visible.
+    // Si el archivo existe pero está corrupto, no se toca (no se pierde
+    // la lista por un JSON roto).
+    if (!existsSync(SERIES_PATH)) {
+      const doc = { series: {}, lastDiscoveryAt: 0 }
+      for (const seed of SERIES_BOOTSTRAP) {
+        doc.series[seed.seriesId] = {
+          title: seed.title, seasonIds: [], addedAt: Date.now(),
+          seasonsRefreshedAt: 0, lastPolledAt: 0, lastError: null,
+          latestSeason: null, maxEpisode: 0, canonical: {},
+        }
+      }
+      try { saveSeriesWatchlist(doc) } catch {}
+      return doc
+    }
+    return { series: {}, lastDiscoveryAt: 0 }
+  }
+}
+function saveSeriesWatchlist(watchlist) {
+  try {
+    const entries = Object.entries(watchlist.series || {}).slice(-MAX_SERIES)
+    writeJsonAtomic(SERIES_PATH, {
+      series: Object.fromEntries(entries),
+      lastDiscoveryAt: Number(watchlist.lastDiscoveryAt) || 0,
+    })
+  } catch {}
+}
+
+// Clave canónica de un episodio (Cruncharr): {serie}|{temporada}|E{n}.
+// La API la trae como `identifier` (p. ej. "GT00389311|S00389312|E9"); si
+// falta, se construye con serie + nº de temporada + nº de episodio. El
+// `production_episode_id` viene vacío en esta API, no se usa. Un doblaje
+// es la misma clave canónica con otro audio: el estado por serie guarda
+// clave → locales de audio vistos, nunca GUIDs de doblaje.
+function canonicalEpisodeKey(ep) {
+  const raw = String(ep?.identifier || '').trim()
+  if (raw.includes('|')) return raw
+  const seriesId = String(ep?.seriesId || '').trim()
+  const seasonNumber = Number(ep?.seasonNumber)
+  const epNum = numericEpNum(ep?.epNum)
+  if (!seriesId || !Number.isFinite(seasonNumber) || seasonNumber <= 0 || epNum === null) return ''
+  return `${seriesId}|S${seasonNumber}|E${epNum}`
+}
+
+// Siembra la lista desde los episodios del browse: una serie entra cuando
+// aparece, con las temporadas que el browse haya mostrado. Pura (testeable).
+function seedSeriesWatchlist(watchlist, episodes) {
+  let changed = false
+  const series = watchlist.series || (watchlist.series = {})
+  for (const ep of episodes || []) {
+    const seriesId = String(ep?.seriesId || '').trim()
+    if (!seriesId) continue
+    let entry = series[seriesId]
+    if (!entry) {
+      entry = series[seriesId] = {
+        title: String(ep.series || seriesId), seasonIds: [], addedAt: Date.now(),
+        seasonsRefreshedAt: 0, lastPolledAt: 0, lastError: null,
+        latestSeason: null, maxEpisode: 0, canonical: {},
+      }
+      changed = true
+    }
+    const seasonId = String(ep?.seasonId || '').trim()
+    if (seasonId && !entry.seasonIds.includes(seasonId)) {
+      entry.seasonIds.push(seasonId)
+      changed = true
+    }
+  }
+  return changed
+}
+
+// Temporadas de una serie: GET /content/v2/cms/series/{id}/seasons
+// (aniyomi-addons/crunchyroll-ext: data: [{ id, title, ... }]; verificado
+// en vivo 2026-12-06). `fetchFn` es inyectable para los tests; si no se
+// pasa, vale el override global `__crSeriesFetchFn` o el crFetch real.
+async function fetchSeriesSeasons(seriesId, fetchFn = null) {
+  const doFetch = resolveSeriesFetch(fetchFn)
+  const res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  const data = Array.isArray(res?.data) ? res.data : []
+  return data.map(s => ({
+    id: String(s?.id || '').trim(),
+    title: String(s?.title || ''),
+    seasonNumber: s?.season_number ?? s?.seasonNumber ?? null,
+  })).filter(s => s.id)
+}
+
+// Episodios de una temporada: GET /content/v2/cms/seasons/{id}/episodes
+// (aniyomi: data: [{ id, title, episode_number, episode_air_date, ... }]).
+// Verificado en vivo 2026-12-06: la API devuelve la temporada COMPLETA en
+// una sola llamada (una fila por episodio canónico, doblajes en
+// `versions[]`) e IGNORA n/start, así que el bucle casi nunca gira; si el
+// total superara la primera página, pagina con n/start con tope de
+// SERIES_PAGE_MAX vueltas para no quedarse colgado si el API no pagina.
+async function fetchSeasonEpisodes(seasonId, fetchFn = null) {
+  const doFetch = resolveSeriesFetch(fetchFn)
+  const first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  const rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
+  const total = Number(first?.total) || rows.length
+  let start = rows.length
+  let pages = 1
+  while (start < total && pages < SERIES_PAGE_MAX) {
+    const page = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP', n: String(SERIES_PAGE_SIZE), start: String(start) })
+    const pageRows = Array.isArray(page?.data) ? page.data : (Array.isArray(page?.items) ? page.items : [])
+    if (!pageRows.length) break
+    rows.push(...pageRows)
+    start += pageRows.length
+    pages++
+  }
+  return rows
+}
+
+async function runPool(items, worker, concurrency) {
+  const results = []
+  let index = 0
+  const runners = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
+    while (index < items.length) {
+      const item = items[index++]
+      results.push(await worker(item))
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
+// Revisa las series seguidas: por cada serie, refresca sus temporadas si
+// toca (sin temporadas conocidas o >1 h) y lee los episodios de cada
+// temporada. Rotación: en cada deep scan se sondean como mucho
+// SERIES_POLL_MAX series, primero las que AniList marca con retraso y luego
+// las menos recientes, para repartir la carga entre ciclos (el browse sigue
+// siendo la vía rápida cada 10 s; el chequeo por serie es la red).
+// El token se refresca una vez antes del lote. Una serie que falla se
+// CONGELA: no avanza su estado (ni lastPolledAt, ni temporadas, ni
+// maxEpisode/canónico) y se reintenta en el próximo ciclo; un 429 corta el
+// lote (el reintento con Retry-After ya lo hace crFetch, 3 intentos, y el
+// backoff del cron pausa el siguiente ciclo). Nunca tira: los fallos se
+// cuentan y se registran por serie.
+async function fetchSeriesEpisodes(watchlist, { fetchFn = null } = {}) {
+  const doFetch = resolveSeriesFetch(fetchFn)
+  const series = watchlist.series || {}
+  const allIds = Object.keys(series)
+  // Token una vez antes del lote (con fetch real; con stub no hace falta).
+  if (doFetch === crFetch) {
+    try { await getToken() } catch {}
+  }
+  const ids = [...allIds]
+    .sort((a, b) => {
+      const lagA = _seriesLag.has(a) ? 0 : 1
+      const lagB = _seriesLag.has(b) ? 0 : 1
+      if (lagA !== lagB) return lagA - lagB
+      return (series[a].lastPolledAt || 0) - (series[b].lastPolledAt || 0)
+    })
+    .slice(0, SERIES_POLL_MAX)
+  const episodes = []
+  let polledSeasons = 0
+  let errors = 0
+  let rateLimited = false
+  let watchlistChanged = false
+  const now = Date.now()
+
+  // 1) Refresca temporadas de las series que lo necesitan (en paralelo).
+  const staleIds = ids.filter(id => {
+    const e = series[id]
+    return !(e.seasonIds || []).length || (now - (e.seasonsRefreshedAt || 0) >= SERIES_SEASONS_TTL_MS)
+  })
+  const seasonOk = new Set()
+  const seasonFailed = new Set()
+  await runPool(staleIds, async (seriesId) => {
+    try {
+      const seasons = await fetchSeriesSeasons(seriesId, doFetch)
+      const fresh = seasons.map(s => s.id).filter(Boolean)
+      if (fresh.length) {
+        const entry = series[seriesId]
+        entry.seasonIds = [...new Set([...(entry.seasonIds || []), ...fresh])]
+        entry.seasonsRefreshedAt = now
+        const latest = seasons
+          .map(s => Number(s.seasonNumber))
+          .filter(n => Number.isFinite(n) && n > 0)
+        if (latest.length) entry.latestSeason = Math.max(...latest)
+        watchlistChanged = true
+      }
+      seasonOk.add(seriesId)
+    } catch (err) {
+      console.warn(`[CR-Notify] Series: temporadas de ${seriesId} fallaron: ${err?.message || err}`)
+      errors++
+      seasonFailed.add(seriesId)
+      series[seriesId].lastError = String(err?.message || err).slice(0, 120)
+      watchlistChanged = true
+      if (err?.status === 429 || /HTTP 429/.test(err?.message || '')) rateLimited = true
+    }
+  }, SERIES_POLL_CONCURRENCY)
+  if (rateLimited) {
+    console.warn('[CR-Notify] Series: 429 refrescando temporadas; se corta el lote y se reintenta en el próximo deep scan.')
+    return { episodes: [], polledSeries: 0, polledSeasons: 0, errors, watchlistChanged, rateLimited: true }
+  }
+
+  // 2) Episodios de cada temporada conocida (en paralelo).
+  const jobs = []
+  for (const seriesId of ids) {
+    if (seasonFailed.has(seriesId)) continue
+    for (const seasonId of (series[seriesId].seasonIds || [])) jobs.push({ seriesId, seasonId })
+  }
+  const perSeriesOk = new Map()
+  const perSeriesFailed = new Set()
+  const found = await runPool(jobs, async ({ seriesId, seasonId }) => {
+    try {
+      const rows = await fetchSeasonEpisodes(seasonId, doFetch)
+      polledSeasons++
+      if (!perSeriesOk.has(seriesId)) perSeriesOk.set(seriesId, [])
+      perSeriesOk.get(seriesId).push(...rows)
+      return rows.map(row => {
+        const ep = normalizeEpisode(row)
+        if (!ep.seriesId) ep.seriesId = seriesId
+        if (!ep.seasonId) ep.seasonId = seasonId
+        if (!ep.series || ep.series === 'Anime Desconocido') ep.series = series[seriesId]?.title || ep.series
+        return ep
+      })
+    } catch (err) {
+      console.warn(`[CR-Notify] Series: episodios de ${seasonId} (${seriesId}) fallaron: ${err?.message || err}`)
+      errors++
+      perSeriesFailed.add(seriesId)
+      series[seriesId].lastError = String(err?.message || err).slice(0, 120)
+      watchlistChanged = true
+      if (err?.status === 429 || /HTTP 429/.test(err?.message || '')) rateLimited = true
+      return []
+    }
+  }, SERIES_POLL_CONCURRENCY)
+  for (const list of found) episodes.push(...list)
+  if (rateLimited) {
+    console.warn('[CR-Notify] Series: 429 leyendo episodios; los resultados parciales de este lote se descartan y se reintenta en el próximo deep scan.')
+    return { episodes: [], polledSeries: 0, polledSeasons: 0, errors, watchlistChanged, rateLimited: true }
+  }
+
+  // 3) Solo las series sin fallos avanzan: estado canónico (clave → locales
+  // vistos), último episodio de la temporada más reciente y lastPolledAt.
+  for (const seriesId of ids) {
+    if (seasonFailed.has(seriesId) || perSeriesFailed.has(seriesId)) continue
+    const entry = series[seriesId]
+    const rows = perSeriesOk.get(seriesId) || []
+    const canonical = {}
+    let maxEp = 0
+    for (const row of rows) {
+      const ep = normalizeEpisode(row)
+      const key = canonicalEpisodeKey(ep)
+      if (!key) continue
+      const locales = [...new Set([
+        ...(ep.audioLocale ? [ep.audioLocale] : []),
+        ...((Array.isArray(ep.versions) ? ep.versions : []).map(v => v?.audioLocale).filter(Boolean)),
+      ].filter(locale => !IGNORED_LOCALES.has(locale)))]
+      if (locales.length) {
+        // Varias filas pueden ser el mismo episodio canónico en distintos
+        // audios (filas por doblaje): los locales se acumulan, no se pisan.
+        const prev = canonical[key] || []
+        canonical[key] = [...new Set([...prev, ...locales])].sort()
+      }
+      if (entry.latestSeason && Number(ep.seasonNumber) === Number(entry.latestSeason)) {
+        const n = numericEpNum(ep.epNum)
+        if (n !== null && n > maxEp) maxEp = n
+      }
+    }
+    const keys = Object.keys(canonical)
+      .sort((a, b) => {
+        const na = Number((a.match(/E(\d+)$/) || [])[1] || 0)
+        const nb = Number((b.match(/E(\d+)$/) || [])[1] || 0)
+        return na - nb
+      })
+      .slice(-SERIES_CANONICAL_MAX)
+    entry.canonical = Object.fromEntries(keys.map(k => [k, canonical[k]]))
+    if (maxEp > 0) entry.maxEpisode = maxEp
+    entry.lastPolledAt = now
+    entry.lastError = null
+    watchlistChanged = true
+  }
+
+  const valid = episodes.filter(ep => ep?.id && ep?.series && ALLOWED_LOCALES.has(ep.audioLocale))
+  return { episodes: valid, polledSeries: ids.length, polledSeasons, errors, watchlistChanged, rateLimited: false }
+}
+
+// Adopción silenciosa (anime-airing-notify): al seguir una serie, sus
+// episodios YA emitidos hace más de SERIES_ADOPT_RECENT_MS se marcan vistos
+// sin avisar (es historial, no estreno). Los estrenados dentro de la
+// ventana reciente quedan fuera para que el pipeline los avise como
+// estrenos que el browse perdió. Los IDs adoptados van AL PRINCIPIO de
+// `seen` (son viejos) para que el tope MAX_SEEN conserve los recientes.
+// Mutación in situ de `seen`/`tracks`; devuelve los IDs adoptados.
+function adoptSeriesEpisodes(episodes, seen, tracks, now = Date.now(), recentTopIds = new Set()) {
+  const adopted = []
+  const seenSet = new Set(seen)
+  const chronological = [...(episodes || [])]
+    .filter(ep => ep?.id && !seenSet.has(ep.id))
+    .sort((a, b) => (a.airTime || 0) - (b.airTime || 0))
+  for (const ep of chronological) {
+    const airTime = Number(ep.airTime) || 0
+    // Sin fecha o con más de 72 h: historial → se adopta. Reciente (o
+    // futuro por desfase de reloj): queda para avisar.
+    if (airTime > 0 && airTime > now - SERIES_ADOPT_RECENT_MS) continue
+    adopted.push(ep.id)
+    seenSet.add(ep.id)
+    for (const ver of ep.versions || []) {
+      if (ver?.guid && ver.audioLocale && ALLOWED_LOCALES.has(ver.audioLocale)) {
+        // Un doblaje que YA es fila propia reciente en el browse (p. ej. el
+        // latino de un episodio viejo que acaba de salir) NO se adopta: es
+        // estreno y lo tiene que avisar detectNotifications. Sin esta
+        // excepción, la adopción marcaría visto el doblaje antes de que el
+        // browse lo avisara (caso Beerus ep 5 ES419, 2026-12-10).
+        if (recentTopIds.has(ver.guid)) continue
+        adopted.push(ver.guid)
+        seenSet.add(ver.guid)
+      }
+    }
+    rememberEpisodeTracks(tracks, ep)
+  }
+  if (adopted.length) seen.unshift(...adopted)
+  return { adopted, adoptedCount: adopted.length }
+}
+
+// Descubrimiento profundo semanal (Spirrwell/crunchyroll-release-calendar,
+// loadSince): pagina el browse es-419 (100 por página) hasta que la fila
+// más vieja de la página sea anterior a hace DISCOVERY_SINCE_DAYS días o la
+// página venga corta, con tope DISCOVERY_MAX_PAGES. Solo cosecha IDs de
+// serie para la lista (nunca avisa episodios); corre como mucho una vez por
+// semana. Nunca tira: si falla, se registra y se reintenta la semana que viene.
+async function discoverSeriesFromBrowse(watchlist, { fetchFn = null } = {}) {
+  const doFetch = resolveSeriesFetch(fetchFn)
+  const now = Date.now()
+  if (now - (Number(watchlist.lastDiscoveryAt) || 0) < DISCOVERY_INTERVAL_MS) {
+    return { added: 0, pages: 0, complete: true, skipped: true }
+  }
+  const since = now - DISCOVERY_SINCE_DAYS * 24 * 60 * 60_000
+  const seenIds = new Set()
+  let added = 0
+  let pages = 0
+  let complete = false
+  try {
+    for (let i = 0; i < DISCOVERY_MAX_PAGES; i++) {
+      pages = i + 1
+      const res = await doFetch('/content/v2/discover/browse', {
+        count: '100', start: String(i * 100), sort_by: 'newly_added', type: 'episode', locale: 'es-419',
+      })
+      const rows = Array.isArray(res?.data) ? res.data : (Array.isArray(res?.items) ? res.items : [])
+      for (const row of rows) {
+        const id = String(row?.id || '')
+        if (!id || seenIds.has(id)) continue
+        seenIds.add(id)
+        const seriesId = String(row?.series_id || row?.episode_metadata?.series_id || '').trim()
+        if (!seriesId) continue
+        const entry = watchlist.series[seriesId]
+        if (!entry) {
+          const title = String(row?.series_title || row?.episode_metadata?.series_title || seriesId)
+          watchlist.series[seriesId] = {
+            title, seasonIds: [], addedAt: now,
+            seasonsRefreshedAt: 0, lastPolledAt: 0, lastError: null,
+            latestSeason: null, maxEpisode: 0, canonical: {},
+          }
+          added++
+        }
+      }
+      if (rows.length < 100) { complete = true; break }
+      const oldest = rows.reduce((min, row) => {
+        const t = new Date(row?.premium_available_date || row?.availability_starts || 0).getTime()
+        return Number.isFinite(t) && t > 0 ? Math.min(min, t) : min
+      }, Infinity)
+      if (Number.isFinite(oldest) && oldest < since) { complete = true; break }
+    }
+    watchlist.lastDiscoveryAt = now
+    if (added) console.log(`[CR-Notify] Series: descubrimiento profundo añadió ${added} serie(s) nueva(s) en ${pages} página(s).`)
+    return { added, pages, complete }
+  } catch (err) {
+    console.warn(`[CR-Notify] Series: descubrimiento profundo falló: ${err?.message || err}`)
+    watchlist.lastDiscoveryAt = now
+    return { added: 0, pages, complete: false, error: err?.message || String(err) }
+  }
+}
+
+// Saca el ID interno de serie de Crunchyroll de un enlace externo de
+// AniList (Adriano-w/anime-release-calendar, parseCrunchyrollUrl): el
+// formato actual es /series/GT.../slug; el legado es solo el slug.
+function parseCrunchyrollSeriesUrl(url) {
+  // El prefijo de locale puede ser corto (`/es/series/...`) o con región
+  // (`/pt-br/series/...`); la regex de Adriano-w solo cubría el segundo.
+  const withId = /crunchyroll\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?series\/([A-Z0-9]+)\/([^/?#]+)/i.exec(url || '')
+  if (withId) return { seriesId: withId[1], slug: withId[2] }
+  const legacy = /crunchyroll\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?([a-z0-9][a-z0-9-]{2,})$/i.exec(url || '')
+  if (legacy) return { seriesId: '', slug: legacy[1] }
+  return { seriesId: '', slug: '' }
+}
+
+// Horario de estrenos de la semana desde AniList (Adriano-w,
+// airingSchedules con ventana domingo 00:00 → domingo siguiente, perPage
+// 50, máx 8 páginas). Solo interesan los títulos con enlace a Crunchyroll:
+// de ese enlace sale el ID interno de serie, sin emparejar títulos.
+// Devuelve Map seriesId → { episode, airingAt, title, slug }.
+async function fetchAnilistWeekSchedule(fetchFn = null) {
+  const doFetch = fetchFn || global.fetch
+  const reference = new Date()
+  const start = new Date(reference)
+  start.setHours(0, 0, 0, 0)
+  start.setDate(start.getDate() - start.getDay())
+  const end = new Date(start)
+  end.setDate(end.getDate() + 7)
+  const query = `query ($start: Int, $end: Int, $page: Int) {
+  Page(page: $page, perPage: ${ANILIST_PAGE_SIZE}) {
+    pageInfo { hasNextPage }
+    airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+      episode airingAt
+      media { title { romaji english } externalLinks { site url } }
+    }
+  }
+}`
+  const out = new Map()
+  for (let page = 1; page <= ANILIST_MAX_PAGES; page++) {
+    const res = await doFetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': CR_WEB_UA },
+      body: JSON.stringify({ query, variables: { start: Math.floor(start.getTime() / 1000), end: Math.floor(end.getTime() / 1000), page } }),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) throw new Error(`AniList HTTP ${res.status}`)
+    const json = await res.json()
+    const items = Array.isArray(json?.data?.Page?.airingSchedules) ? json.data.Page.airingSchedules : []
+    for (const item of items) {
+      const media = item?.media
+      if (!media || !Number.isFinite(item?.airingAt)) continue
+      const links = Array.isArray(media.externalLinks) ? media.externalLinks : []
+      const url = links.find(l => l && typeof l.url === 'string' && /crunchyroll/i.test(l.site || ''))?.url || ''
+      if (!url) continue
+      const { seriesId, slug } = parseCrunchyrollSeriesUrl(url)
+      if (!seriesId) continue
+      const title = String(media.title?.english || media.title?.romaji || '')
+      if (!title) continue
+      const episode = Number(item.episode)
+      if (!Number.isFinite(episode) || episode <= 0) continue
+      out.set(seriesId, { episode, airingAt: item.airingAt * 1000, title, slug })
+    }
+    if (!json?.data?.Page?.pageInfo?.hasNextPage) break
+  }
+  return out
+}
+
+// Líneas de diagnóstico por serie para crdiag (puro, testeable): último
+// refresco por serie (las que fallaron primero), descubrimiento y retrasos
+// de AniList. Sin llamadas de red.
+function formatSeriesDiagLines(wl) {
+  const lines = []
+  const entries = Object.entries(wl.series || {})
+  const fmtTime = (ts) => ts ? new Date(ts).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'
+  const sorted = [...entries].sort((a, b) => {
+    const errA = a[1].lastError ? 0 : 1
+    const errB = b[1].lastError ? 0 : 1
+    if (errA !== errB) return errA - errB
+    return (a[1].lastPolledAt || 0) - (b[1].lastPolledAt || 0)
+  })
+  for (const [id, e] of sorted.slice(0, 10)) {
+    const ep = e.maxEpisode ? ` Ep ${e.maxEpisode}` : ''
+    const err = e.lastError ? ` ❌ ${e.lastError}` : ''
+    lines.push(`  • \`${id}\` (${e.title || id})${ep} · último: ${fmtTime(e.lastPolledAt)}${err}`)
+  }
+  if (entries.length > 10) lines.push(`  …y ${entries.length - 10} más.`)
+  const lastDisc = Number(wl.lastDiscoveryAt) || 0
+  lines.push(`  Descubrimiento profundo: ${lastDisc ? new Date(lastDisc).toLocaleDateString('es-MX') : 'pendiente'}`)
+  if (_seriesLag.size) lines.push(`  ⚠️ AniList marca ${_seriesLag.size} serie(s) con retraso: ${[..._seriesLag].slice(0, 5).join(', ')}${_seriesLag.size > 5 ? '…' : ''}`)
+  return lines
+}
+
+// Cross-check con AniList (Adriano-w): si AniList dice que una serie
+// seguida ya estrenó el episodio N (con el margen de 150 min de desbloqueo
+// en Crunchyroll) y la lista por serie solo llega hasta M < N, esa serie
+// queda marcada con retraso y se revisa primero en el próximo deep scan.
+// Mejor esfuerzo y nunca bloquea: no crea avisos por sí solo, no toca el
+// estado de vistos y cualquier fallo se salta en silencio. Como mucho una
+// vez por hora.
+async function runAnilistCrossCheck(watchlist, { force = false } = {}) {
+  const now = Date.now()
+  if (!force && now - (_stats.lastAnilistCheckAt || 0) < ANILIST_CHECK_INTERVAL_MS) {
+    return { checked: 0, lagged: [..._seriesLag] }
+  }
+  _stats.lastAnilistCheckAt = now
+  try {
+    const schedule = await fetchAnilistWeekSchedule()
+    let checked = 0
+    for (const [seriesId, info] of schedule) {
+      const entry = watchlist.series?.[seriesId]
+      if (!entry) continue
+      checked++
+      // Solo cuenta si el episodio ya debería estar desbloqueado en CR.
+      if (info.airingAt + ANILIST_CR_DELAY_MS > now) continue
+      const known = Number(entry.maxEpisode) || 0
+      if (info.episode > known) {
+        if (!_seriesLag.has(seriesId)) {
+          console.warn(`[CR-Notify] AniList: ${entry.title || seriesId} va por Ep ${info.episode} y Crunchyroll muestra hasta Ep ${known}; se revisa primero.`)
+        }
+        _seriesLag.add(seriesId)
+      } else {
+        _seriesLag.delete(seriesId)
+      }
+    }
+    _stats.lastAnilistLagged = _seriesLag.size
+    return { checked, lagged: [..._seriesLag] }
+  } catch (err) {
+    console.warn(`[CR-Notify] AniList: cross-check omitido: ${err?.message || err}`)
+    return { checked: 0, lagged: [..._seriesLag] }
+  }
+}
+
+// Estado de pistas por episodio: audios, subtítulos y GUIDs de versión ya
+// conocidos. Sirve para avisar cuando un doblaje o subtítulo llega días
+// después del estreno (p. ej. el latino de un episodio ya visto).
 function loadTrackState() {
   try {
     const state = JSON.parse(readFileSync(TRACKS_PATH, 'utf-8'))
@@ -1658,6 +2296,53 @@ async function fetchNewEpisodes(deep = false) {
 
   if (!valid.length) return []
 
+  // Chequeo por serie: siembra la lista desde el browse y, en deep scan,
+  // revisa cada serie seguida por separado (la red contra episodios que el
+  // browse entierra entre doblajes). Si falla, la revisión sigue con el browse.
+  let seriesEpisodes = []
+  try {
+    const watchlist = loadSeriesWatchlist()
+    if (seedSeriesWatchlist(watchlist, valid)) saveSeriesWatchlist(watchlist)
+    if (deep) {
+      // Descubrimiento profundo semanal (Spirrwell) y cross-check AniList
+      // (Adriano-w): mejor esfuerzo, nunca tiran ni bloquean la revisión.
+      const discovery = await discoverSeriesFromBrowse(watchlist)
+      if (discovery.added || discovery.pages) saveSeriesWatchlist(watchlist)
+      _stats.lastDiscoveryAt = Number(watchlist.lastDiscoveryAt) || 0
+      _stats.lastDiscoveryAdded = discovery.added || 0
+      await runAnilistCrossCheck(watchlist)
+      _stats.lastAnilistLagged = _seriesLag.size
+      const seriesRes = await fetchSeriesEpisodes(watchlist)
+      if (seriesRes.watchlistChanged) saveSeriesWatchlist(watchlist)
+      _stats.lastSeriesPollAt = Date.now()
+      _stats.lastSeriesPolled = seriesRes.polledSeries
+      _stats.lastSeriesSeasons = seriesRes.polledSeasons
+      _stats.lastSeriesErrors = seriesRes.errors
+      // Fusión con el browse: mismo episodio por ID o por clave canónica +
+      // audio (un doblaje es la misma clave con otro idioma, no duplicar).
+      const known = new Set(valid.map(ep => ep.id))
+      const knownCanon = new Set(valid.map(ep => {
+        const key = canonicalEpisodeKey(ep)
+        return key ? `${key}|${ep.audioLocale}` : ''
+      }).filter(Boolean))
+      let added = 0
+      for (const ep of seriesRes.episodes) {
+        const key = canonicalEpisodeKey(ep)
+        const canonKey = key ? `${key}|${ep.audioLocale}` : ''
+        if (known.has(ep.id) || (canonKey && knownCanon.has(canonKey))) continue
+        valid.push(ep)
+        seriesEpisodes.push(ep)
+        known.add(ep.id)
+        if (canonKey) knownCanon.add(canonKey)
+        added++
+      }
+      _stats.lastSeriesNew = added
+      if (added) console.log(`[CR-Notify] Series: ${added} episodio(s) solo por chequeo por serie (de ${seriesRes.polledSeries} series, ${seriesRes.polledSeasons} temporadas).`)
+    }
+  } catch (err) {
+    console.warn(`[CR-Notify] Series: chequeo por serie omitido: ${err?.message || err}`)
+  }
+
   const tracks = loadTrackState()
 
   if (seen.length === 0) {
@@ -1675,6 +2360,26 @@ async function fetchNewEpisodes(deep = false) {
     saveTrackState(baseline)
     console.log(`[CR-Notify] Caché inicial sembrado con ${valid.length} episodios (${seedIds.length} IDs).`)
     return []
+  }
+
+  // Adopción silenciosa de los episodios viejos que trae el chequeo por
+  // serie (una serie recién seguida no debe avisar su historial; los
+  // recientes quedan para detectNotifications). Solo episodios de serie,
+  // nunca del browse: lo del browse es estreno y se avisa siempre.
+  // Los doblajes que ya son fila propia reciente en el browse no se adoptan
+  // (ver adoptSeriesEpisodes): son estrenos y los avisa detectNotifications.
+  if (seriesEpisodes.length) {
+    const recentTopIds = new Set(
+      valid
+        .filter(ep => ep?.id && Number(ep.airTime) > Date.now() - SERIES_ADOPT_RECENT_MS)
+        .map(ep => ep.id)
+    )
+    const adoption = adoptSeriesEpisodes(seriesEpisodes, seen, tracks, Date.now(), recentTopIds)
+    if (adoption.adoptedCount) {
+      saveSeen(seen)
+      saveTrackState(tracks)
+      console.log(`[CR-Notify] Series: ${adoption.adoptedCount} ID(s) de historial adoptados en silencio.`)
+    }
   }
 
   const { notifications, trackUpdates, versionUpdates, trackStateChanged } = detectNotifications(valid, seen, tracks)
@@ -2166,6 +2871,10 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
     }, { quoted: m })
   }
 
+  // Sin comando nuevo para la lista de series: se siembra sola desde el
+  // browse y el descubrimiento semanal (más Beerus pre-sembrado). Si CID
+  // quiere añadir/quitar series a mano, se añade un comando entonces.
+
   if (command === 'crstatus') {
     const cfg = loadCfg()
     const mins = formatIntervalMs(getCronIntervalMs())
@@ -2180,6 +2889,11 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       : '—'
     const lastDeep = _stats.lastDeepScanAt
       ? new Date(_stats.lastDeepScanAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })
+      : '—'
+    const seriesWatchlist = loadSeriesWatchlist()
+    const seriesCount = Object.keys(seriesWatchlist.series || {}).length
+    const lastSeries = _stats.lastSeriesPollAt
+      ? new Date(_stats.lastSeriesPollAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' })
       : '—'
     const lastErrorLine = _stats.lastError
       ? `⚠️ Último error: *${_stats.lastError}* (${_stats.lastErrorAt ? new Date(_stats.lastErrorAt).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' }) : '—'})\n`
@@ -2206,6 +2920,7 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
             `🕒 Última revisión OK: *${lastOk}*\n` +
             `🔍 Último deep scan: *${lastDeep}*\n` +
             rateLimitLine +
+            `📺 Series seguidas: *${seriesCount}* (último chequeo por serie: *${lastSeries}*)\n` +
             lastErrorLine +
             `💾 IDs caché: *${seen.length}*\n` +
             `🈯 Episodios con pistas: *${trackCount}/${MAX_TRACKS}*\n` +
@@ -2344,6 +3059,21 @@ let handler = async (m, { conn, command, args, isOwner, isAdmin }) => {
       } catch (browseErr) {
         lines.push(`❌ API Browse: *FALLÓ* → ${browseErr.message}`)
       }
+      try {
+        const wl = loadSeriesWatchlist()
+        const entries = Object.entries(wl.series || {})
+        const count = entries.length
+        if (!count) {
+          lines.push(`📺 Chequeo por serie: *sin series seguidas todavía* (se siembran solas desde el browse)`)
+        } else {
+          const firstId = entries[0][0]
+          const seasons = await fetchSeriesSeasons(firstId)
+          lines.push(`📺 Chequeo por serie: *OK* (${count} series; ${firstId}: ${seasons.length} temporada(s))`)
+          lines.push(...formatSeriesDiagLines(wl))
+        }
+      } catch (seriesErr) {
+        lines.push(`❌ Chequeo por serie: *FALLÓ* → ${seriesErr.message}`)
+      }
     } catch (e) {
       lines.push(`❌ Error general: ${e.message}`)
     }
@@ -2414,4 +3144,4 @@ if (!IS_TEST_CONTEXT) {
 }
 
 export default handler
-export { getCronIntervalMs, getLatestEpisodes, getSeriesTitle, seasonOfTitle }
+export { getCronIntervalMs, getLatestEpisodes, getSeriesTitle, seasonOfTitle, detectNotifications, seedSeriesWatchlist, fetchSeriesSeasons, fetchSeasonEpisodes, fetchSeriesEpisodes, loadSeriesWatchlist, saveSeriesWatchlist, canonicalEpisodeKey, adoptSeriesEpisodes, discoverSeriesFromBrowse, fetchAnilistWeekSchedule, parseCrunchyrollSeriesUrl, runAnilistCrossCheck, compactTitleKey, stripSeasonTail, titleSimilarity, formatSeriesDiagLines }
