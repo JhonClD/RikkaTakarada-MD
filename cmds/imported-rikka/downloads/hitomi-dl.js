@@ -868,26 +868,18 @@ async function runGalleryDownload(m, conn, id, react) {
       outMime = 'application/zip'
     }
 
-    const caption =
+    // Sin caption aparte: todo el proceso se edita en el mensaje de arriba.
+    const finalText =
       `📖 *${title}*\n` +
-      `✍️ ${artists}\n` +
+      (artists && artists !== 'N/A' ? `✍️ ${artists}\n` : '') +
       `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}\n` +
       `🔗 ${BASE}/galleries/${id}.html` +
       (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar.` : '') +
       (pdfFailed ? '\n⚠️ No se pudo armar el PDF, va en ZIP.' : '')
-
-    const coverPath = okEntries[0]?.path
-    if (coverPath) {
-      try {
-        const coverBuf = await fsp.readFile(coverPath)
-        await conn.sendMessage(m.chat, { image: coverBuf, caption }, { quoted: m })
-      } catch (err) {
-        if (signal.aborted) throw createAbortError()
-        console.warn(`[HITOMI] No se pudo enviar portada de ${id}: ${err.message}`)
-        await conn.sendMessage(m.chat, { text: caption }, { quoted: m })
-      }
+    if (statusKey) {
+      await conn.sendMessage(m.chat, { text: finalText, edit: statusKey }).catch(() => {})
     } else {
-      await conn.sendMessage(m.chat, { text: caption }, { quoted: m })
+      await conn.sendMessage(m.chat, { text: finalText }, { quoted: m })
     }
 
     await react('📤')
