@@ -1974,7 +1974,7 @@ async function getAniListCover(titulo, slug = '', epNum = 0) {
 
 // ─── Envío de episodios y cola ────────────────────────────────────────────────
 
-async function enviarEpisodio(chatId, ep, conn) {
+async function enviarEpisodio(chatId, ep) {
   const { titulo, epNum, epUrl, imgUrl, slug = '' } = ep
   const fileName = buildFileName(titulo, epNum, slug)
   await fsp.mkdir(TEMP_VIDEOS_DIR, { recursive: true })
@@ -2011,7 +2011,7 @@ async function enviarEpisodio(chatId, ep, conn) {
     }
 
     const ahora = formatClock()
-    const caption = `*✨Nuevo Episodio ✨*\n━━━━━━━━━━━━━━━━━━━━━\n> 🇯🇵 ${titulo}\n> 🆕 Capítulo: *${epNum}*\n> 🕐 Publicado: *${ahora}*\n> 🌐 Ver online: ${epUrl}\n> 📡 Fuente: *${SOURCE_LABEL}*\n━━━━━━━━━━━━━━━━━━━━━\n✅ _INICIANDO DESCARGA..._`
+    const caption = `*${titulo}*\nEpisodio ${zeroPad(epNum)} · ${ahora}\n${epUrl}`
     if (coverBuffer) await enviarConReintento(chatId, { image: coverBuffer, caption })
     else await enviarConReintento(chatId, { text: caption })
 
@@ -2048,7 +2048,7 @@ async function enviarEpisodio(chatId, ep, conn) {
       fileName,
       mimetype: 'video/mp4',
       jpegThumbnail,
-      caption: `✅ *${titulo}*\n📌 Episodio ${zeroPad(epNum)}\n📦 ${sizeMB} MB · ${SOURCE_LABEL}`,
+      caption: `*${titulo}*\nEpisodio ${zeroPad(epNum)} · ${sizeMB} MB`,
     })
     global.jkLastSent = { titulo, epNum, at: Date.now(), sizeMB }
     console.log(`[jk-notify] 🚀 Enviado como documento: ${fileName} (${sizeMB} MB)`)
@@ -2080,7 +2080,7 @@ async function procesarCola() {
           continue
         }
         try {
-          await enviarEpisodio(chatId, ep, conn)
+          await enviarEpisodio(chatId, ep)
           finished = true
           removeQueueItem(item)
           global.jkLastError = null
@@ -2123,7 +2123,7 @@ async function procesarCola() {
   }
 }
 
-async function checkNuevosEpisodios(chatId, conn, { throwOnError = false } = {}) {
+async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
   if (global.jkCheckingChats.has(chatId)) return { skipped: true, queued: 0 }
   global.jkCheckingChats.add(chatId)
   try {
@@ -2176,7 +2176,7 @@ function iniciarNotificador(chatId, conn, intervalMin = CHECK_INTERVAL_DEFAULT) 
   if (global.jkActiveChats.has(chatId)) clearInterval(global.jkActiveChats.get(chatId).timer)
   const timer = setInterval(() => {
     const c = global.jkConn
-    if (c) checkNuevosEpisodios(chatId, c).catch(() => {})
+    if (c) checkNuevosEpisodios(chatId).catch(() => {})
   }, intervalMin * 60 * 1000)
   timer.unref?.()
   global.jkActiveChats.set(chatId, { timer, intervalMin, startedAt: Date.now() })
@@ -2327,7 +2327,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (command === 'jkcheck') {
     await m.reply('🔍 Chequeando JKAnime...')
     try {
-      const result = await checkNuevosEpisodios(m.chat, conn, { throwOnError: true })
+      const result = await checkNuevosEpisodios(m.chat, { throwOnError: true })
       if (result.skipped) return m.reply('⏳ Ya hay un chequeo en curso para este chat.')
       if (!result.queued) return m.reply('✅ Sin episodios nuevos.')
     } catch (err) {
