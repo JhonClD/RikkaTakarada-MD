@@ -984,7 +984,7 @@ async function runGalleryDownload(m, conn, id, react) {
       await react('❌')
       return conn.sendMessage(m.chat, { text: `❌ La galería *${id}* no trae imágenes descargables.` }, { quoted: m })
     }
-    const { title, artists } = galleryDisplayName(info)
+    const { title } = galleryDisplayName(info)
     let currentGg = await getGg(signal)
     const urls = files.map((f) => buildImageUrl(f.hash, currentGg))
     // Si el `b` de gg.js rota a mitad de la descarga, las URLs salen 404:
@@ -1010,27 +1010,8 @@ async function runGalleryDownload(m, conn, id, react) {
     tmpDir = workDir
     await fsp.mkdir(workDir, { recursive: true })
 
-    const statusSent = await conn.sendMessage(m.chat, {
-      text: `⏳ *${title}*\n📄 ${files.length} páginas · Descargando 0/${files.length}...`,
-    }, { quoted: m })
-    const statusKey = statusSent?.key
-    let done = 0
-    let failed = 0
-    const failedPages = []
-    let lastEdit = 0
-
-    const editStatus = async (force = false) => {
-      const now = Date.now()
-      if (!force && now - lastEdit < 5000) return
-      lastEdit = now
-      if (!statusKey) return
-      try {
-        await conn.sendMessage(m.chat, {
-          text: `⏳ *${title}*\n📄 ${files.length} páginas · Descargando ${done}/${files.length}${failed ? ` · ❌ ${failed}` : ''}...`,
-          edit: statusKey,
-        })
-      } catch { }
-    }
+    // Sin mensaje de estado con texto: el progreso va solo con reacciones
+    // en el comando (⏳ descargando, 📄 convirtiendo, 📤 enviando, ✅ listo).
 
     const entries = new Array(files.length).fill(null)
     let next = 0
@@ -1050,18 +1031,13 @@ async function runGalleryDownload(m, conn, id, react) {
           await fsp.rename(dest, finalPath)
           const crc = await crc32OfFile(finalPath)
           entries[i] = { name: `${baseName}.${ext}`, path: finalPath, size, crc }
-          done++
         } catch (err) {
           if (signal.aborted) throw createAbortError()
           console.warn(`[HITOMI] pág. ${i + 1} de ${id} falló: ${err.message}`)
-          failed++
-          failedPages.push(i + 1)
         }
-        await editStatus()
       }
     })
     await Promise.all(workers)
-    await editStatus(true)
 
     const okEntries = entries.filter(Boolean)
     if (!okEntries.length) {
@@ -1088,12 +1064,8 @@ async function runGalleryDownload(m, conn, id, react) {
     let outName = null
     let outMime = null
     let outSize = 0
-    let pdfFailed = false
     const zipName = sanitizeFilename(`${title} [hitomi-${id}].zip`)
     try {
-      if (statusKey) {
-        await conn.sendMessage(m.chat, { text: `📄 *${title}*\nConvirtiendo a PDF (${okEntries.length} páginas)...`, edit: statusKey }).catch(() => {})
-      }
       const jpegs = new Array(okEntries.length).fill(null)
       let nextJpeg = 0
       const converters = Array.from({ length: Math.min(PDF_CONCURRENCY, okEntries.length) }, async () => {
@@ -1120,7 +1092,6 @@ async function runGalleryDownload(m, conn, id, react) {
     } catch (err) {
       if (signal.aborted) throw createAbortError()
       console.warn(`[HITOMI] PDF falló (${err.message}), armando ZIP de respaldo...`)
-      pdfFailed = true
       zipPath = path.join(os.tmpdir(), `hitomi_${Date.now()}_${randomBytes(3).toString('hex')}_${zipName}`)
       await buildZipStoreOnly(zipPath, okEntries)
       outSize = (await fsp.stat(zipPath)).size
@@ -1129,46 +1100,7 @@ async function runGalleryDownload(m, conn, id, react) {
       outMime = 'application/zip'
     }
 
-    // Sin caption aparte: todo el proceso se edita en el mensaje de arriba.
-    // La portada se muestra como link preview de la galería.
-    let previewThumb = null
-    const coverEntry = okEntries[0]
-    if (coverEntry?.path) {
-      try {
-        const thumbPath = path.join(tmpDir, 'thumb.jpg')
-        await spawnProcess(FFMPEG_BIN, ['-hide_banner', '-loglevel', 'error', '-y', '-i', coverEntry.path, '-vf', 'scale=320:-1', '-q:v', '5', thumbPath], PDF_CONVERT_TIMEOUT_MS, signal, 'ffmpeg')
-        previewThumb = await fsp.readFile(thumbPath)
-        await fsp.rm(thumbPath, { force: true }).catch(() => {})
-      } catch (err) {
-        console.warn(`[HITOMI] No se pudo armar la miniatura de ${id}: ${err.message}`)
-      }
-    }
-    const galleryUrl = `${BASE}/galleries/${id}.html`
-    const previewCtx = previewThumb ? {
-      externalAdReply: {
-        title,
-        body: `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}`,
-        thumbnail: previewThumb,
-        mediaType: 1,
-        mediaUrl: galleryUrl,
-        sourceUrl: galleryUrl,
-        renderLargerThumbnail: true,
-        showAdAttribution: false,
-      },
-    } : undefined
-    const finalText =
-      `📖 *${title}*\n` +
-      (artists && artists !== 'N/A' ? `✍️ ${artists}\n` : '') +
-      `📄 ${okEntries.length}/${files.length} páginas · 💾 ${formatBytes(outSize)}\n` +
-      `🔗 ${galleryUrl}` +
-      (failed > 0 ? `\n⚠️ ${failed} página(s) no se pudieron bajar (págs. ${failedPages.slice(0, 12).join(', ')}${failedPages.length > 12 ? ` y ${failedPages.length - 12} más` : ''}).` : '') +
-      (pdfFailed ? '\n⚠️ No se pudo armar el PDF, va en ZIP.' : '')
-    if (statusKey) {
-      await conn.sendMessage(m.chat, { text: finalText, edit: statusKey, ...(previewCtx ? { contextInfo: previewCtx } : {}) }).catch(() => {})
-    } else {
-      await conn.sendMessage(m.chat, { text: finalText, ...(previewCtx ? { contextInfo: previewCtx } : {}) }, { quoted: m })
-    }
-
+    // Sin caption: solo el documento, con el título en el nombre del archivo.
     await react('📤')
     await conn.sendMessage(m.chat, {
       document: { url: outPath },
