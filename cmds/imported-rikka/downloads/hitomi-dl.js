@@ -1172,9 +1172,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
           `> ➥ _Prueba con menos palabras o revisa cómo se escribe el título_`,
         )
       }
-      if (!found.spanish) {
-        await conn.sendMessage(m.chat, { text: '✿ `⚠️ Sin español`\n> ➥ _No hay versión en español entre los primeros resultados_\n> ➥ _Mando el primer resultado_' }, { quoted: m })
-      }
       await runGalleryDownload(m, conn, found.id, react)
       return
     }
