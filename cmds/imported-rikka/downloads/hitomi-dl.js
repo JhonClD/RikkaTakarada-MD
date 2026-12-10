@@ -945,7 +945,7 @@ async function runGalleryDownload(m, conn, id, react) {
     await react('⚠️')
     return conn.sendMessage(
       m.chat,
-      { text: '✿ `⚠️ Descarga en curso`\n> ➥ _Ya tienes una descarga de Hitomi en curso_\n> ➥ _Usa *.cancelar* para detenerla_' },
+      { text: '✿ `⚠️ Descarga en curso`\n> _Ya tienes una descarga de Hitomi en curso_\n> _Usa *.cancelar* para detenerla_' },
       { quoted: m },
     )
   }
@@ -963,7 +963,7 @@ async function runGalleryDownload(m, conn, id, react) {
     const files = (info.files || []).filter((f) => f?.hash && f?.name)
     if (!files.length) {
       await react('❌')
-      return conn.sendMessage(m.chat, { text: `✿ \`❌ Sin imágenes\`\n> ➥ _La galería *${id}* no trae imágenes descargables_` }, { quoted: m })
+      return conn.sendMessage(m.chat, { text: `✿ \`❌ Sin imágenes\`\n> _La galería *${id}* no trae imágenes descargables_` }, { quoted: m })
     }
     const { title } = galleryDisplayName(info)
     let currentGg = await getGg(signal)
@@ -1024,7 +1024,7 @@ async function runGalleryDownload(m, conn, id, react) {
     if (!okEntries.length) {
       await react('❌')
       return conn.sendMessage(m.chat, {
-        text: `✿ \`❌ Sin páginas\`\n> ➥ _No se pudo descargar ninguna página de *${title}*_\n> ➥ _🔗 ${BASE}/galleries/${id}.html_`,
+        text: `✿ \`❌ Sin páginas\`\n> _No se pudo descargar ninguna página de *${title}*_\n> _🔗 ${BASE}/galleries/${id}.html_`,
       }, { quoted: m })
     }
     // Como el botón de Download: nunca se queda sin enviar nada por unas
@@ -1034,7 +1034,7 @@ async function runGalleryDownload(m, conn, id, react) {
     if (totalBytes > MAX_ZIP_BYTES) {
       await react('❌')
       return conn.sendMessage(m.chat, {
-        text: `✿ \`❌ Muy pesada\`\n> ➥ _La galería pesa ${formatBytes(totalBytes)} y supera el límite de 2 GB_`,
+        text: `✿ \`❌ Muy pesada\`\n> _La galería pesa ${formatBytes(totalBytes)} y supera el límite de 2 GB_`,
       }, { quoted: m })
     }
 
@@ -1100,14 +1100,14 @@ async function runGalleryDownload(m, conn, id, react) {
 async function sendNozomiList(conn, m, react, { heading, items, pageUrl, usedPrefix, command }) {
   const lines = items.map((it, i) =>
     `✿ \`${i + 1}. ${it.title}\`${it.type ? ` _(${it.type})_` : ''}\n` +
-    `> ➥ _${usedPrefix}${command} ${it.id}_`,
+    `> _${usedPrefix}${command} ${it.id}_`,
   )
   await conn.sendMessage(m.chat, {
     text:
       `✿ \`${heading}\`\n\n` +
       lines.join('\n') +
-      (pageUrl ? `\n\n> ➥ _🔗 ${pageUrl}_` : '') +
-      `\n> ➥ _💡 Descarga una con \`${usedPrefix}${command} <id>\`_`,
+      (pageUrl ? `\n\n> _🔗 ${pageUrl}_` : '') +
+      `\n> _💡 Descarga una con \`${usedPrefix}${command} <id>\`_`,
   }, { quoted: m })
   await react('✅')
 }
@@ -1168,8 +1168,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       if (!found?.id) {
         return replyError(
           `✿ \`❌ Sin resultados\`\n` +
-          `> ➥ _No encontré nada con *"${parsed.query}"*_\n` +
-          `> ➥ _Prueba con menos palabras o revisa cómo se escribe el título_`,
+          `> _No encontré nada con *"${parsed.query}"*_\n` +
+          `> _Prueba con menos palabras o revisa cómo se escribe el título_`,
         )
       }
       await runGalleryDownload(m, conn, found.id, react)
@@ -1182,20 +1182,20 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       const items = await fetchNozomiPage(file, pageUrl, parsed.page, null)
       const heading = `📚 Hitomi.la — ${parsed.lang} · pág. ${parsed.page}`
       if (!items.length) {
-        return replyError(`✿ \`❌ Sin galerías\`\n> ➥ _No se encontraron galerías en ${heading}_`)
+        return replyError(`✿ \`❌ Sin galerías\`\n> _No se encontraron galerías en ${heading}_`)
       }
       await sendNozomiList(conn, m, react, { heading, items, pageUrl, usedPrefix, command })
       return
     }
     return replyError(
       `✿ \`❌ No entendí\`\n` +
-      `> ➥ _*"${parsed.query}"*_\n\n` +
+      `> _*"${parsed.query}"*_\n\n` +
       `✿ \`${usedPrefix}${command} 148911\`\n` +
-      `> ➥ _Por ID_\n` +
+      `> _Por ID_\n` +
       `✿ \`${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472\`\n` +
-      `> ➥ _Índice en español_\n` +
+      `> _Índice en español_\n` +
       `✿ \`${usedPrefix}${command} Joshi luck 2 Job\`\n` +
-      `> ➥ _Busca por título, en español_`,
+      `> _Busca por título, en español_`,
     )
   } catch (err) {
     if (isAbortError(err)) {
@@ -1204,7 +1204,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       return
     }
     console.error('[HITOMI]', err.message)
-    await replyError(`✿ \`❌ Error\`\n> ➥ _${err.message}_`)
+    await replyError(`✿ \`❌ Error\`\n> _${err.message}_`)
   }
 }
 
