@@ -898,6 +898,7 @@ function parseHitomiInput(rawText) {
   const text = String(rawText || '').trim()
   if (!text) return null
   if (/^fun$/i.test(text)) return { kind: 'fun' }
+  if (/^(-list|list)$/i.test(text)) return { kind: 'usage' }
   const indexMatch = text.match(/hitomi\.la\/index-([a-z]+)(?:\.html)?(?:\?page=(\d+))?/i)
   if (indexMatch) {
     return { kind: 'index', lang: indexMatch[1].toLowerCase(), page: Math.max(1, Number(indexMatch[2]) || 1) }
@@ -1108,6 +1109,23 @@ async function sendNozomiList(conn, m, react, { heading, items, pageUrl, usedPre
   await react('✅')
 }
 
+// Tarjeta de uso con el diseño de CID (`/hitomi -list` y sin argumentos).
+function usageText(usedPrefix, command) {
+  const c = `${usedPrefix}${command}`
+  return (
+    `✿ \`${c}\`\n` +
+    `> ➥ _*URL┆ID ┆ Título ┆ Fun*_\n\n` +
+    `✿ \`${c} 148911\`\n` +
+    `> ➥ _Por ID_\n` +
+    `✿ \`${c} ${BASE}/galleries/148911.html\`\n` +
+    `> ➥ _Con link_\n` +
+    `✿ \`${c} Joshi luck\`\n` +
+    `> ➥ _Busca por título, en español_\n` +
+    `✿ \`${c} fun\`\n` +
+    `> ➥ _Una galería aleatoria en español_`
+  )
+}
+
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const react = createReactionController(conn, m)
   const replyError = async (msg) => {
@@ -1117,17 +1135,13 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   const parsed = parseHitomiInput(text)
   if (!parsed) {
-    return m.reply(
-      `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | índice | título>\n\n` +
-      `*Ejemplos:*\n` +
-      `• ${usedPrefix}${command} 148911\n` +
-      `• ${usedPrefix}${command} ${BASE}/galleries/148911.html _(con link)_\n` +
-      `• ${usedPrefix}${command} Joshi luck 2 Job _(busca por título, en español)_\n` +
-      `• ${usedPrefix}${command} fun _(una galería aleatoria en español)_`,
-    )
+    return m.reply(usageText(usedPrefix, command))
   }
 
   try {
+    if (parsed.kind === 'usage') {
+      return m.reply(usageText(usedPrefix, command))
+    }
     if (parsed.kind === 'fun') {
       await react('🎲')
       const id = await pickRandomGalleryId(null)
@@ -1183,7 +1197,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <título>', 'hitomi fun']
+handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <título>', 'hitomi fun', 'hitomi -list']
 handler.tags = ['nsfw']
 handler.command = /^(hitomi|hitomidl)$/i
 
