@@ -4,6 +4,9 @@
 // webp se convierte a JPEG con ffmpeg porque el PDF no admite webp). Si la
 // conversión falla, se manda el ZIP tal cual.
 // También lista páginas del índice y galerías por autor o grupo por enlace.
+// Y busca por título (`/hitomi Joshi luck 2 Job`): cada palabra se resuelve
+// en el índice B-tree `galleriesindex` (clave = SHA-256 del término) y se
+// intersectan, como el buscador del sitio; el primer resultado en español.
 //
 // Cómo funciona (verificado 2026-12-09 contra el sitio real):
 //  - Galería:  https://ltn.gold-usergeneratedcontent.net/galleries/<id>.js
@@ -18,11 +21,16 @@
 //    con Range: 25 IDs por página, uint32 big-endian, el más nuevo primero.
 //    (ltn.hitomi.la ya no resuelve DNS; el host nuevo es
 //    ltn.gold-usergeneratedcontent.net.)
+//  - Búsqueda por título: el índice B-tree `galleriesindex/galleries.<v>.index`
+//    (+ `.data`) con la versión en `galleriesindex/version`. Clave = primeros
+//    4 bytes del SHA-256 del término en minúsculas; el .data es
+//    [count:int32][id:int32]×count, el más nuevo primero. Se intersectan las
+//    palabras, igual que el buscador del sitio.
 //  - Respaldo si el host bloquea: Firecrawl (igual que hentai-dl, clave solo
 //    en el host en tmp/firecrawl-api-key.txt, nunca en el repo).
 //  - El ZIP se escribe a mano (solo store, sin compresión: el webp ya viene
 //    comprimido) para no depender de ninguna librería ni del binario `zip`.
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { inflateRawSync } from 'node:zlib'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -58,6 +66,9 @@ const IMAGE_ATTEMPTS = 3
 const MAX_ZIP_BYTES = 2 * 1024 ** 3
 const FFMPEG_BIN = ffmpegStatic || process.env.FFMPEG_PATH || 'ffmpeg'
 const PDF_CONCURRENCY = 3
+const BTREE_B = 16
+const BTREE_MAX_NODE_SIZE = 464
+const SEARCH_SPANISH_SCAN_MAX = 25
 const PDF_CONVERT_TIMEOUT_MS = 60_000
 const MIN_VALID_BYTES = 1 * 1024
 
@@ -335,6 +346,121 @@ async function fetchNozomiPage(file, pageUrl, page, signal) {
     ids = await fetchIdsViaFirecrawl(pageUrl, signal)
   }
   return fetchItemsForIds(ids, signal)
+}
+
+// ---------- búsqueda por título (índice B-tree galleriesindex) ----------
+// El buscador del sitio (search.html → results.js → search.js) resuelve cada
+// palabra sin `:` en el índice B-tree `galleriesindex`: la clave es los
+// primeros 4 bytes del SHA-256 del término en minúsculas, y los resultados
+// de cada palabra se intersectan (el más nuevo primero, ID descendente).
+// Nodo (big-endian): [nKeys:int32][keyLen:int32 + key]×nKeys
+// [nDatas:int32][offset:int64 + length:int32]×nDatas [subnodos:int64]×(B+1).
+// El .data es [count:int32][id:int32]×count. La versión del índice cambia
+// cuando se reconstruye, así que se lee fresca en cada búsqueda.
+async function fetchBtreeVersion(signal) {
+  const res = await globalThis.fetch(`${LTN}/galleriesindex/version`, {
+    headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS },
+    signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+  })
+  if (!res.ok) throw new Error(`Índice de búsqueda HTTP ${res.status}`)
+  const version = (await res.text()).trim()
+  if (!/^\d+$/.test(version)) throw new Error('Versión del índice inválida')
+  return version
+}
+
+async function fetchRange(url, start, end, signal) {
+  const res = await globalThis.fetch(url, {
+    headers: { 'User-Agent': FALLBACK_UA, ...BASE_HEADERS, Referer: `${BASE}/`, Range: `bytes=${start}-${end}` },
+    signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+  })
+  if (res.status !== 200 && res.status !== 206) throw new Error(`HTTP ${res.status}`)
+  return Buffer.from(await res.arrayBuffer())
+}
+
+function decodeBtreeNode(buf) {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  let pos = 0
+  const nKeys = view.getInt32(pos, false); pos += 4
+  const keys = []
+  for (let i = 0; i < nKeys; i++) {
+    const keyLen = view.getInt32(pos, false); pos += 4
+    if (!keyLen || keyLen > 32) return null
+    keys.push(buf.subarray(pos, pos + keyLen)); pos += keyLen
+  }
+  const nDatas = view.getInt32(pos, false); pos += 4
+  const datas = []
+  for (let i = 0; i < nDatas; i++) {
+    const offset = view.getBigUint64(pos, false); pos += 8
+    const length = view.getInt32(pos, false); pos += 4
+    datas.push([Number(offset), length])
+  }
+  const subs = []
+  for (let i = 0; i < BTREE_B + 1; i++) { subs.push(Number(view.getBigUint64(pos, false))); pos += 8 }
+  return { keys, datas, subs }
+}
+
+async function btreeLookup(version, key, address, signal) {
+  const buf = await fetchRange(`${LTN}/galleriesindex/galleries.${version}.index`, address, address + BTREE_MAX_NODE_SIZE - 1, signal)
+  const node = decodeBtreeNode(buf)
+  if (!node || !node.keys.length) return null
+  let cmp = -1
+  let i = 0
+  for (; i < node.keys.length; i++) {
+    cmp = Buffer.compare(key, node.keys[i])
+    if (cmp <= 0) break
+  }
+  if (cmp === 0) return node.datas[i]
+  if (node.subs.every((a) => a === 0)) return null
+  if (!node.subs[i]) return null
+  return btreeLookup(version, key, node.subs[i], signal)
+}
+
+async function btreeGalleryIds(version, term, signal) {
+  const key = createHash('sha256').update(term, 'utf8').digest().subarray(0, 4)
+  const data = await btreeLookup(version, key, 0, signal)
+  if (!data) return []
+  const [offset, length] = data
+  if (length <= 0 || length > 100_000_000) return []
+  const buf = await fetchRange(`${LTN}/galleriesindex/galleries.${version}.data`, offset, offset + length - 1, signal)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const count = view.getInt32(0, false)
+  if (count <= 0 || count > 10_000_000 || buf.length !== count * 4 + 4) return []
+  const ids = []
+  for (let i = 0; i < count; i++) ids.push(view.getInt32(4 + i * 4, false))
+  return ids
+}
+
+function searchTerms(query) {
+  const terms = String(query || '').toLowerCase().split(/\s+/)
+    .map((t) => t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
+    .filter(Boolean)
+  return [...new Set(terms)]
+}
+
+// Busca por título como el sitio: intersecta los IDs de cada palabra (el
+// más nuevo primero) y devuelve el primer resultado en español; si ninguno
+// de los primeros SEARCH_SPANISH_SCAN_MAX es español, el primero en general.
+async function searchTitleFirst(query, signal) {
+  const terms = searchTerms(query)
+  if (!terms.length) return null
+  const version = await fetchBtreeVersion(signal)
+  let ids = null
+  for (const term of terms) {
+    const set = new Set(await btreeGalleryIds(version, term, signal))
+    if (!set.size) return { ids: [], terms }
+    ids = ids === null ? [...set] : ids.filter((id) => set.has(id))
+    if (!ids.length) return { ids: [], terms }
+  }
+  for (const id of ids.slice(0, SEARCH_SPANISH_SCAN_MAX)) {
+    if (signal?.aborted) throw createAbortError()
+    try {
+      const info = await fetchGalleryInfo(id, signal)
+      if (String(info.language || '').toLowerCase() === 'spanish') {
+        return { id, spanish: true, ids, terms }
+      }
+    } catch { /* probar el siguiente */ }
+  }
+  return { id: ids[0], spanish: false, ids, terms }
 }
 
 // ---------- /hitomi fun: galería aleatoria sin repetir ----------
@@ -805,6 +931,8 @@ function parseHitomiInput(rawText) {
   const galleryMatch = text.match(/hitomi\.la\/(?:galleries\/|reader\/|[^/\s]+\/[^/\s]*-)(\d+)(?:\.html)?/i)
   if (galleryMatch) return { kind: 'gallery', id: Number(galleryMatch[1]) }
   if (/^\d+$/.test(text)) return { kind: 'gallery', id: Number(text) }
+  // Texto sin enlaces ni `:`: búsqueda por título (`/hitomi Joshi luck 2 Job`).
+  if (!/[/:]/.test(text)) return { kind: 'search', query: text }
   return { kind: 'unknown', query: text }
 }
 
@@ -1076,10 +1204,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   const parsed = parseHitomiInput(text)
   if (!parsed) {
     return m.reply(
-      `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | índice | autor>\n\n` +
+      `📖 *Uso:* ${usedPrefix}${command} <url de galería | id | índice | autor | título>\n\n` +
       `*Ejemplos:*\n` +
       `• ${usedPrefix}${command} 148911\n` +
       `• ${usedPrefix}${command} ${BASE}/galleries/148911.html _(con link)_\n` +
+      `• ${usedPrefix}${command} Joshi luck 2 Job _(busca por título, en español)_\n` +
       `• ${usedPrefix}${command} fun _(una galería aleatoria en español)_`,
     )
   }
@@ -1093,6 +1222,21 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     if (parsed.kind === 'gallery') {
       await runGalleryDownload(m, conn, parsed.id, react)
+      return
+    }
+    if (parsed.kind === 'search') {
+      await react('🔍')
+      const found = await searchTitleFirst(parsed.query, null)
+      if (!found?.id) {
+        return replyError(
+          `❌ No encontré nada con *"${parsed.query}"*.\n\n` +
+          `Prueba con menos palabras o revisa cómo se escribe el título.`,
+        )
+      }
+      if (!found.spanish) {
+        await conn.sendMessage(m.chat, { text: '⚠️ No hay versión en español entre los primeros resultados, mando el primer resultado.' }, { quoted: m })
+      }
+      await runGalleryDownload(m, conn, found.id, react)
       return
     }
     if (parsed.kind === 'index' || parsed.kind === 'artist') {
@@ -1113,10 +1257,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     return replyError(
       `❌ No entendí *"${parsed.query}"*.\n\n` +
-      `Pásame un enlace de galería, un ID numérico, un enlace de índice o uno de autor, ej:\n` +
+      `Pásame un enlace de galería, un ID numérico, un enlace de índice, uno de autor o un título, ej:\n` +
       `• ${usedPrefix}${command} 148911\n` +
       `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472\n` +
-      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html`,
+      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html\n` +
+      `• ${usedPrefix}${command} Joshi luck 2 Job`,
     )
   } catch (err) {
     if (isAbortError(err)) {
@@ -1129,7 +1274,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi fun']
+handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi <título>', 'hitomi fun']
 handler.tags = ['nsfw']
 handler.command = /^(hitomi|hitomidl)$/i
 
