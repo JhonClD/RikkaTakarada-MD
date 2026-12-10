@@ -3,8 +3,7 @@
 // nombre, igual que el botón de Hitomi) y el PDF se hace desde ese ZIP (el
 // webp se convierte a JPEG con ffmpeg porque el PDF no admite webp). Si la
 // conversión falla, se manda el ZIP tal cual.
-// También lista páginas del índice y galerías por autor o grupo, por enlace
-// o por nombre (`/hitomi 18master`).
+// También lista páginas del índice y galerías por autor o grupo por enlace.
 //
 // Cómo funciona (verificado 2026-12-09 contra el sitio real):
 //  - Galería:  https://ltn.gold-usergeneratedcontent.net/galleries/<id>.js
@@ -398,25 +397,6 @@ async function pickRandomGalleryId(signal) {
     }
   }
   throw new Error('No encontré una galería nueva para fun, inténtalo de nuevo')
-}
-
-// Resuelve un nombre de autor o grupo sin enlace: prueba
-// `artist/<slug>-all` y luego `group/<slug>-all` en nozomi.
-// Devuelve { type, file, ids } o { type: null, file: null, ids: [] }
-// si no existe como ninguno de los dos.
-async function resolveAuthorNameIds(slug, page, signal) {
-  for (const type of ['artist', 'group']) {
-    const file = `${type}/${slug}-all`
-    try {
-      const ids = await fetchNozomiIds(file, page, signal)
-      return { type, file, ids }
-    } catch (err) {
-      if (signal?.aborted) throw createAbortError()
-      if (err.status === 404) continue // no es este tipo: probar el siguiente
-      throw err
-    }
-  }
-  return { type: null, file: null, ids: [] }
 }
 
 // ---------- descarga de imágenes ----------
@@ -825,17 +805,6 @@ function parseHitomiInput(rawText) {
   const galleryMatch = text.match(/hitomi\.la\/(?:galleries\/|reader\/|[^/\s]+\/[^/\s]*-)(\d+)(?:\.html)?/i)
   if (galleryMatch) return { kind: 'gallery', id: Number(galleryMatch[1]) }
   if (/^\d+$/.test(text)) return { kind: 'gallery', id: Number(text) }
-  // Nombre de autor o grupo sin enlace: `/hitomi 18master`,
-  // `/hitomi meguro linu`, con página opcional al final (`/hitomi 18master 2`).
-  // Sin `/` ni `:` para no tragar enlaces de otros dominios.
-  if (!/[/:]/.test(text) && /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(text)) {
-    const parts = text.match(/^(.*?)(?:\s+(\d+))?$/)
-    const rawName = (parts[1] || '').trim()
-    if (rawName.length >= 2) {
-      const slug = encodeURIComponent(rawName.toLowerCase().replace(/\s+/g, ' '))
-      return { kind: 'authorName', name: rawName, slug, page: Math.max(1, Number(parts[2]) || 1) }
-    }
-  }
   return { kind: 'unknown', query: text }
 }
 
@@ -1126,26 +1095,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       await runGalleryDownload(m, conn, parsed.id, react)
       return
     }
-    if (parsed.kind === 'authorName') {
-      await react('⏳')
-      const resolved = await resolveAuthorNameIds(parsed.slug, parsed.page, null)
-      if (!resolved.type) {
-        return replyError(
-          `❌ No encontré autor ni grupo llamado *"${parsed.name}"* en Hitomi.la.\n\n` +
-          `Revisa cómo se escribe el nombre (tal como sale en la página) o pásame el enlace directo, ej:\n` +
-          `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html`,
-        )
-      }
-      const label = resolved.type === 'group' ? 'Grupo' : 'Autor'
-      const pageUrl = `${BASE}/${resolved.file}.html${parsed.page > 1 ? `?page=${parsed.page}` : ''}`
-      const items = await fetchItemsForIds(resolved.ids, null)
-      const heading = `✍️ *Hitomi.la — ${label}: ${parsed.name} · pág. ${parsed.page}*`
-      if (!items.length) {
-        return replyError(`❌ No hay más galerías de *${parsed.name}* en la pág. ${parsed.page} (prueba con una página menor).`)
-      }
-      await sendNozomiList(conn, m, react, { heading, items, pageUrl, usedPrefix, command })
-      return
-    }
     if (parsed.kind === 'index' || parsed.kind === 'artist') {
       await react('⏳')
       const file = parsed.kind === 'index' ? `index-${parsed.lang}` : parsed.file
@@ -1164,11 +1113,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     return replyError(
       `❌ No entendí *"${parsed.query}"*.\n\n` +
-      `Pásame un enlace de galería, un ID numérico, un enlace de índice, uno de autor o el nombre del autor, ej:\n` +
+      `Pásame un enlace de galería, un ID numérico, un enlace de índice o uno de autor, ej:\n` +
       `• ${usedPrefix}${command} 148911\n` +
       `• ${usedPrefix}${command} ${BASE}/index-spanish.html?page=2472\n` +
-      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html\n` +
-      `• ${usedPrefix}${command} 18master`,
+      `• ${usedPrefix}${command} ${BASE}/artist/meguro%20linu-all.html`,
     )
   } catch (err) {
     if (isAbortError(err)) {
@@ -1181,7 +1129,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi <nombre de autor>', 'hitomi fun']
+handler.help = ['hitomi <url|id>', 'hitomi <url de índice>', 'hitomi <url de autor>', 'hitomi fun']
 handler.tags = ['nsfw']
 handler.command = /^(hitomi|hitomidl)$/i
 
