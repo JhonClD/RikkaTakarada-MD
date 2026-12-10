@@ -346,6 +346,11 @@ let jkSessionProxyUrl = undefined
 let jkSessionRefreshQueue = Promise.resolve()
 let storedJkProxyUrls = []
 let storedJkProxyCheckedAt = 0
+// Proxies que ya fallaron con error de túnel/conexión en este proceso: no se
+// vuelven a probar hasta reiniciar el bot. `refresh -px` los marca inactivos
+// en el almacén de proxy-pfp de forma permanente.
+const bannedJkProxies = new Set()
+let jkEnvProxyBanned = false
 let webSessionPromise = null
 let flareSolvePromise = null
 
@@ -397,14 +402,33 @@ async function getJkProxyUrl() {
     try {
       const proxyUrls = await getStoredProxyUrls()
       storedJkProxyUrls = proxyUrls.filter((url) => {
-        try { return WREQ_PROXY_PROTOCOLS.has(new URL(url).protocol) } catch (_) { return false }
+        try { return WREQ_PROXY_PROTOCOLS.has(new URL(url).protocol) && !bannedJkProxies.has(url) } catch (_) { return false }
       })
     } catch (error) {
       console.warn(`[jk-notify] no se pudo leer el almacén proxy-pfp: ${error.message}`)
     }
     storedJkProxyCheckedAt = Date.now()
   }
-  return storedJkProxyUrls[0] || JK_PROXY_URL
+  return storedJkProxyUrls[0] || (jkEnvProxyBanned ? '' : JK_PROXY_URL)
+}
+
+// Un proxy muerto (túnel rechazado, conexión rehusada) no debe tumbar JKAnime:
+// se banea en memoria, se cierra la sesión que lo usaba y la siguiente
+// petición se reintenta con el siguiente proxy o directo.
+function isProxyError(err) {
+  return /ProxyConnect|tunnel error|Connection refused|ECONNREFUSED/i.test(String(err?.message || ''))
+}
+
+function dropDeadJkProxy() {
+  const bad = jkSessionProxyUrl || ''
+  if (bad) bannedJkProxies.add(bad)
+  if (bad === JK_PROXY_URL) jkEnvProxyBanned = true
+  storedJkProxyUrls = storedJkProxyUrls.filter((url) => url !== bad)
+  const old = jkSessionPromise
+  jkSessionPromise = null
+  jkSessionProxyUrl = undefined
+  if (old) old.then((s) => { if (s && !s.closed) return s.close().catch(() => {}) }).catch(() => {})
+  return bad
 }
 
 async function getJkSession() {
@@ -898,6 +922,7 @@ async function httpRequest(url, options = {}) {
   let flareTried = false
   let scraperTried = false
   let scraperError = null
+  let proxyRetried = false
   let lastError = null
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
@@ -976,6 +1001,16 @@ async function httpRequest(url, options = {}) {
       if (signal?.aborted) throw createAbortError()
       lastError = err
       if (err?.isCloudflare) break
+      // El proxy guardado murió (túnel rechazado): descartarlo y reintentar
+      // sin él, sin gastar un intento. Si era el único, la siguiente
+      // petición va directa (o con JK_PROXY_URL si no es el muerto).
+      if (forJk && !proxyRetried && isProxyError(err)) {
+        proxyRetried = true
+        const bad = dropDeadJkProxy()
+        console.warn(`[jk-notify] proxy muerto (${bad || 'sin proxy'}), reintentando sin él`)
+        attempt -= 1
+        continue
+      }
     }
   }
 
@@ -2655,6 +2690,36 @@ if (IS_TEST_RUN) {
       jkRuntime.flareUrl = prevFlare
       jkRuntime.ua = prevUa
       jkRuntime.cookie = prevCookie
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  test('proxy muerto (Connection refused) se descarta y la petición reintenta directa', async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end('<html>portada ok</html>')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const base = `http://127.0.0.1:${server.address().port}`
+    const deadProxy = 'http://127.0.0.1:1'
+    const prevStored = storedJkProxyUrls
+    const prevCheckedAt = storedJkProxyCheckedAt
+    try {
+      storedJkProxyUrls = [deadProxy]
+      storedJkProxyCheckedAt = Date.now()
+      jkSessionPromise = null
+      jkSessionProxyUrl = undefined
+      const r = await httpRequest(`${base}/ok`, { forceJk: true, retries: 0 })
+      assert.equal(r.status, 200)
+      assert.match(r.data, /portada ok/)
+      assert.ok(bannedJkProxies.has(deadProxy))
+      assert.equal(await getJkProxyUrl(), JK_PROXY_URL || '')
+    } finally {
+      bannedJkProxies.delete(deadProxy)
+      storedJkProxyUrls = prevStored
+      storedJkProxyCheckedAt = prevCheckedAt
+      jkSessionPromise = null
+      jkSessionProxyUrl = undefined
       await new Promise(resolve => server.close(resolve))
     }
   })
