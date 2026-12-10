@@ -2,6 +2,7 @@ import os from "os";
 import { execSync } from "child_process";
 import { performance } from "perf_hooks";
 import { prepareWAMessageMedia } from "baileys";
+import db from "../../../lib/system/database.js";
 import { createJpegPreview } from "../../../src/rikka-support/libraries/preview.js";
 
 async function createPingLinkPreview(conn, input, metadata) {
@@ -135,7 +136,14 @@ const handler = async (m, { conn, usedPrefix, command }) => {
   const diskPct  = disk.total > 0 ? ((disk.used / disk.total) * 100).toFixed(1) : "N/A";
   const servidor = getServerName();
 
-  const users       = Object.values(global.db?.data?.users ?? {});
+  // Los flags viejos (restrict/antiCall/antiprivado/autoread/gconly/pconly) no existen
+  // en este bot: global.db nunca se asigna y global.opts tampoco. Se lee la
+  // configuración real con el mismo botJid que usa handler.js.
+  const rawId = conn.user?.id || '';
+  const botJid = rawId ? rawId.split(':')[0].split('@')[0] + '@s.whatsapp.net' : '';
+  const settings = botJid ? db.getSettings(botJid) : {};
+
+  const users       = db.getUser();
   const totalusrReg = users.filter((u) => u.registered === true).length;
   const totalusr    = users.length;
 
@@ -148,9 +156,6 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     } catch {}
   }
 
-  const settings = global.db?.data?.settings?.[conn.user?.jid] ?? {};
-  const { restrict, antiCall, antiprivado } = settings;
-  const { autoread, gconly, pconly, self } = global.opts ?? {};
   const on = (v) => (v ? "✅ activo" : "❌ desactivado");
 
   const linkUrl = "https://wa.me/51925092348";
@@ -176,22 +181,14 @@ const handler = async (m, { conn, usedPrefix, command }) => {
 
 𓂃 ࣪˖ *Bot*
   ˖ *Prefijo:* ${usedPrefix}
-  ˖ *Modo:* ${self ? "privado" : "público"}
+  ˖ *Modo:* ${settings.self ? "privado" : "público"}
+  ˖ *Solo owner:* ${on(global.soloOwnerMode)}
   ˖ *Usuarios reg.:* ${totalusrReg}
   ˖ *Total usuarios:* ${totalusr}
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
 
 𓂃 ࣪˖ *Chats*
   ˖ *Grupos:* ${totalGroups}
-﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌
-
-𓂃 ࣪˖ *Flags*
-  ˖ *Modo restringido:* ${on(restrict)}
-  ˖ *Anti llamadas:* ${on(antiCall)}
-  ˖ *Solo dueño en privado:* ${on(antiprivado)}
-  ˖ *Auto-leer:* ${on(autoread)}
-  ˖ *Solo grupos:* ${on(gconly)}
-  ˖ *Solo privados:* ${on(pconly)}
 ﹌﹌﹌﹌﹌﹌﹌﹌﹌﹌`.trim();
 
   const menuImage = await getPingImage(conn);
