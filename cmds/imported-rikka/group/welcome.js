@@ -147,7 +147,7 @@ handler.before = async function (m, { conn, participants, groupMetadata }) {
 
   for (const userRaw of rawUsers) {
     const userJid = userRaw.includes('@') ? userRaw : `${userRaw}@s.whatsapp.net`;
-    if (userJid === this.user?.jid) continue;
+    if (userJid === this.user?.id) continue;
 
     const userName = userJid.split('@')[0];
 

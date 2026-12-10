@@ -81,7 +81,7 @@ const handler = async (m, { conn, text, usedPrefix: px }) => {
                     }
                 }
             },
-            { userJid: conn.user.jid, quoted: m }
+            { userJid: conn.user?.id, quoted: m }
         );
 
         await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id });

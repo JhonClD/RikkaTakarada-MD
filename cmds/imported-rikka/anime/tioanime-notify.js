@@ -2365,7 +2365,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
           const msg = generateWAMessageFromContent(
             m.chat,
             { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
-            { userJid: conn.user.jid, quoted: m }
+            { userJid: conn.user?.id, quoted: m }
           )
           await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
           return
@@ -2433,7 +2433,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
           const msg = generateWAMessageFromContent(
             m.chat,
             { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
-            { userJid: conn.user.jid, quoted: m }
+            { userJid: conn.user?.id, quoted: m }
           )
           await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
           return
