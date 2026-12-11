@@ -1,9 +1,10 @@
 // Plugin IA: chatea con cualquier IA, con API o sin API.
 //
-// - Sin API (keyless): freellm (APIsFreeLLM, el mismo de /rikka) y
-//   pollinations (límite diario por IP).
+// - Sin API (keyless), por prioridad: freeai (defecto), freellm (el de
+//   /rikka), kilo, llm7 y pollinations. Si el defecto falla, /ia prueba
+//   el resto de la cadena solo.
 // - Con API: presets OpenAI-compatibles (OpenAI, Gemini, Groq, OpenRouter,
-//   DeepSeek, xAI) — solo falta poner la clave con /ia -key.
+//   DeepSeek, xAI, Malibu) — solo falta poner la clave con /ia -key.
 // - Cualquier otro servicio OpenAI-compatible: /ia -add nombre url modelo [clave].
 //
 // Las claves y los proveedores personalizados se guardan SOLO en el host,
@@ -23,6 +24,10 @@ const MAX_SESSIONS = 200;
 const WA_CHUNK_SIZE = 3_800;
 const TYPING_REFRESH_MS = 8_000;
 const REQUEST_TIMEOUT_MS = 120_000;
+
+// Orden de prioridad de los sin API (probados en vivo 2026-12-11):
+// freeai respondió en 2.4 s, kilo en 7.2 s, freellm tiene cola y límite diario.
+export const KEYLESS_PRIORITY = ['freeai', 'freellm', 'kilo', 'llm7', 'pollinations'];
 
 const DEFAULT_SYSTEM = [
   'Eres un asistente de IA útil y directo.',
@@ -115,12 +120,12 @@ function loadConfig() {
     const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     configCache = {
       providers: (parsed && typeof parsed.providers === 'object' && parsed.providers) || {},
-      defaultProvider: typeof parsed?.defaultProvider === 'string' ? parsed.defaultProvider : 'freellm',
+      defaultProvider: typeof parsed?.defaultProvider === 'string' ? parsed.defaultProvider : 'freeai',
       defaultModel: typeof parsed?.defaultModel === 'string' ? parsed.defaultModel : '',
     };
     configMtimeMs = stat.mtimeMs;
   } catch {
-    configCache = { providers: {}, defaultProvider: 'freellm', defaultModel: '' };
+    configCache = { providers: {}, defaultProvider: 'freeai', defaultModel: '' };
     configMtimeMs = 0;
   }
   return configCache;
@@ -443,7 +448,7 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     }
     delete config.providers[name];
     if (config.defaultProvider === name) {
-      config.defaultProvider = 'freellm';
+      config.defaultProvider = 'freeai';
       config.defaultModel = '';
     }
     saveConfig(config);
@@ -466,13 +471,13 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
   }
 
   // ─── Chat ───
-  const providerName = session.provider || config.defaultProvider || 'freellm';
-  const provider = resolveProvider(providerName, config) || resolveProvider('freellm', config);
+  const providerName = session.provider || config.defaultProvider || 'freeai';
+  const provider = resolveProvider(providerName, config) || resolveProvider('freeai', config);
   const model = session.model
     || (provider.name === config.defaultProvider ? config.defaultModel : '')
     || provider.model;
   if (!provider.keyless && !provider.apiKey) {
-    return m.reply(`*${provider.name}* necesita clave API y aún no tiene. Cambia con */ia -use freellm* o pide al owner que ponga la clave.`);
+    return m.reply(`*${provider.name}* necesita clave API y aún no tiene. Cambia con */ia -use freeai* o pide al owner que ponga la clave.`);
   }
 
   const userPrompt = quotedText
@@ -489,7 +494,29 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
 
   const stopTyping = startTyping(conn, m.chat);
   try {
-    const rawReply = await askAi(provider, model, messages);
+    let rawReply;
+    let usedProvider = provider;
+    try {
+      rawReply = await askAi(provider, model, messages);
+    } catch (firstError) {
+      // Sin elección explícita y con proveedor sin API: probar el resto
+      // de la cadena de prioridad antes de rendirse.
+      if (session.provider || !provider.keyless) throw firstError;
+      let lastError = firstError;
+      for (const name of KEYLESS_PRIORITY) {
+        if (name === provider.name) continue;
+        const alt = resolveProvider(name, config);
+        if (!alt) continue;
+        try {
+          rawReply = await askAi(alt, alt.model, messages);
+          usedProvider = alt;
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (rawReply === undefined) throw lastError;
+    }
     const reply = formatForWhatsApp(rawReply);
     if (!reply) throw new Error('La respuesta llegó vacía.');
 
@@ -500,7 +527,10 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     ];
     saveSession(key, session);
 
-    const chunks = splitForWhatsApp(reply);
+    const nota = usedProvider.name !== provider.name
+      ? `\n\n_(${provider.name} falló, respondió ${usedProvider.name})_`
+      : '';
+    const chunks = splitForWhatsApp(reply + nota);
     for (let i = 0; i < chunks.length; i += 1) {
       await conn.sendMessage(
         m.chat,
