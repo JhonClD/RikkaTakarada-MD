@@ -47,6 +47,25 @@ export const BUILTIN_PROVIDERS = {
     keyless: true,
     engine: 'pollinations',
   },
+  kilo: {
+    label: 'Kilo (sin API, modelos gratis)',
+    baseUrl: 'https://api.kilo.ai/api/gateway',
+    model: 'kilo-auto/free',
+    keyless: true,
+  },
+  freeai: {
+    label: 'Free.ai (sin API, Qwen)',
+    baseUrl: 'https://api.free.ai/v1',
+    model: 'qwen7b',
+    keyless: true,
+  },
+  llm7: {
+    label: 'LLM7 (sin API, cuota por IP)',
+    baseUrl: 'https://api.llm7.io/v1',
+    model: 'gpt-oss:20b',
+    keyless: true,
+    apiKey: 'unused', // LLM7 pide un Bearer cualquiera en modo anónimo
+  },
   openai: {
     label: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
@@ -132,7 +151,7 @@ export function resolveProvider(name, config = loadConfig()) {
   const custom = config.providers[key];
   if (!builtin && !custom) return null;
   const merged = { ...(builtin || {}), ...(custom || {}), name: key };
-  merged.apiKey = custom?.apiKey || envKeyFor(key) || '';
+  merged.apiKey = custom?.apiKey || envKeyFor(key) || builtin?.apiKey || '';
   merged.keyless = Boolean(merged.keyless);
   merged.engine = merged.engine || 'openai';
   return merged;
