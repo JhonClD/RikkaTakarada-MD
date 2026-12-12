@@ -37,6 +37,12 @@ const MAX_SEEN_EPISODES = 1000
 const MAX_DELIVERY_HISTORY = 500
 const MIN_FREE_BYTES = 2 * 1024 ** 3
 const INLINE_VIDEO_MAX_BYTES = 64 * 1024 * 1024
+const NOTIFY_IDLE_MAX_WAIT_MS = 90_000   // máx. espera a que Crunchyroll-notify termine su ciclo
+const NOTIFY_BUSY_STALE_MS = 120_000     // si el flag lleva más que esto, se ignora (ciclo colgado)
+const BOARD_OP_TIMEOUT_MS = 30_000       // tablero de progreso: nunca debe colgar el worker
+const STUCK_JOB_MS = 6 * 60 * 60_000     // el watchdog libera un trabajo colgado tras 6 h
+const RETRY_BACKOFF_MS = [60_000, 3 * 60_000, 10 * 60_000]
+const MAX_RETRY_ROUNDS = 2               // rondas extra tras el enfriamiento de 6 h
 
 // Estado global: sobrevive a recargas del plugin.
 const runtime = globalThis.__crAutoDl ??= {
@@ -48,6 +54,27 @@ const runtime = globalThis.__crAutoDl ??= {
 runtime.watchdogTimer ??= null
 runtime.lastDetected ??= null
 runtime.lastErrorAt ??= 0
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+function withTimeout(promise, ms, label) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: sin respuesta en ${Math.round(ms / 1000)}s`)), ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+// crunchyroll-notify marca globalThis.__crNotifyBusy mientras corre su ciclo.
+function isNotifyBusy() {
+  if (globalThis.__crNotifyBusy !== true) return false
+  return Date.now() - Number(globalThis.__crNotifyBusySince || 0) < NOTIFY_BUSY_STALE_MS
+}
+async function waitForNotifyIdle(maxMs = NOTIFY_IDLE_MAX_WAIT_MS) {
+  const started = Date.now()
+  while (isNotifyBusy() && Date.now() - started < maxMs) await sleep(500)
+}
 
 function readJsonFile(file, fallback) {
   try { return JSON.parse(readFileSync(file, 'utf-8')) } catch { return fallback }
@@ -151,7 +178,7 @@ async function notifyCentralError(text) {
   const central = targets[0]
   if (!central) return false
   try {
-    await withLiveSocket(live => live.sendMessage(central, { text }))
+    await withTimeout(withLiveSocket(live => live.sendMessage(central, { text })), BOARD_OP_TIMEOUT_MS, 'Aviso de error')
     return true
   } catch (err) {
     console.error(`[Crunchy-automatic] No se pudo avisar el error al grupo central: ${err.message}`)
@@ -163,24 +190,62 @@ function loadAutoDlFailures() {
   const value = readJsonFile(FAILED_PATH, {})
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
 }
+function isRetryableFailure(entry) {
+  return Boolean(entry?.episode?.id) && Number(entry.rounds || 1) <= MAX_RETRY_ROUNDS
+}
+// Devuelve solo los fallos aún en enfriamiento. Los vencidos con episodio guardado
+// se conservan para que requeueExpiredFailures() los vuelva a encolar.
 function getAutoDlCooldowns() {
   const failures = loadAutoDlFailures()
   const now = Date.now()
+  const active = {}
   let changed = false
   for (const [id, entry] of Object.entries(failures)) {
-    if (!entry || now - Number(entry.at || 0) >= FAILURE_COOLDOWN_MS) {
-      delete failures[id]
-      changed = true
-    }
+    const expired = !entry || now - Number(entry.at || 0) >= FAILURE_COOLDOWN_MS
+    if (!expired) { active[id] = entry; continue }
+    if (!isRetryableFailure(entry)) { delete failures[id]; changed = true }
   }
   if (changed) writeJsonAtomic(FAILED_PATH, failures)
-  return failures
+  return active
 }
-function setAutoDlCooldown(id, error) {
+function setAutoDlCooldown(id, error, ep = null, priorRounds = 0) {
   if (!id) return
   const failures = loadAutoDlFailures()
-  failures[String(id)] = { at: Date.now(), error: String(error?.message || error || '').slice(0, 300) }
+  failures[String(id)] = {
+    at: Date.now(),
+    error: String(error?.message || error || '').slice(0, 300),
+    rounds: (Number(priorRounds) || 0) + 1,
+    ...(ep?.id ? { episode: ep } : {}),
+  }
   writeJsonAtomic(FAILED_PATH, failures)
+}
+// Un episodio descartado tras 3 intentos ya no lo vuelve a detectar el notifier
+// (lo marcó como visto), así que se reencola solo al vencer el enfriamiento.
+function requeueExpiredFailures() {
+  const failures = loadAutoDlFailures()
+  const now = Date.now()
+  let changed = false
+  let queued = 0
+  for (const [id, entry] of Object.entries(failures)) {
+    if (!entry || now - Number(entry.at || 0) < FAILURE_COOLDOWN_MS) continue
+    if (!isRetryableFailure(entry)) { delete failures[id]; changed = true; continue }
+    const queue = loadQueue()
+    if (queue.length >= MAX_QUEUE) break
+    if (!queue.some(item => String(item.episodeId) === id)) {
+      queue.push({
+        key: `retry:${id}:${now}`, episodeId: entry.episode.id, episode: entry.episode,
+        enqueuedAt: now, attempts: 0, lastError: entry.error || null, retryRound: Number(entry.rounds || 1),
+      })
+      saveQueue()
+      saveAutoDlSeen([...(loadAutoDlSeen() || []), id])
+      queued++
+      console.log(`[Crunchy-automatic] Reintentando ${entry.episode.series || ''} Ep ${entry.episode.epNum ?? ''} (${id}) tras el enfriamiento (ronda ${entry.rounds}/${MAX_RETRY_ROUNDS}).`)
+    }
+    delete failures[id]
+    changed = true
+  }
+  if (changed) writeJsonAtomic(FAILED_PATH, failures)
+  return queued
 }
 function clearAutoDlCooldown(id) {
   const failures = loadAutoDlFailures()
@@ -261,6 +326,11 @@ const AUTO_DL_AUDIO_FALLBACK = {
   'th-TH': { flag: '🇹🇭', label: 'Tailandés 🇹🇭' },
   'vi-VN': { flag: '🇻🇳', label: 'Vietnamita 🇻🇳' },
   'hi-IN': { flag: '🇮🇳', label: 'Hindi 🇮🇳' },
+}
+
+function isAllowedAutoDlAudio(locale) {
+  const value = String(locale || '').trim()
+  return !value || Object.hasOwn(AUTO_DL_AUDIO, value)
 }
 
 function sanitizeFileNamePart(text) {
@@ -410,6 +480,12 @@ function enqueueAutoDl(notification) {
   if (!notification || (notification.type !== 'episode' && !isSpanishSubs)) return false
   const ep = notification.episode
   if (!ep?.id) return false
+  // Solo se auto-descargan Sub Español (ja-JP), Latino (es-419) y Castellano (es-ES).
+  // Otros audios (inglés, portugués, etc.) se ignoran; si no viene audio, se deja pasar.
+  if (!isAllowedAutoDlAudio(ep.audioLocale)) {
+    console.log(`[Crunchy-automatic] Omitido ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}): audio ${ep.audioLocale} fuera de ja-JP/es-419/es-ES.`)
+    return false
+  }
   if (String(loadDeliveryStats().lastDetected?.episodeId || '') !== String(ep.id)) recordAutoDlDetection(ep)
   const cfg = loadCfg()
   if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return false
@@ -454,7 +530,9 @@ function enqueueAutoDl(notification) {
   saveQueue()
   saveAutoDlSeen([...seen, episodeId])
   console.log(`[Crunchy-automatic] Encolado ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}) — cola: ${queue.length}.`)
-  kickAutoDlWorker(500)
+  // No arrancar de inmediato: el notifier sigue en su ciclo (envíos/estado). El worker
+  // además espera a que termine (waitForNotifyIdle), esto solo da margen extra.
+  kickAutoDlWorker(3_000)
   return true
 }
 
@@ -822,6 +900,7 @@ async function downloadAndSendEpisode({ ep, episodeId, targetJids, caption, onPr
     for (const variant of AUTO_DL_VARIANTS) {
       variantPaths.push({ variant, path: await ensureVariant(variant) })
     }
+    await waitForNotifyIdle(30_000)
     const maxBytes = (setup.maxMb || 1950) * 1024 * 1024
     const firstAlreadyHasAllCovers = isVariantFullyDelivered(item, AUTO_DL_VARIANTS[0].label, recipients, true)
     const coverImage = firstAlreadyHasAllCovers ? null : await getCoverImage(ep)
@@ -916,12 +995,16 @@ async function processAutoDlQueueOnce() {
     return { processed: false, reason: 'anidl_busy' }
   }
   runtime.anidlBusyLogged = false
+  try { requeueExpiredFailures() } catch (err) { console.warn(`[Crunchy-automatic] requeueExpiredFailures: ${err?.message || err}`) }
   const queue = loadQueue()
   if (!queue.length) return { processed: false, reason: 'empty' }
   const targetJids = getAutoDlTargets(loadCfg())
   if (!targetJids.length) return { processed: false, reason: 'no_targets' }
 
-  const item = queue[0]
+  // Primer episodio cuyo reintento ya toca (los fallidos esperan con backoff).
+  const nowTs = Date.now()
+  const item = queue.find(q => !q.nextAttemptAt || Number(q.nextAttemptAt) <= nowTs)
+  if (!item) return { processed: false, reason: 'backoff' }
   runtime.running = true
   const startedAt = Date.now()
   runtime.current = {
@@ -937,6 +1020,7 @@ async function processAutoDlQueueOnce() {
   global.anidlRuntime ??= { activeJob: null }
   const workerJob = { target: { id: item.episodeId }, startedAt, source: 'autodl' }
   global.anidlRuntime.activeJob = workerJob
+  runtime.jobToken = workerJob
 
   // Tablero de progreso (best-effort sin withLiveSocket para nunca bloquear el worker 100s).
   const centralJid = targetJids[0]
@@ -953,7 +1037,7 @@ async function processAutoDlQueueOnce() {
     if (!live) return
     lastBoardText = text
     lastBoardEditAt = Date.now()
-    try { await live.sendMessage(centralJid, { text, edit: boardKey }) } catch {}
+    try { await withTimeout(live.sendMessage(centralJid, { text, edit: boardKey }), BOARD_OP_TIMEOUT_MS, 'Editar tablero') } catch {}
   }
   const removeBoard = async () => {
     boardClosed = true
@@ -962,14 +1046,16 @@ async function processAutoDlQueueOnce() {
     boardKey = null
     const live = getAutoDlConn()
     if (!live) return
-    try { await live.sendMessage(centralJid, { delete: key }) } catch {}
+    try { await withTimeout(live.sendMessage(centralJid, { delete: key }), BOARD_OP_TIMEOUT_MS, 'Borrar tablero') } catch {}
   }
 
   try {
+    // No competir con el ciclo de Crunchyroll-notify (envíos, estado y consultas a CR).
+    await waitForNotifyIdle()
     const live = getAutoDlConn()
     if (live) {
       const initial = formatAutoDlStatus(item.episode, null)
-      const boardMsg = await live.sendMessage(centralJid, { text: initial })
+      const boardMsg = await withTimeout(live.sendMessage(centralJid, { text: initial }), BOARD_OP_TIMEOUT_MS, 'Crear tablero')
       boardKey = boardMsg?.key || null
       lastBoardText = initial
     }
@@ -1002,13 +1088,18 @@ async function processAutoDlQueueOnce() {
     const isPermanent = err?.code === 'FILE_TOO_LARGE'
     item.attempts = isPermanent ? MAX_ATTEMPTS : (item.attempts || 0) + 1
     item.lastError = String(err?.message || err).slice(0, 300)
+    // Backoff entre intentos: reintentar a los 20 s agotaba los 3 intentos en un minuto
+    // (rate-limit de CR, red caída) y el episodio se perdía.
+    if (item.attempts < MAX_ATTEMPTS) {
+      item.nextAttemptAt = Date.now() + (RETRY_BACKOFF_MS[Math.min(item.attempts - 1, RETRY_BACKOFF_MS.length - 1)] || 60_000)
+    }
     runtime.lastError = item.lastError
     runtime.lastErrorAt = Date.now()
     recordAutoDlError(item.episode, err)
     console.error(`[Crunchy-automatic] Falló ${item.episodeId} (intento ${item.attempts}/${MAX_ATTEMPTS}): ${item.lastError}`)
     if (item.attempts >= MAX_ATTEMPTS) {
       removeQueueItem(item)
-      setAutoDlCooldown(item.episodeId, err)
+      setAutoDlCooldown(item.episodeId, err, isPermanent ? null : item.episode, item.retryRound || 0)
       forgetAutoDlSeen(item.episodeId)
       deleteDownloadedFiles(item)
       console.warn(`[Crunchy-automatic] Descartado ${item.episodeId} tras ${item.attempts} intento(s).`)
@@ -1026,8 +1117,12 @@ async function processAutoDlQueueOnce() {
   } finally {
     await removeBoard()
     if (global.anidlRuntime?.activeJob === workerJob) global.anidlRuntime.activeJob = null
-    runtime.running = false
-    runtime.current = null
+    // Si el watchdog ya liberó este trabajo por colgado, no pisar el estado del siguiente.
+    if (runtime.jobToken === workerJob) {
+      runtime.jobToken = null
+      runtime.running = false
+      runtime.current = null
+    }
   }
 }
 
@@ -1055,6 +1150,14 @@ function startAutoDlWorker() {
   if (!runtime.watchdogTimer) {
     runtime.watchdogTimer = setInterval(() => {
       if (!runtime.started) return
+      if (runtime.running && runtime.jobToken && runtime.current?.startedAt
+        && Date.now() - runtime.current.startedAt > STUCK_JOB_MS) {
+        console.warn(`[Crunchy-automatic] Watchdog: trabajo colgado (${runtime.current.episodeId}) por más de ${Math.round(STUCK_JOB_MS / 3_600_000)} h; liberando la cola.`)
+        if (global.anidlRuntime?.activeJob === runtime.jobToken) global.anidlRuntime.activeJob = null
+        runtime.jobToken = null
+        runtime.running = false
+        runtime.current = null
+      }
       if (!runtime.timer && !runtime.running) {
         console.warn('[Crunchy-automatic] Watchdog: restaurando el temporizador de cola.')
         scheduleWorkerRun(1_000)
@@ -1320,6 +1423,70 @@ async function handler(m, { conn, command, args, isOwner }) {
     }
   }
 
+  if (action === 'requeue' || action === 'reencolar' || action === 're') {
+    const ids = [...new Set(args.slice(1).join(' ').split(/[\s,;]+/)
+      .map(v => v.replace(/[`'"]/g, '').trim()).filter(Boolean))]
+    if (!ids.length) {
+      return conn.sendMessage(m.chat, { text: '💡 Uso: *.cr -requeue <ID> [ID2 ID3…]*\nEj: *.cr -requeue GE00389708JAJP*\nEl ID sale de *crlist* o del tablero de progreso.' }, { quoted: m })
+    }
+    if (ids.length > 10) {
+      return conn.sendMessage(m.chat, { text: '⛔ Máximo 10 IDs por comando.' }, { quoted: m })
+    }
+    const cfg = loadCfg()
+    if (!getAutoDlTargets(cfg).length) {
+      return conn.sendMessage(m.chat, { text: '⛔ No hay grupos de auto-descarga configurados. Usa *.cr -on* en el grupo central primero.' }, { quoted: m })
+    }
+
+    // Fuentes del episodio: últimos 50 de Crunchyroll, fallo guardado o última detección.
+    let latest = null
+    const getLatest = async () => {
+      if (latest) return latest
+      try { latest = await (globalThis.__crAutoDlGetLatest || getLatestEpisodes)(50) } catch { latest = [] }
+      return latest
+    }
+    const lines = []
+    let queuedCount = 0
+    for (const rawId of ids) {
+      const lower = rawId.toLowerCase()
+      const queue = loadQueue()
+      const inQueue = queue.find(item => String(item.episodeId).toLowerCase() === lower)
+      if (inQueue) { lines.push(`⏳ \`${rawId}\`: ya está en cola.`); continue }
+      if (runtime.running && String(runtime.current?.episodeId || '').toLowerCase() === lower) {
+        lines.push(`⏳ \`${rawId}\`: se está descargando ahora mismo.`); continue
+      }
+      const failures = loadAutoDlFailures()
+      const failedKey = Object.keys(failures).find(k => k.toLowerCase() === lower)
+      const detected = runtime.lastDetected?.episode
+      let ep = (await getLatest()).find(e => String(e.id).toLowerCase() === lower)
+        || (failedKey ? failures[failedKey]?.episode : null)
+        || (String(detected?.id || '').toLowerCase() === lower ? detected : null)
+      if (!ep?.id) {
+        lines.push(`❌ \`${rawId}\`: no lo encontré entre los últimos 50 episodios de Crunchyroll.`); continue
+      }
+      if (queue.length >= MAX_QUEUE) {
+        lines.push(`⛔ \`${rawId}\`: la cola está llena (${MAX_QUEUE}). Espera a que baje.`); continue
+      }
+      // Reencolado manual: ignora enfriamiento y "visto".
+      clearAutoDlCooldown(ep.id)
+      if (failedKey && failedKey !== String(ep.id)) clearAutoDlCooldown(failedKey)
+      queue.push({
+        key: `manual:${ep.id}:${Date.now()}`,
+        episodeId: ep.id,
+        episode: ep,
+        enqueuedAt: Date.now(),
+        attempts: 0,
+        lastError: null,
+      })
+      saveQueue()
+      saveAutoDlSeen([...(loadAutoDlSeen() || []), String(ep.id)])
+      queuedCount++
+      console.log(`[Crunchy-automatic] Reencolado manual ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}) — cola: ${queue.length}.`)
+      lines.push(`✅ \`${ep.id}\`: *${ep.series || ep.id}* Ep ${ep.epNum ?? ''} reencolado (posición ${queue.length}).`)
+    }
+    if (queuedCount) kickAutoDlWorker(1_500)
+    return conn.sendMessage(m.chat, { text: `🔁 *Reencolar episodios*\n\n${lines.join('\n')}` }, { quoted: m })
+  }
+
   if (action === 'on' || action === 'off') {
     const cfg = loadCfg()
     const argJid = parseGroupArg(args[1])
@@ -1380,14 +1547,14 @@ async function handler(m, { conn, command, args, isOwner }) {
   }
 
   if (sub && !(action === 'dl' && command === 'cr')) {
-    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*.' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*, *.cr -requeue <ID>*.' }, { quoted: m })
   }
 
   const status = await buildAutoDlStatus(m, conn)
   return conn.sendMessage(m.chat, { text: status }, { quoted: m })
 }
 
-handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'crdl [on|off|clear|test [id]]']
+handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'cr -requeue <id>', 'crdl [on|off|clear|test [id]|requeue <id>]']
 handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
