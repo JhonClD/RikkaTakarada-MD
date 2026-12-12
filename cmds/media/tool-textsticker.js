@@ -144,7 +144,22 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
       const sender = m.quoted.sender || m.quoted.participant || '';
       const number = String(sender).split('@')[0].split(':')[0];
-      const name = cleanText(m.quoted.pushName || m.quoted.name) || number || 'Usuario';
+      let name = cleanText(
+        m.quoted.pushName || m.quoted.name || m.quoted.username
+        || (sender && sender === m.sender ? m.pushName : ''),
+      );
+      if (!name && sender && m.isGroup && typeof conn.groupMetadata === 'function') {
+        try {
+          const meta = await conn.groupMetadata(m.chat);
+          const part = meta?.participants?.find((x) => x.id === sender || x.lid === sender);
+          name = cleanText(part?.notify || part?.name || part?.username);
+        } catch {}
+      }
+      if (!name && sender) {
+        const contact = conn.contacts?.[sender];
+        name = cleanText(contact?.notify || contact?.name || contact?.verifiedName);
+      }
+      name = name || number || 'Usuario';
 
       await react(conn, m, '⏳');
       let picture = null;

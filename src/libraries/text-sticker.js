@@ -32,7 +32,7 @@ function ensureEmojiFont() {
         const dir = path.join(os.homedir(), '.local', 'share', 'fonts');
         const dest = path.join(dir, 'NotoColorEmoji.ttf');
         if (!fs.existsSync(dest)) {
-          const res = await fetch('https://github.com/googlefonts/noto-emoji/raw/main/fonts/NotoColorEmoji.ttf', { signal: AbortSignal.timeout(60_000) });
+          const res = await fetch('https://raw.githubusercontent.com/googlefonts/noto-emoji/main/2D/fonts/NotoColorEmoji.ttf', { signal: AbortSignal.timeout(60_000) });
           if (!res.ok) return;
           const buf = Buffer.from(await res.arrayBuffer());
           if (buf.length < 1_000_000) return;
@@ -52,7 +52,7 @@ const MEME_MARGIN = 0.025;
 const SIZE = 512;
 const MAX_STICKER_BYTES = 1024 * 1024;
 const QUALITIES = [85, 70, 50];
-const FONT = 'Segoe UI,Arial,Sans';
+const FONT = 'Segoe UI,Arial,DejaVu Sans,Noto Sans Symbols 2,Noto Color Emoji,Sans';
 const INVISIBLES = /[\u0000-\u0009\u000B-\u001F\u007F\u200B-\u200F\uFEFF]/g;
 const NAME_COLORS = ['#25d366', '#53bdeb', '#ff7eb6', '#ffb02e', '#a78bfa', '#f15c6d', '#06cf9c', '#ff9f43', '#7ad3ff', '#e9a1ff'];
 
@@ -131,7 +131,7 @@ async function toSticker(png, meta) {
 }
 
 export async function bratSticker(text, meta) {
-  const label = await renderText(`<span foreground="#000000">${escape(text)}</span>`, { font: 'Arial', width: BRAT_BOX, height: BRAT_BOX, wrap: 'word' });
+  const label = await renderText(`<span foreground="#000000">${escape(text)}</span>`, { font: 'Arial,DejaVu Sans,Noto Sans Symbols 2,Noto Color Emoji', width: BRAT_BOX, height: BRAT_BOX, wrap: 'word' });
   const blurred = await sharp(label.data).blur(BRAT_BLUR).png().toBuffer();
   const png = await sharp({ create: { width: SIZE, height: SIZE, channels: 4, background: '#ffffff' } })
     .composite([{ input: blurred, left: Math.round((SIZE - label.width) / 2), top: Math.round((SIZE - label.height) / 2) }])
