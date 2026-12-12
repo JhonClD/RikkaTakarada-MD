@@ -59,8 +59,11 @@ async function buildMeta(m, conn) {
 function quotedRawText(m) {
   return cleanText(
     m.quoted?.text
+    || m.quoted?.body
     || m.quoted?.caption
-    || quotedTextOf(m.quoted?.msg || m.quoted?.message),
+    || (typeof m.quoted?.content === 'string' ? m.quoted.content : '')
+    || quotedTextOf(m.quoted?.message)
+    || quotedTextOf(m.quoted?.msg),
   );
 }
 

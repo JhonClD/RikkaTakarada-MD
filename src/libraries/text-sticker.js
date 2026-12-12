@@ -5,6 +5,9 @@
 */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -18,6 +21,30 @@ const MEME_FONT_FILE = path.join(
   'Anton-Regular.ttf',
 );
 const MEME_FONT = 'Anton';
+
+// Sin fuente de emoji en el host, sharp/pango dibuja el codepoint (01F426).
+// Se descarga Noto Color Emoji una sola vez a ~/.local/share/fonts.
+let emojiFontReady = null;
+function ensureEmojiFont() {
+  if (!emojiFontReady) {
+    emojiFontReady = (async () => {
+      try {
+        const dir = path.join(os.homedir(), '.local', 'share', 'fonts');
+        const dest = path.join(dir, 'NotoColorEmoji.ttf');
+        if (!fs.existsSync(dest)) {
+          const res = await fetch('https://github.com/googlefonts/noto-emoji/raw/main/fonts/NotoColorEmoji.ttf', { signal: AbortSignal.timeout(60_000) });
+          if (!res.ok) return;
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length < 1_000_000) return;
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(dest, buf);
+        }
+        await new Promise((resolve) => execFile('fc-cache', ['-f', dir], () => resolve()));
+      } catch {}
+    })();
+  }
+  return emojiFontReady;
+}
 const MEME_WIDTH = 0.92;
 const MEME_HEIGHT = 0.24;
 const MEME_MARGIN = 0.025;
@@ -74,6 +101,7 @@ function escape(text) {
 }
 
 async function renderText(markup, { font, fontfile, width, height, align = 'left', wrap = 'word-char' }) {
+  await ensureEmojiFont();
   const { data, info } = await sharp({
     text: {
       text: markup,
