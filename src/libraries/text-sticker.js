@@ -38,7 +38,8 @@ const QC_PAD_X = 26;
 const QC_PAD_Y = 18;
 const QC_NAME_GAP = 6;
 const QC_RADIUS = 26;
-const QC_TEXT_WIDTH = 560;
+const QC_TEXT_WIDTH = 340;
+const QC_MARGIN = 16;
 const QC_FONT_PX = 32;
 const QC_NAME_PX = 30;
 const QC_BUBBLE = '#1f2c34';
@@ -184,15 +185,15 @@ export async function quoteSticker({ name, text, picture, seed }, meta) {
   const bubbleH = nameImg.height + QC_NAME_GAP + textImg.height + QC_PAD_Y * 2;
   const bubble = Buffer.from(`<svg width="${bubbleW}" height="${bubbleH}"><rect width="${bubbleW}" height="${bubbleH}" rx="${QC_RADIUS}" ry="${QC_RADIUS}" fill="${QC_BUBBLE}"/></svg>`);
   const avatar = await avatarImage(picture, name, color);
-  const width = QC_AVATAR + QC_GAP + bubbleW;
-  const height = Math.max(QC_AVATAR, bubbleH);
-  const left = QC_AVATAR + QC_GAP;
+  const width = QC_AVATAR + QC_GAP + bubbleW + QC_MARGIN * 2;
+  const height = Math.max(QC_AVATAR, bubbleH) + QC_MARGIN * 2;
+  const left = QC_MARGIN + QC_AVATAR + QC_GAP;
   const png = await sharp({ create: { width, height, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
     .composite([
-      { input: avatar, left: 0, top: 0 },
-      { input: bubble, left, top: 0 },
-      { input: nameImg.data, left: left + QC_PAD_X, top: QC_PAD_Y },
-      { input: textImg.data, left: left + QC_PAD_X, top: QC_PAD_Y + nameImg.height + QC_NAME_GAP },
+      { input: avatar, left: QC_MARGIN, top: QC_MARGIN },
+      { input: bubble, left, top: QC_MARGIN },
+      { input: nameImg.data, left: left + QC_PAD_X, top: QC_MARGIN + QC_PAD_Y },
+      { input: textImg.data, left: left + QC_PAD_X, top: QC_MARGIN + QC_PAD_Y + nameImg.height + QC_NAME_GAP },
     ])
     .png()
     .toBuffer();
