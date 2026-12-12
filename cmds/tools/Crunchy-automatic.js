@@ -330,6 +330,17 @@ const AUTO_DL_AUDIO_FALLBACK = {
   'hi-IN': { flag: '🇮🇳', label: 'Hindi 🇮🇳' },
 }
 
+// Sub Español (ja-JP) se descarga con --hslang es-419: si el episodio ya trae su lista de
+// subtítulos y ninguno es español, AniDL falla y el reintento no sirve de nada. Se espera
+// a que lleguen (el aviso de pistas del notifier lo vuelve a encolar). Sin datos de subs
+// (lista vacía o ausente) no se bloquea.
+function lacksSpanishSubs(ep) {
+  if (ep?.audioLocale !== 'ja-JP') return false
+  const subs = Array.isArray(ep.subLocales) ? ep.subLocales : []
+  if (!subs.length) return false
+  return !subs.some(code => String(code).toLowerCase().startsWith('es-'))
+}
+
 function isAllowedAutoDlAudio(locale) {
   const value = String(locale || '').trim()
   return !value || Object.hasOwn(AUTO_DL_AUDIO, value)
@@ -486,6 +497,11 @@ function enqueueAutoDl(notification) {
   // Otros audios (inglés, portugués, etc.) se ignoran; si no viene audio, se deja pasar.
   if (!isAllowedAutoDlAudio(ep.audioLocale)) {
     console.log(`[Crunchy-automatic] Omitido ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}): audio ${ep.audioLocale} fuera de ja-JP/es-419/es-ES.`)
+    return false
+  }
+  // Sin subtítulos en español todavía: no encolar ni marcar como visto; se espera a los subs.
+  if (lacksSpanishSubs(ep)) {
+    console.log(`[Crunchy-automatic] En espera ${ep.series || ''} Ep ${ep.epNum ?? ''} (${ep.id}): sin subtítulos en español (solo ${(ep.subLocales || []).join(', ')}).`)
     return false
   }
   if (String(loadDeliveryStats().lastDetected?.episodeId || '') !== String(ep.id)) recordAutoDlDetection(ep)
@@ -1490,7 +1506,7 @@ async function handler(m, { conn, command, args, isOwner }) {
       }
       const list = res.queued.map(ep => `• ${ep.series || ep.id} Ep ${ep.epNum ?? ''} (\`${ep.id}\`)`).join('\n')
       return conn.sendMessage(m.chat, {
-        text: `🔄 *Recuperación de episodios*\n\nRevisados: *${res.checked}*\nEncolados: *${res.queued.length}*\nYa gestionados: *${res.alreadyHandled}*\nRechazados (audio no permitido, cola llena o en enfriamiento): *${res.rejected}*${list ? `\n\n${list}` : ''}`,
+        text: `🔄 *Recuperación de episodios*\n\nRevisados: *${res.checked}*\nEncolados: *${res.queued.length}*\nYa gestionados: *${res.alreadyHandled}*\nRechazados (audio no permitido, sin subs en español, cola llena o en enfriamiento): *${res.rejected}*${list ? `\n\n${list}` : ''}`,
       }, { quoted: m })
     } catch (err) {
       return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
@@ -1536,6 +1552,9 @@ async function handler(m, { conn, command, args, isOwner }) {
         || (String(detected?.id || '').toLowerCase() === lower ? detected : null)
       if (!ep?.id) {
         lines.push(`❌ \`${rawId}\`: no lo encontré entre los últimos 50 episodios de Crunchyroll.`); continue
+      }
+      if (lacksSpanishSubs(ep)) {
+        lines.push(`⏸ \`${rawId}\`: aún no tiene subtítulos en español (solo ${(ep.subLocales || []).join(', ')}). Se descargará cuando lleguen.`); continue
       }
       if (queue.length >= MAX_QUEUE) {
         lines.push(`⛔ \`${rawId}\`: la cola está llena (${MAX_QUEUE}). Espera a que baje.`); continue
@@ -1621,7 +1640,31 @@ async function handler(m, { conn, command, args, isOwner }) {
   }
 
   if (sub && !(action === 'dl' && command === 'cr')) {
-    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*, *.cr -requeue <ID>*, *.cr -sync [n]*.' }, { quoted: m })
+    return conn.sendMessage(m.chat, {
+      text: [
+        '💡 *Comandos de Crunchy-automatic*',
+        '',
+        '✏️ *Ejemplos*',
+        '• *.cr -dl*',
+        '• *.cr -on 120363240729608322@g.us*',
+        '• *.cr -off 120363240729608322@g.us*',
+        '• *.cr -test GE00389708JAJP*',
+        '• *.cr -requeue GE00389708JAJP*',
+        '• *.cr -sync 20*',
+        '',
+        '📊 *Estado*',
+        '• *.cr -dl* — estado y grupos',
+        '',
+        '⚙️ *Configuración*',
+        '• *.cr -on [ID del grupo]* — activar la auto-descarga',
+        '• *.cr -off [ID del grupo]* — desactivarla',
+        '',
+        '📥 *Descargas*',
+        '• *.cr -test [ID]* — probar la descarga de un episodio',
+        '• *.cr -requeue <ID>* — reencolar un episodio por ID',
+        '• *.cr -sync [n]* — encolar los episodios no gestionados entre los últimos n (1-50, por defecto 20)',
+      ].join('\n'),
+    }, { quoted: m })
   }
 
   const status = await buildAutoDlStatus(m, conn)
