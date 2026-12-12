@@ -2557,6 +2557,9 @@ async function checkAndSend(conn, manual = false) {
 
   console.log(`[CR-Notify] Revisión ${manual ? 'manual' : 'programada'} iniciada | Destinos: ${initialJids.length}`)
   cronRunning = true
+  // Señal para Crunchy-automatic: no arrancar descargas mientras este ciclo está activo.
+  globalThis.__crNotifyBusy = true
+  globalThis.__crNotifyBusySince = Date.now()
   const cycleStartedAt = Date.now()
   _stats.lastCheckAt = cycleStartedAt
   const deep = manual || (cycleStartedAt - (_stats.lastDeepScanAt || 0) >= DEEP_SCAN_INTERVAL_MS)
@@ -2691,6 +2694,7 @@ async function checkAndSend(conn, manual = false) {
     })
   } finally {
     cronRunning = false
+    globalThis.__crNotifyBusy = false
   }
 }
 
