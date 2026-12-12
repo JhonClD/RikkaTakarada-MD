@@ -43,6 +43,8 @@ const BOARD_OP_TIMEOUT_MS = 30_000       // tablero de progreso: nunca debe colg
 const STUCK_JOB_MS = 6 * 60 * 60_000     // el watchdog libera un trabajo colgado tras 6 h
 const RETRY_BACKOFF_MS = [60_000, 3 * 60_000, 10 * 60_000]
 const MAX_RETRY_ROUNDS = 2               // rondas extra tras el enfriamiento de 6 h
+const CATCHUP_LIMIT = 20                 // episodios recientes que se revisan al arrancar (como /crlist 20)
+const CATCHUP_RETRY_DELAYS_MS = [45_000, 2 * 60_000, 5 * 60_000] // 1.er intento a los 45 s; reintenta si Crunchyroll falla
 
 // Estado global: sobrevive a recargas del plugin.
 const runtime = globalThis.__crAutoDl ??= {
@@ -1143,10 +1145,62 @@ function scheduleWorkerRun(delayMs = WORKER_INTERVAL_MS) {
   runtime.timer.unref?.()
 }
 
+// Recuperación tras estar apagado: pide los últimos N episodios (lo mismo que /crlist N)
+// y encola por ID los que aún no se gestionaron. "Gestionado" = ya está en la lista de
+// vistos, en el historial de entregas, en cola o en enfriamiento tras un fallo.
+async function catchUpMissedEpisodes({ limit = CATCHUP_LIMIT, seedIfFirstRun = true } = {}) {
+  const cfg = loadCfg()
+  if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return { skipped: 'disabled' }
+  await waitForNotifyIdle()
+  const episodes = (await (globalThis.__crAutoDlGetLatest || getLatestEpisodes)(limit)) || []
+  const result = { checked: episodes.length, queued: [], alreadyHandled: 0, rejected: 0, seeded: false }
+  if (!episodes.length) return result
+
+  const seenList = loadAutoDlSeen()
+  const handled = new Set((seenList || []).map(String))
+  for (const delivery of loadDeliveryStats().deliveries) {
+    if (delivery?.episodeId) handled.add(String(delivery.episodeId))
+  }
+  // Primera vez (sin historial alguno): sembrar en silencio para no bajar 20 episodios viejos.
+  if (seedIfFirstRun && !handled.size) {
+    saveAutoDlSeen(episodes.map(ep => String(ep.id)))
+    result.seeded = true
+    return result
+  }
+  // El browse viene del más nuevo al más viejo; se encola del más viejo al más nuevo.
+  for (const ep of [...episodes].reverse()) {
+    if (!ep?.id) continue
+    const id = String(ep.id)
+    if (handled.has(id)) { result.alreadyHandled++; continue }
+    // enqueueAutoDl vuelve a validar cola, enfriamiento, audio permitido y cola llena.
+    if (enqueueAutoDl({ type: 'episode', key: `catchup:${id}`, episode: ep }) === true) result.queued.push(ep)
+    else result.rejected++
+  }
+  return result
+}
+
+function scheduleStartupCatchUp(attempt = 0) {
+  if (runtime.catchUpDone || attempt >= CATCHUP_RETRY_DELAYS_MS.length) return
+  const timer = setTimeout(async () => {
+    try {
+      const res = await catchUpMissedEpisodes({ seedIfFirstRun: true })
+      runtime.catchUpDone = true
+      if (res.skipped) console.log('[Crunchy-automatic] Recuperación al arrancar omitida: auto-descarga desactivada o sin grupos.')
+      else if (res.seeded) console.log(`[Crunchy-automatic] Recuperación al arrancar: primera vez, ${res.checked} episodios marcados como vistos (sin descargar).`)
+      else console.log(`[Crunchy-automatic] Recuperación al arrancar: ${res.checked} revisados, ${res.queued.length} encolados, ${res.alreadyHandled} ya gestionados, ${res.rejected} rechazados.`)
+    } catch (err) {
+      console.warn(`[Crunchy-automatic] Recuperación al arrancar falló (intento ${attempt + 1}): ${err?.message || err}`)
+      scheduleStartupCatchUp(attempt + 1)
+    }
+  }, CATCHUP_RETRY_DELAYS_MS[attempt])
+  timer.unref?.()
+}
+
 function startAutoDlWorker() {
   if (runtime.started) return
   runtime.started = true
   scheduleWorkerRun()
+  scheduleStartupCatchUp()
   if (!runtime.watchdogTimer) {
     runtime.watchdogTimer = setInterval(() => {
       if (!runtime.started) return
@@ -1423,6 +1477,26 @@ async function handler(m, { conn, command, args, isOwner }) {
     }
   }
 
+  if (action === 'sync' || action === 'recuperar') {
+    const parsed = args[1] === undefined ? CATCHUP_LIMIT : Number(args[1])
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      return conn.sendMessage(m.chat, { text: '💡 Uso: *.cr -sync [número]* (1-50, por defecto 20)\nRevisa los últimos episodios y encola los que no se hayan gestionado (compara por ID).' }, { quoted: m })
+    }
+    const limit = Math.min(50, parsed)
+    try {
+      const res = await catchUpMissedEpisodes({ limit, seedIfFirstRun: false })
+      if (res.skipped) {
+        return conn.sendMessage(m.chat, { text: '⛔ La auto-descarga está desactivada o no hay grupos configurados (*.cr -on*).' }, { quoted: m })
+      }
+      const list = res.queued.map(ep => `• ${ep.series || ep.id} Ep ${ep.epNum ?? ''} (\`${ep.id}\`)`).join('\n')
+      return conn.sendMessage(m.chat, {
+        text: `🔄 *Recuperación de episodios*\n\nRevisados: *${res.checked}*\nEncolados: *${res.queued.length}*\nYa gestionados: *${res.alreadyHandled}*\nRechazados (audio no permitido, cola llena o en enfriamiento): *${res.rejected}*${list ? `\n\n${list}` : ''}`,
+      }, { quoted: m })
+    } catch (err) {
+      return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
+    }
+  }
+
   if (action === 'requeue' || action === 'reencolar' || action === 're') {
     const ids = [...new Set(args.slice(1).join(' ').split(/[\s,;]+/)
       .map(v => v.replace(/[`'"]/g, '').trim()).filter(Boolean))]
@@ -1547,14 +1621,14 @@ async function handler(m, { conn, command, args, isOwner }) {
   }
 
   if (sub && !(action === 'dl' && command === 'cr')) {
-    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*, *.cr -requeue <ID>*.' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '💡 Comandos: *.cr -dl* (estado y grupos), *.cr -on [ID del grupo]*, *.cr -off [ID del grupo]*, *.cr -test [ID]*, *.cr -requeue <ID>*, *.cr -sync [n]*.' }, { quoted: m })
   }
 
   const status = await buildAutoDlStatus(m, conn)
   return conn.sendMessage(m.chat, { text: status }, { quoted: m })
 }
 
-handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'cr -requeue <id>', 'crdl [on|off|clear|test [id]|requeue <id>]']
+handler.help = ['cr -dl', 'cr -on', 'cr -off', 'cr -test [id]', 'cr -requeue <id>', 'cr -sync [n]', 'crdl [on|off|clear|test [id]|requeue <id>|sync [n]]']
 handler.tags = ['anime']
 handler.command = /^(crdl|cr)$/i
 
