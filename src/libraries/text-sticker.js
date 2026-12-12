@@ -23,21 +23,25 @@ const MEME_FONT_FILE = path.join(
 const MEME_FONT = 'Anton';
 
 // Sin fuente de emoji en el host, sharp/pango dibuja el codepoint (01F426).
-// Se descarga Noto Color Emoji una sola vez a ~/.local/share/fonts.
+// Se descarga Twemoji (estilo X/Twitter) una sola vez a ~/.local/share/fonts.
 let emojiFontReady = null;
 function ensureEmojiFont() {
   if (!emojiFontReady) {
     emojiFontReady = (async () => {
       try {
         const dir = path.join(os.homedir(), '.local', 'share', 'fonts');
-        const dest = path.join(dir, 'NotoColorEmoji.ttf');
+        const dest = path.join(dir, 'TwitterColorEmoji-SVGinOT.ttf');
+        fs.mkdirSync(dir, { recursive: true });
+        // Noto ganaría el fallback de fontconfig; fuera para que mande Twemoji.
+        fs.rmSync(path.join(dir, 'NotoColorEmoji.ttf'), { force: true });
         if (!fs.existsSync(dest)) {
-          const res = await fetch('https://raw.githubusercontent.com/googlefonts/noto-emoji/main/2D/fonts/NotoColorEmoji.ttf', { signal: AbortSignal.timeout(60_000) });
+          const res = await fetch('https://github.com/13rac1/twemoji-color-font/releases/download/v15.1.0/TwitterColorEmoji-SVGinOT-Linux-15.1.0.tar.gz', { signal: AbortSignal.timeout(120_000) });
           if (!res.ok) return;
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length < 1_000_000) return;
-          fs.mkdirSync(dir, { recursive: true });
-          fs.writeFileSync(dest, buf);
+          const tarball = path.join(os.tmpdir(), 'twemoji-color-font.tar.gz');
+          fs.writeFileSync(tarball, Buffer.from(await res.arrayBuffer()));
+          await new Promise((resolve) => execFile('tar', ['xzf', tarball, '-C', os.tmpdir()], () => resolve()));
+          const extracted = path.join(os.tmpdir(), 'TwitterColorEmoji-SVGinOT-Linux-15.1.0', 'TwitterColorEmoji-SVGinOT.ttf');
+          if (fs.existsSync(extracted)) fs.copyFileSync(extracted, dest);
         }
         await new Promise((resolve) => execFile('fc-cache', ['-f', dir], () => resolve()));
       } catch {}
@@ -52,7 +56,7 @@ const MEME_MARGIN = 0.025;
 const SIZE = 512;
 const MAX_STICKER_BYTES = 1024 * 1024;
 const QUALITIES = [85, 70, 50];
-const FONT = 'Segoe UI,Arial,DejaVu Sans,Noto Sans Symbols 2,Noto Color Emoji,Sans';
+const FONT = 'Segoe UI,Arial,DejaVu Sans,Noto Sans Symbols 2,Twitter Color Emoji,Noto Color Emoji,Sans';
 const INVISIBLES = /[\u0000-\u0009\u000B-\u001F\u007F\u200B-\u200F\uFEFF]/g;
 const NAME_COLORS = ['#25d366', '#53bdeb', '#ff7eb6', '#ffb02e', '#a78bfa', '#f15c6d', '#06cf9c', '#ff9f43', '#7ad3ff', '#e9a1ff'];
 
@@ -131,7 +135,7 @@ async function toSticker(png, meta) {
 }
 
 export async function bratSticker(text, meta) {
-  const label = await renderText(`<span foreground="#000000">${escape(text)}</span>`, { font: 'Arial,DejaVu Sans,Noto Sans Symbols 2,Noto Color Emoji', width: BRAT_BOX, height: BRAT_BOX, wrap: 'word' });
+  const label = await renderText(`<span foreground="#000000">${escape(text)}</span>`, { font: 'Arial,DejaVu Sans,Noto Sans Symbols 2,Twitter Color Emoji,Noto Color Emoji', width: BRAT_BOX, height: BRAT_BOX, wrap: 'word' });
   const blurred = await sharp(label.data).blur(BRAT_BLUR).png().toBuffer();
   const png = await sharp({ create: { width: SIZE, height: SIZE, channels: 4, background: '#ffffff' } })
     .composite([{ input: blurred, left: Math.round((SIZE - label.width) / 2), top: Math.round((SIZE - label.height) / 2) }])
