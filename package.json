@@ -63,6 +63,7 @@
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
     "readline-sync": "^1.4.10",
+    "sharp": "^0.35.6",
     "syntax-error": "^1.4.0",
     "tough-cookie": "^5.1.2",
     "undici": "^6.29.1",
