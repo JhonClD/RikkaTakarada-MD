@@ -16,12 +16,38 @@ import { Jimp } from 'jimp'
 import { fileTypeFromBuffer } from 'file-type'
 import pb from 'protobufjs/minimal.js'
 import { writeRandomPadMax16, generateMessageIDV2 } from 'baileys'
+import { DATA_DIR } from '../../src/funcion/paths.js'
 
 const Writer = pb.Writer || pb.default?.Writer
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const COOLDOWN_MS = 8000
 const cooldowns = (global.__themeCooldowns ||= new Map())
+
+// Estado del último tema conocido por grupo (el que puso el bot o el que
+// se vio llegar): WhatsApp no deja consultar el tema actual, así que
+// /theme get muestra lo último registrado aquí.
+const THEME_STATE_FILE = path.join(DATA_DIR, 'theme-state.json')
+const THEME_IMAGES_DIR = path.join(DATA_DIR, 'theme-images')
+const loadThemeState = () => { try { return JSON.parse(fs.readFileSync(THEME_STATE_FILE, 'utf8')) } catch { return {} } }
+const saveThemeState = (state) => {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+  fs.writeFileSync(THEME_STATE_FILE, JSON.stringify(state, null, 2))
+}
+const recordTheme = (chat, info, imageBuffer = null) => {
+  const state = loadThemeState()
+  const entry = { ...info, at: new Date().toISOString() }
+  if (imageBuffer?.length) {
+    fs.mkdirSync(THEME_IMAGES_DIR, { recursive: true })
+    const file = path.join(THEME_IMAGES_DIR, `${chat.replace(/[^0-9]/g, '')}.jpg`)
+    fs.writeFileSync(file, imageBuffer)
+    entry.imageFile = file
+  }
+  state[chat] = entry
+  saveThemeState(state)
+  return entry
+}
+const GET_WORDS = new Set(['get', 'ver', 'actual', 'info', 'obtener'])
 
 // Esquemas REALES de WhatsApp (los de Aethero para morado/negro/rojo/
 // amarillo/naranja/blanco no existen y el cliente los ignoraba: por eso
@@ -220,6 +246,7 @@ const HELP = (p) => [
   `╵ ${p}tema ‹foto›  ›  responde o envía una imagen`,
   `╵ ${p}tema ‹url›  ›  imagen desde un enlace`,
   `╵ ${p}tema reset  ›  restablecer`,
+  `╵ ${p}tema get  ›  ver el tema o la imagen actual`,
   '╵',
   `╵ Colores: ${Object.keys(COLOR_PRESETS).join(', ')}`,
   '╰╶╴──────╶╴─╶╴◯',
@@ -235,6 +262,17 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
 
   if (!q && !source) return m.reply(HELP(usedPrefix))
 
+  if (GET_WORDS.has(q.toLowerCase())) {
+    const entry = loadThemeState()[m.chat]
+    if (!entry) return m.reply('ⓘ Todavía no tengo registrado el tema de este grupo.\n> WhatsApp no deja consultarlo: se registra cuando el bot lo pone o cuando llega un cambio. Pon uno con /tema y luego /tema get lo muestra.')
+    const when = entry.at ? new Date(entry.at).toLocaleString('es-PE', { timeZone: 'America/Lima' }) : '—'
+    const caption = `╭○ *Tema actual del grupo*\n╵ ${entry.label || entry.type || '—'}\n╵ Registrado: ${when}\n╰╶╴──────╶╴─╶╴◯`
+    if (entry.imageFile && fs.existsSync(entry.imageFile)) {
+      return conn.sendMessage(m.chat, { image: fs.readFileSync(entry.imageFile), caption }, { quoted: m })
+    }
+    return m.reply(caption)
+  }
+
   const wait = (cooldowns.get(m.chat) || 0) + COOLDOWN_MS - Date.now()
   if (wait > 0) return m.reply(`ⓘ Espera ${Math.ceil(wait / 1000)}s antes de cambiar el tema otra vez.`)
   cooldowns.set(m.chat, Date.now())
@@ -247,10 +285,13 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
     const preset = COLOR_PRESETS[key]
     const hex = preset?.hex || parseColor(q)
     let label
+    let recordInfo = null
+    let recordImage = null
 
     if (RESET_WORDS.has(q.toLowerCase())) {
       themePayload.clearTheme = true
       label = 'tema predeterminado'
+      recordInfo = { type: 'reset', label }
     } else if (hex) {
       if (preset?.scheme) {
         // Solo las burbujas (esquema de color): el fondo queda como está,
@@ -258,12 +299,14 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
         // muestra el nombre de la paleta (p. ej. Red@Tonal).
         themePayload.colorSchemeId = preset.scheme
         label = `${key} (${preset.scheme})`
+        recordInfo = { type: 'preset', label, scheme: preset.scheme, hex: preset.hex }
       } else {
         // Hex sin predefinido: no hay esquema para un color arbitrario,
         // solo se puede poner el fondo sólido.
         const argb = (0xff000000 | parseInt(hex, 16)) >>> 0
         themePayload.solidColor = { backgroundLightArgb: argb, backgroundDarkArgb: argb, isDoodleEnabled: true }
         label = `#${hex.toUpperCase()}`
+        recordInfo = { type: 'solid', label, hex }
       }
     } else if (source || urlMatch) {
       let raw
@@ -286,6 +329,8 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
       const up = await uploadWallpaper(conn, img)
       themePayload.customImage = { ...up, dimLevel: 0 }
       label = source ? 'fondo con imagen' : 'fondo desde enlace'
+      recordInfo = { type: 'image', label }
+      recordImage = img
     } else {
       cooldowns.delete(m.chat)
       await react('❌')
@@ -321,6 +366,7 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
       }],
     })
 
+    if (recordInfo) { try { recordTheme(m.chat, recordInfo, recordImage) } catch {} }
     await react('✅')
     return m.reply(`✓ Tema del grupo actualizado: *${label}*.`)
   } catch (e) {
@@ -331,7 +377,19 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
   }
 }
 
-handler.help = ['tema <#hex / color / foto / url / reset>']
+// Si llega un cambio de tema de otro miembro y el mensaje trae los campos,
+// se registra para que /theme get lo refleje.
+handler.all = async function (m) {
+  try {
+    if (!m?.isGroup || !m.message) return
+    const raw = JSON.stringify(m.message)
+    if (!/colorSchemeId|chat-wallpaper|chatTheme/i.test(raw)) return
+    const scheme = raw.match(/"colorSchemeId"\s*:\s*"([^"]+)"/)?.[1]
+    if (scheme) recordTheme(m.chat, { type: 'preset', label: scheme, scheme })
+  } catch {}
+}
+
+handler.help = ['tema <#hex / color / foto / url / reset / get>']
 handler.tags = ['group']
 handler.command = ['tema', 'theme', 'settheme', 'temagc', 'fondo', 'wallpaper']
 handler.group = true
