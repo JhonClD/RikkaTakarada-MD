@@ -141,6 +141,36 @@ export const encryptChatWallpaper = (imgBuf) => {
   }
 }
 
+
+// Inverso del cifrado: baja el .enc del directPath y recupera la imagen
+// del fondo que puso cualquier miembro (así /theme get la devuelve).
+export const decryptChatWallpaper = (encFile, mediaKey) => {
+  const expanded = Buffer.from(
+    crypto.hkdfSync('sha256', Buffer.from(mediaKey), Buffer.alloc(32), Buffer.from('WhatsApp Chat Wallpaper Keys'), 112)
+  )
+  const iv = expanded.subarray(0, 16)
+  const cipherKey = expanded.subarray(16, 48)
+  const enc = encFile.subarray(0, encFile.length - 10)
+  const decipher = crypto.createDecipheriv('aes-256-cbc', cipherKey, iv)
+  return Buffer.concat([decipher.update(enc), decipher.final()])
+}
+
+const downloadWallpaperImage = async (customImage) => {
+  const { directPath, mediaKey } = customImage || {}
+  if (!directPath || !mediaKey) return null
+  const hosts = ['mmg.whatsapp.net', 'mmg-fna.whatsapp.net']
+  for (const host of hosts) {
+    try {
+      const res = await axios.get(`https://${host}${directPath}`, {
+        responseType: 'arraybuffer', timeout: 30000, maxContentLength: MAX_IMAGE_BYTES + 1024,
+        validateStatus: (s) => s >= 200 && s < 300,
+      })
+      return decryptChatWallpaper(Buffer.from(res.data), mediaKey)
+    } catch {}
+  }
+  return null
+}
+
 const uploadDirectWallpaperMms = async (conn, encFile, fileEncSha256) => {
   const mediaConn =
     (await conn.refreshMediaConn?.(false).catch(() => null)) ||
@@ -264,7 +294,7 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
 
   if (GET_WORDS.has(q.toLowerCase())) {
     const entry = loadThemeState()[m.chat]
-    if (!entry) return m.reply('ⓘ Todavía no tengo registrado el tema de este grupo.\n> WhatsApp no deja consultarlo: se registra cuando el bot lo pone o cuando llega un cambio. Pon uno con /tema y luego /tema get lo muestra.')
+    if (!entry) return m.reply('ⓘ Todavía no tengo registrado el tema de este grupo.\n> WhatsApp no deja consultarlo: se registra cuando el bot lo pone o cuando llega un cambio. Vuelve a aplicar el tema desde WhatsApp (o ponlo con /tema) y el bot lo captura; luego /tema get te lo devuelve, imagen incluida.')
     const when = entry.at ? new Date(entry.at).toLocaleString('es-PE', { timeZone: 'America/Lima' }) : '—'
     const caption = `╭○ *Tema actual del grupo*\n╵ ${entry.label || entry.type || '—'}\n╵ Registrado: ${when}\n╰╶╴──────╶╴─╶╴◯`
     if (entry.imageFile && fs.existsSync(entry.imageFile)) {
@@ -377,16 +407,29 @@ const handler = async (m, { conn, args, text, usedPrefix, isAdmin, isOwner }) =>
   }
 }
 
-// Si llega un cambio de tema de otro miembro y el mensaje trae los campos,
-// se registra para que /theme get lo refleje.
+// Si llega un cambio de tema de cualquier miembro, se registra (y si es
+// imagen, se descarga y descifra) para que /theme get lo devuelva. Es la
+// única vía para obtener un fondo que el bot no puso: WhatsApp no deja
+// consultar el tema actual, solo avisa cuando cambia.
 handler.all = async function (m) {
   try {
-    if (!m?.isGroup || !m.message) return
-    const raw = JSON.stringify(m.message)
-    if (!/colorSchemeId|chat-wallpaper|chatTheme/i.test(raw)) return
-    const scheme = raw.match(/"colorSchemeId"\s*:\s*"([^"]+)"/)?.[1]
-    if (scheme) recordTheme(m.chat, { type: 'preset', label: scheme, scheme })
-  } catch {}
+    if (!m?.isGroup) return
+    const setting = m.message?.protocolMessage?.chatThemeSetting
+    if (!setting) return
+    if (setting.clearTheme) return recordTheme(m.chat, { type: 'reset', label: 'tema predeterminado' })
+    if (setting.customImage?.directPath) {
+      const img = await downloadWallpaperImage(setting.customImage).catch(() => null)
+      return recordTheme(m.chat, { type: 'image', label: 'fondo con imagen' }, img)
+    }
+    if (setting.colorSchemeId) return recordTheme(m.chat, { type: 'preset', label: setting.colorSchemeId, scheme: setting.colorSchemeId })
+    if (setting.solidColor) {
+      const argb = setting.solidColor.backgroundLightArgb ?? setting.solidColor.backgroundDarkArgb
+      const hex = typeof argb === 'number' ? (argb & 0xffffff).toString(16).padStart(6, '0') : null
+      return recordTheme(m.chat, { type: 'solid', label: hex ? `#${hex.toUpperCase()}` : 'fondo de color sólido', hex })
+    }
+    if (setting.stockImage) return recordTheme(m.chat, { type: 'stock', label: 'imagen de la galería de WhatsApp' })
+    if (setting.defaultWallpaper) return recordTheme(m.chat, { type: 'default', label: 'fondo predeterminado' })
+  } catch (e) { console.error('[tema] captura:', e?.message || e) }
 }
 
 handler.help = ['tema <#hex / color / foto / url / reset / get>']
