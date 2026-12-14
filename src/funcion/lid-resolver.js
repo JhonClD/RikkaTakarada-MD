@@ -1167,6 +1167,19 @@ export async function findUserByQuery(rawQuery, conn, chat) {
   if (waMe) {
     query = waMe[1]
     if (/^\d{5,15}$/.test(query)) {
+      if (typeof c?.onWhatsApp === 'function') {
+        try {
+          const res = await withTimeout(c.onWhatsApp(query), 8000)
+          const first = Array.isArray(res) ? res[0] : res
+          if (!first?.exists) {
+            return {
+              targetJid: null,
+              hints: { error: `El número \`+${query}\` no existe en WhatsApp o está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/51${query}\`.` },
+              matches: [],
+            }
+          }
+        } catch {}
+      }
       return {
         targetJid: `${query}@s.whatsapp.net`,
         hints: { candidateJids: [`${query}@s.whatsapp.net`], sources: ['wa_me_numero'] },
