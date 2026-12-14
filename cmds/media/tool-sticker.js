@@ -166,7 +166,7 @@ function cachedViewOnce(target) {
   if (hit && Date.now() - hit.at <= 24 * 60 * 60 * 1000) return hit;
   // Historial del bot (msgStore de index.js, como Aethero): el mensaje original
   // completo por chat:id, antes de que WhatsApp quite la URL al citarlo.
-  const store = global.msgStore;
+  const store = global.msgStore; console.log('[viewonce] lookup', target?.id, target?.chat, 'store', store?.size, store ? [...store.keys()].slice(-3).join(',') : 'sin-store');
   if (store && target?.id) {
     let original = store.get(`${target.chat}:${target.id}`);
     if (!original) for (const [k, v] of store) if (k.endsWith(':' + target.id)) { original = v; break; }
