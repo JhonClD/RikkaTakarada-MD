@@ -554,7 +554,88 @@ async function fetchFromJikan(queryText, { strictMatch = false } = {}) {
   };
 }
 
+
+// ====================== MAL OFICIAL (primera fuente) ======================
+// API oficial de MyAnimeList con el Client ID que ya vive en el host
+// (tmp/cr-notify/mal-client-id.txt, el mismo de Crunchyroll-notify) o
+// MAL_CLIENT_ID. Sin Client ID o si MAL falla, se sigue con AniList/Jikan.
+let malClientIdCache;
+function malClientId() {
+  if (malClientIdCache !== undefined) return malClientIdCache;
+  malClientIdCache = (process.env.MAL_CLIENT_ID || '').trim() || null;
+  if (!malClientIdCache) {
+    try { malClientIdCache = fs.readFileSync('tmp/cr-notify/mal-client-id.txt', 'utf8').trim() || null; } catch {}
+  }
+  return malClientIdCache;
+}
+
+async function fetchFromMAL(queryText, { strictMatch = false } = {}) {
+  const clientId = malClientId();
+  if (!clientId) return null;
+  const queries = normalizeSearchQueries(queryText).slice(0, 2);
+  const byId = new Map();
+  let bestPick = null;
+  const fields = 'title,alternative_titles,main_picture,synopsis,mean,rank,popularity,num_episodes,average_episode_duration,status,start_season,media_type,genres,studios';
+  for (const q of queries) {
+    try {
+      const { data } = await axios.get('https://api.myanimelist.net/v2/anime', {
+        params: { q, limit: 20, fields },
+        timeout: 15000,
+        headers: { 'X-MAL-CLIENT-ID': clientId },
+        httpsAgent,
+      });
+      for (const entry of data?.data || []) {
+        const item = entry?.node;
+        if (!item?.id || byId.has(item.id)) continue;
+        const alt = item.alternative_titles || {};
+        byId.set(item.id, {
+          id: item.id,
+          title: { romaji: item.title, english: alt.en || null, native: alt.ja || null, userPreferred: item.title },
+          synonyms: Array.isArray(alt.synonyms) ? alt.synonyms : [],
+          format: String(item.media_type || '').toUpperCase() || null,
+          status: item.status === 'currently_airing' ? 'RELEASING' : (item.status === 'not_yet_aired' ? 'NOT_YET_RELEASED' : 'FINISHED'),
+          popularity: Number(item.popularity) || 0,
+          season: item.start_season?.season ? String(item.start_season.season).toUpperCase() : null,
+          seasonYear: item.start_season?.year || null,
+          episodes: item.num_episodes || null,
+          duration: item.average_episode_duration ? Math.round(item.average_episode_duration / 60) : null,
+          averageScore: item.mean ? Math.round(item.mean * 10) : null,
+          description: item.synopsis || null,
+          genres: Array.isArray(item.genres) ? item.genres.map(g => g?.name).filter(Boolean) : [],
+          studios: Array.isArray(item.studios) ? item.studios.map(s => ({ name: s?.name })).filter(s => s.name) : [],
+          images: { jpg: { large_image_url: item.main_picture?.large || item.main_picture?.medium, image_url: item.main_picture?.medium } },
+        });
+      }
+      bestPick = pickBestAnimeMatch([...byId.values()], queryText);
+      if (bestPick?.isStrongMatch) break;
+    } catch (error) {
+      console.warn(`[animeinfo] MAL falló para "${q}":`, error.message);
+      return null;
+    }
+  }
+  if (!bestPick?.media || !bestPick.hasTitleMatch) return null;
+  if (strictMatch && !bestPick.hasTitleMatch) return null;
+  const m = bestPick.media;
+  return {
+    title: { romaji: m.title.romaji, english: m.title.english, native: m.title.native },
+    description: m.description,
+    episodes: m.episodes,
+    duration: m.duration,
+    status: m.status,
+    season: m.season,
+    seasonYear: m.seasonYear,
+    seasonNumber: resolveSeasonNumber({ title: m.title, format: m.format, relations: { edges: [] } }),
+    averageScore: m.averageScore,
+    genres: m.genres,
+    studios: m.studios,
+    format: m.format,
+    images: m.images,
+  };
+}
+
 async function fetchFromAniList(queryText, { strictMatch = false } = {}) {
+  const malResult = await fetchFromMAL(queryText, { strictMatch });
+  if (malResult) return malResult;
   const queries = normalizeSearchQueries(queryText);
   const byId = new Map();
   let firstAniListResult = null;
