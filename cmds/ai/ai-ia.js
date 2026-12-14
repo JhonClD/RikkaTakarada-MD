@@ -782,17 +782,42 @@ defineCommand(['test', 'probar', 'ping'], cmdTest, { owner: true });
 
 // ─── Chat ───────────────────────────────────────────────────────────────────
 
-async function runChat(ctx, input, quotedText) {
+// Visión: imagen propia o citada -> Gemini (clave gratis de AI Studio).
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+function imageSourceOf(m) {
+  for (const src of [m.quoted, m]) {
+    if (!src) continue;
+    const type = String(src.type || src.mtype || '');
+    const mime = String(src.mimetype || src.msg?.mimetype || src.content?.mimetype || '');
+    if (type === 'imageMessage' || (type === 'documentMessage' && /^image\//i.test(mime))) return src;
+  }
+  return null;
+}
+async function imageDataUrl(src) {
+  const buf = await src.download();
+  const buffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+  if (!buffer.length) throw new Error('No se pudo descargar la imagen.');
+  if (buffer.length > MAX_IMAGE_BYTES) throw new Error('La imagen supera los 8 MB.');
+  const mime = String(src.mimetype || src.msg?.mimetype || src.content?.mimetype || 'image/jpeg');
+  return `data:${mime};base64,${buffer.toString('base64')}`;
+}
+
+async function runChat(ctx, input, quotedText, imageSrc = null) {
   const { m, conn, key, session, config, p } = ctx;
 
   // Un mensaje a la vez por usuario: evita que dos respuestas pisen el historial.
   if (busy.has(key)) return m.reply('⏳ Todavía estoy respondiendo tu mensaje anterior, dame un momento.');
 
-  const providerName = session.provider || config.defaultProvider || 'freeai';
+  const providerName = imageSrc ? 'gemini' : (session.provider || config.defaultProvider || 'freeai');
   const provider = resolveProvider(providerName, config) || resolveProvider('freeai', config);
-  const model = session.model
-    || (provider.name === config.defaultProvider ? config.defaultModel : '')
-    || provider.model;
+  const model = imageSrc
+    ? provider.model
+    : (session.model
+      || (provider.name === config.defaultProvider ? config.defaultModel : '')
+      || provider.model);
+  if (imageSrc && !provider.apiKey) {
+    return m.reply(`Para ver imágenes uso *Gemini* y aún no tiene clave. Owner: clave gratis en aistudio.google.com/apikey y luego *${p} -key gemini <clave>* en privado.`);
+  }
   if (!provider.keyless && !provider.apiKey) {
     return m.reply(`*${provider.name}* necesita clave API y aún no tiene. Cambia con *${p} -use freeai* o pide al owner que ponga la clave.`);
   }
@@ -804,23 +829,34 @@ async function runChat(ctx, input, quotedText) {
         : `Explica o responde a este mensaje:\n"""\n${quote}\n"""`)
     : input;
 
+  let userContent = userPrompt;
+  if (imageSrc) {
+    try {
+      userContent = [
+        { type: 'text', text: input || 'Describe esta imagen.' },
+        { type: 'image_url', image_url: { url: await imageDataUrl(imageSrc) } },
+      ];
+    } catch (e) {
+      return m.reply(`ⓘ ${e.message || e}`);
+    }
+  }
   const messages = [
     { role: 'system', content: systemPrompt(session) },
     ...session.messages,
-    { role: 'user', content: userPrompt },
+    { role: 'user', content: userContent },
   ];
 
   busy.add(key);
   const stopTyping = startTyping(conn, m.chat);
   try {
-    const attempts = buildAttempts(provider, model, session, config);
+    const attempts = imageSrc ? [{ provider, model }] : buildAttempts(provider, model, session, config);
     const { raw, formatted, provider: used } = await runChain(attempts, messages);
 
     // Releer la sesión: pudo cambiar (-use, -system) mientras la IA respondía.
     const live = getSession(key);
     live.messages = [
       ...live.messages,
-      { role: 'user', content: userPrompt },
+      { role: 'user', content: imageSrc ? `[imagen] ${input || 'Describe esta imagen.'}` : userPrompt },
       { role: 'assistant', content: stripThinkingTags(raw).trim() },
     ];
     saveSession(key, live);
@@ -877,11 +913,12 @@ const handler = async (m, { conn, text, usedPrefix, command, isOwner }) => {
     return entry.run(ctx);
   }
 
-  if (!input && !quotedText) return cmdHelp(ctx);
+  const imageSrc = imageSourceOf(m);
+  if (!input && !quotedText && !imageSrc) return cmdHelp(ctx);
   if (input.length > MAX_INPUT_CHARS) {
     return m.reply(`Tu mensaje es muy largo (${input.length} caracteres, máx. ${MAX_INPUT_CHARS}). Resúmelo o divídelo.`);
   }
-  return runChat(ctx, input, quotedText);
+  return runChat(ctx, input, quotedText, imageSrc);
 };
 
 handler.help = ['ia <pregunta>', 'ia -list', 'ia -use <proveedor> [modelo]', 'ia -system <texto>', 'ia reset'];
