@@ -1164,7 +1164,16 @@ export async function findUserByQuery(rawQuery, conn, chat) {
 
   // Enlaces wa.me/@username y wa.me/<número>
   const waMe = query.match(/(?:https?:\/\/)?(?:wa\.me|api\.whatsapp\.com\/send\/?\?phone=)\/?(@?[\w.]+)/i)
-  if (waMe) query = waMe[1]
+  if (waMe) {
+    query = waMe[1]
+    if (/^\d{5,15}$/.test(query)) {
+      return {
+        targetJid: `${query}@s.whatsapp.net`,
+        hints: { candidateJids: [`${query}@s.whatsapp.net`], sources: ['wa_me_numero'] },
+        matches: [],
+      }
+    }
+  }
 
   if (query.includes('@') && !query.startsWith('@')) {
     const cleaned = cleanJid(query)
