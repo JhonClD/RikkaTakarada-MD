@@ -138,7 +138,7 @@ const handler = async (m, { conn, args, isOwner }) => {
   for (const target of ppTargets) {
     for (const type of ['image', 'preview']) {
       try {
-        pp = await conn.profilePictureUrl(target, type);
+        pp = await Promise.race([conn.profilePictureUrl(target, type), new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 6000))]);
         if (pp) break;
       } catch {}
     }

@@ -1,4 +1,13 @@
+import { getUser as dbGetUser } from '../../lib/system/database.js'
+
 const LID_SERVERS = ['@lid', '@hosted.lid']
+
+function withTimeout(promise, ms = 8000) {
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+  ])
+}
 const PHONE_SERVERS = ['@s.whatsapp.net', '@c.us', '@hosted']
 
 function getGlobalConn(conn) {
@@ -338,8 +347,11 @@ function findInLocalStoresSync(targetJid, conn, { deepScan = true } = {}) {
     }
   }
 
-  const dbUsers = global?.db?.data?.users
-  if (dbUsers && typeof dbUsers === 'object') {
+  const dbUsers = {}
+  for (const jid of primaryCheckJids()) {
+    try { const u = dbGetUser(jid); if (u) dbUsers[jid] = u } catch {}
+  }
+  if (Object.keys(dbUsers).length) {
     for (const candidateKey of [cleaned, best.phoneJid, best.lidJid].filter(Boolean)) {
       const u = dbUsers[candidateKey]
       if (u) mergeEntry(extractEntryFields(candidateKey, u))
@@ -722,7 +734,7 @@ async function collectGroupMetadatas(conn, preferredChat, includeFetchAll = fals
       if (cached && (Date.now() - cached.ts) < GROUP_FETCH_TTL_MS) {
         allGroups = cached.data
       } else {
-        allGroups = await c.groupFetchAllParticipating()
+        allGroups = await withTimeout(c.groupFetchAllParticipating(), 15000)
         if (allGroups && typeof allGroups === 'object') {
           groupFetchCache.set(c, { ts: Date.now(), data: allGroups })
         }
@@ -946,8 +958,11 @@ export async function resolveUserIdentity(target, conn, options = {}) {
 
   const groups = await collectGroupMetadatas(c, chat, Boolean(deepGroupScan))
 
+  const scannedGroupIds = new Set()
   const scanGroups = groupList => {
     for (const { chatId, metadata } of groupList) {
+      if (scannedGroupIds.has(chatId) && phoneJid && lidJid) continue
+      scannedGroupIds.add(chatId)
       for (const p of metadata.participants || []) {
         for (const qJid of primaryCheckJids()) {
           const match = matchParticipantRecord(p, qJid, c)
@@ -983,8 +998,11 @@ export async function resolveUserIdentity(target, conn, options = {}) {
 
   const prevPnBeforeDb = phoneJid
   const prevLidBeforeDb = lidJid
-  const dbUsers = global?.db?.data?.users
-  if (dbUsers && typeof dbUsers === 'object') {
+  const dbUsers = {}
+  for (const jid of primaryCheckJids()) {
+    try { const u = dbGetUser(jid); if (u) dbUsers[jid] = u } catch {}
+  }
+  if (Object.keys(dbUsers).length) {
     for (const jid of primaryCheckJids()) {
       const u = dbUsers[jid]
       if (u) {
@@ -1037,9 +1055,9 @@ export async function resolveUserIdentity(target, conn, options = {}) {
 
   if (!names.username && userTargets.length && typeof c?.getUsernames === 'function') {
     try {
-      let res = await c.getUsernames(...userTargets)
+      let res = await withTimeout(c.getUsernames(...userTargets))
       if (!Array.isArray(res) && !res?.length) {
-        res = await c.getUsernames(userTargets)
+        res = await withTimeout(c.getUsernames(userTargets))
       }
       const list = Array.isArray(res) ? res : (res ? [res] : [])
       for (const entry of list) {
@@ -1067,7 +1085,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
   for (const jid of userTargets) {
     if (!bio && typeof c?.fetchStatus === 'function') {
       try {
-        const st = await c.fetchStatus(jid)
+        const st = await withTimeout(c.fetchStatus(jid), 6000)
         const item = Array.isArray(st) ? st[0] : st
         const statusText = typeof item === 'string'
           ? item
@@ -1079,7 +1097,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
     if (!businessProfile && typeof c?.getBusinessProfile === 'function') {
       try {
-        const bp = await c.getBusinessProfile(jid)
+        const bp = await withTimeout(c.getBusinessProfile(jid), 6000)
         if (bp && (bp.description || bp.category || bp.email || bp.website?.length)) {
           businessProfile = bp
         }
@@ -1137,8 +1155,12 @@ export async function resolveUserIdentity(target, conn, options = {}) {
 
 export async function findUserByQuery(rawQuery, conn, chat) {
   const c = getGlobalConn(conn)
-  const query = String(rawQuery || '').trim()
+  let query = String(rawQuery || '').trim()
   if (!query) return { targetJid: null, hints: {}, matches: [] }
+
+  // Enlaces wa.me/@username y wa.me/<número>
+  const waMe = query.match(/(?:https?:\/\/)?(?:wa\.me|api\.whatsapp\.com\/send\/?\?phone=)\/?(@?[\w.]+)/i)
+  if (waMe) query = waMe[1]
 
   if (query.includes('@') && !query.startsWith('@')) {
     const cleaned = cleanJid(query)
@@ -1237,17 +1259,17 @@ export async function findUserByQuery(rawQuery, conn, chat) {
   const needle = normalizeText(withoutAt)
   if (!needle) return { targetJid: null, hints: {}, matches: [] }
 
-  for (const methodName of ['findUserByUsername', 'resolveUsername', 'getLIDForUsername', 'fetchUsername']) {
+  for (const methodName of ['lookupUsername', 'findUserByUsername', 'resolveUsername', 'getLIDForUsername', 'fetchUsername']) {
     if (typeof c?.[methodName] === 'function') {
       try {
-        const res = await c[methodName](withoutAt)
+        const res = await withTimeout(c[methodName](withoutAt), 10000)
         const foundJid = cleanJid(res?.jid || res?.lid || res?.id || (typeof res === 'string' ? res : ''))
         if (foundJid && foundJid.includes('@')) {
           return {
             targetJid: foundJid,
             hints: {
               username: withoutAt,
-              candidateJids: [foundJid, res?.phoneNumber ? toPhoneJid(res.phoneNumber) : null].filter(Boolean),
+              candidateJids: [foundJid, res?.lid ? cleanJid(res.lid) : null, res?.pn ? cleanJid(res.pn) : null, res?.phoneNumber ? toPhoneJid(res.phoneNumber) : null].filter(Boolean),
               sources: [`baileys_${methodName}`],
             },
             matches: [],
@@ -1359,8 +1381,11 @@ export async function findUserByQuery(rawQuery, conn, chat) {
     }
   }
 
-  const dbUsers = global?.db?.data?.users
-  if (dbUsers && typeof dbUsers === 'object') {
+  const dbUsers = {}
+  for (const jid of primaryCheckJids()) {
+    try { const u = dbGetUser(jid); if (u) dbUsers[jid] = u } catch {}
+  }
+  if (Object.keys(dbUsers).length) {
     for (const [k, u] of Object.entries(dbUsers)) {
       if (u && typeof u === 'object') {
         addCandidate(extractEntryFields(k, u), 'db_users')
