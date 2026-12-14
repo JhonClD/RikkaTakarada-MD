@@ -192,7 +192,6 @@ export async function startBot() {
   }
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    for (const _m of messages || []) console.log('[upsert]', type, _m?.key?.id, _m?.key?.remoteJid, Object.keys(_m?.message || {}).join(','), (_m?.messageStubParameters || []).join(','));
     if (!botReady) return;
     if (type !== 'notify') return;
     for (const msg of messages) {
