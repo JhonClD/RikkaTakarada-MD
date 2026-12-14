@@ -540,74 +540,135 @@ export async function getLidForJidAsync(jid, conn) {
   return null
 }
 
+const groupFetchCache = new WeakMap()
+const GROUP_FETCH_TTL_MS = 30000
+
 async function collectGroupMetadatas(conn, preferredChat, includeFetchAll = false) {
   const c = getGlobalConn(conn)
   const groups = []
   const seen = new Set()
 
-  const addGroup = (chatId, meta) => {
+  const addGroup = (chatId, meta, fallbackChatObj = null) => {
     const cleanChat = cleanJid(chatId)
     if (!cleanChat || !isGroupJid(cleanChat) || !meta || seen.has(cleanChat)) return
+    const participants = Array.isArray(meta.participants)
+      ? meta.participants
+      : (Array.isArray(fallbackChatObj?.participants) ? fallbackChatObj.participants : null)
+    if (!participants?.length) return
     seen.add(cleanChat)
-    groups.push({ chatId: cleanChat, metadata: meta })
+    groups.push({
+      chatId: cleanChat,
+      metadata: {
+        ...meta,
+        participants,
+        subject: meta.subject || fallbackChatObj?.subject || fallbackChatObj?.name || cleanChat,
+      },
+    })
   }
 
   if (preferredChat && isGroupJid(preferredChat)) {
-    let meta = c?.chats?.[preferredChat]?.metadata || null
+    const cleanPref = cleanJid(preferredChat)
+    const chatObj = readCacheValue(c?.chats, cleanPref) || readCacheValue(c?.chats, preferredChat) || null
+    let meta = chatObj?.metadata || null
     if (typeof c?.groupMetadata === 'function') {
       try {
-        const fresh = await c.groupMetadata(preferredChat)
+        const fresh = await c.groupMetadata(cleanPref)
         if (fresh?.participants?.length) meta = fresh
       } catch {}
     }
-    if (meta) addGroup(preferredChat, meta)
+    if (meta) addGroup(cleanPref, meta, chatObj)
   }
 
-  if (c?.chats) {
-    for (const [chatId, chatObj] of iterStoreEntries(c.chats)) {
-      if (isGroupJid(chatId) && chatObj?.metadata?.participants?.length) {
-        addGroup(chatId, chatObj.metadata)
+  let fetchedAllOk = false
+  if (includeFetchAll && typeof c?.groupFetchAllParticipating === 'function') {
+    try {
+      const cached = groupFetchCache.get(c)
+      let allGroups = null
+      if (cached && (Date.now() - cached.ts) < GROUP_FETCH_TTL_MS) {
+        allGroups = cached.data
+      } else {
+        allGroups = await c.groupFetchAllParticipating()
+        if (allGroups && typeof allGroups === 'object') {
+          groupFetchCache.set(c, { ts: Date.now(), data: allGroups })
+        }
+      }
+      if (allGroups) {
+        fetchedAllOk = true
+        for (const [chatId, meta] of iterStoreEntries(allGroups)) {
+          const cleanChat = cleanJid(chatId)
+          const chatObj = readCacheValue(c?.chats, cleanChat) || readCacheValue(c?.chats, chatId)
+          addGroup(cleanChat, meta, chatObj)
+        }
+      }
+    } catch {}
+  }
+
+  const chatStores = [c?.chats, c?.store?.chats, global?.store?.chats].filter(Boolean)
+  const missingMetaGroupIds = []
+
+  for (const store of chatStores) {
+    for (const [chatId, chatObj] of iterStoreEntries(store)) {
+      const cleanChat = cleanJid(chatId)
+      if (!isGroupJid(cleanChat) || seen.has(cleanChat)) continue
+      const meta = chatObj?.metadata || (Array.isArray(chatObj?.participants) ? chatObj : null)
+      if (meta?.participants?.length) {
+        addGroup(cleanChat, meta, chatObj)
+      } else if (includeFetchAll && !fetchedAllOk) {
+        missingMetaGroupIds.push({ chatId: cleanChat, chatObj })
       }
     }
   }
 
-  if (includeFetchAll && typeof c?.groupFetchAllParticipating === 'function') {
-    try {
-      const allGroups = await c.groupFetchAllParticipating()
-      for (const [chatId, meta] of iterStoreEntries(allGroups)) {
-        addGroup(chatId, meta)
-      }
-    } catch {}
+  if (includeFetchAll && !fetchedAllOk && typeof c?.groupMetadata === 'function') {
+    for (const { chatId, chatObj } of missingMetaGroupIds.slice(0, 30)) {
+      if (seen.has(chatId)) continue
+      try {
+        const meta = await c.groupMetadata(chatId)
+        if (meta?.participants?.length) addGroup(chatId, meta, chatObj)
+      } catch {}
+    }
   }
 
   return groups
 }
 
-function matchParticipantRecord(p, targetJid) {
+function matchParticipantRecord(p, targetJid, conn = null) {
+  if (!p || typeof p !== 'object') return null
   const cleaned = cleanJid(targetJid)
+  if (!cleaned) return null
   const raw = cleaned.split('@')[0]
-  const id = cleanJid(p.id || p.jid || '')
-  const lid = cleanJid(p.lid || '')
-  const pn = toPhoneJid(p.phoneNumber || p.pn || '')
-  const resolvedPn = pn || (isPhoneJid(id) ? toPhoneJid(id) : null)
-  const resolvedLid = isLidJid(lid) ? lid : (isLidJid(id) ? id : null)
+  const targetIsLid = isLidJid(cleaned)
+  const targetIsPn = isPhoneJid(cleaned)
 
-  const isMatch =
-    id === cleaned
-    || lid === cleaned
-    || pn === cleaned
-    || (raw && id?.split('@')[0] === raw)
-    || (raw && lid?.split('@')[0] === raw)
-    || (raw && pn?.split('@')[0] === raw)
+  const pId = cleanJid(p.id || '')
+  const pJid = cleanJid(p.jid || '')
+  let pLid = toLidJid(p.lid || '') || (isLidJid(pJid) ? pJid : null) || (isLidJid(pId) ? pId : null)
+  let pPn = toPhoneJid(p.phoneNumber || p.pn || '')
+    || (isPhoneJid(pJid) ? toPhoneJid(pJid) : null)
+    || (isPhoneJid(pId) ? toPhoneJid(pId) : null)
+
+  if (conn) {
+    if (!pPn && pLid) pPn = fromCacheLidToPn(pLid, conn)
+    if (!pLid && pPn) pLid = fromCachePnToLid(pPn, conn)
+  }
+
+  let isMatch = false
+  if (pId === cleaned || pJid === cleaned || pLid === cleaned || pPn === cleaned) {
+    isMatch = true
+  } else if (raw) {
+    if (targetIsLid && pLid?.split('@')[0] === raw) isMatch = true
+    if (targetIsPn && pPn?.split('@')[0] === raw) isMatch = true
+    if (!targetIsLid && !targetIsPn && (pId?.split('@')[0] === raw || pJid?.split('@')[0] === raw)) isMatch = true
+  }
 
   if (!isMatch) return null
 
   return {
-    phoneJid: resolvedPn,
-    lidJid: resolvedLid,
+    phoneJid: pPn,
+    lidJid: pLid,
     username: p.username ? String(p.username).replace(/^@/, '').trim() : null,
     pushName: p.notify || p.pushName || null,
-    savedName: (p.name && !looksLikeRawJidOrPhone(p.name, id || resolvedPn || resolvedLid)) ? p.name : null,
+    savedName: (p.name && !looksLikeRawJidOrPhone(p.name, pId || pPn || pLid)) ? p.name : null,
     admin: p.admin || null,
   }
 }
@@ -742,13 +803,13 @@ export async function resolveUserIdentity(target, conn, options = {}) {
   }
 
   const primaryCheckJids = () => [...new Set([lidJid, phoneJid].filter(Boolean))]
-  const groups = await collectGroupMetadatas(c, chat, false)
+  const groups = await collectGroupMetadatas(c, chat, Boolean(deepGroupScan))
 
   const scanGroups = groupList => {
     for (const { chatId, metadata } of groupList) {
       for (const p of metadata.participants || []) {
         for (const qJid of primaryCheckJids()) {
-          const match = matchParticipantRecord(p, qJid)
+          const match = matchParticipantRecord(p, qJid, c)
           if (!match) continue
           mergeLocalInfo(match, chatId === cleanJid(chat) ? 'grupo_actual' : 'otro_grupo')
           commonGroups.push({
@@ -762,19 +823,20 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
   }
 
+  const prevPnBeforeGroups = phoneJid
+  const prevLidBeforeGroups = lidJid
   scanGroups(groups)
 
-  if (deepGroupScan && ((lidJid && !phoneJid) || (phoneJid && !lidJid))) {
-    const allGroups = await collectGroupMetadatas(c, chat, true)
-    const cachedIds = new Set(groups.map(g => g.chatId))
-    const extraGroups = allGroups.filter(g => !cachedIds.has(g.chatId))
-    if (extraGroups.length) scanGroups(extraGroups)
+  if (phoneJid !== prevPnBeforeGroups || lidJid !== prevLidBeforeGroups) {
+    scanGroups(groups)
   }
 
   for (const jid of primaryCheckJids()) {
     mergeLocalInfo(findInLocalStoresSync(jid, c, { deepScan: true }), 'stores_locales')
   }
 
+  const prevPnBeforeDb = phoneJid
+  const prevLidBeforeDb = lidJid
   const dbUsers = global?.db?.data?.users
   if (dbUsers && typeof dbUsers === 'object') {
     for (const jid of primaryCheckJids()) {
@@ -813,6 +875,10 @@ export async function resolveUserIdentity(target, conn, options = {}) {
         }
       }
     }
+  }
+
+  if (phoneJid !== prevPnBeforeDb || lidJid !== prevLidBeforeDb) {
+    scanGroups(groups)
   }
 
   const allTargets = primaryCheckJids()
@@ -868,7 +934,14 @@ export async function resolveUserIdentity(target, conn, options = {}) {
   for (const g of commonGroups) {
     if (!seenGroupIds.has(g.id)) {
       seenGroupIds.add(g.id)
-      uniqueGroups.push(g)
+      let subject = g.subject
+      if ((!subject || subject === g.id) && typeof c?.getName === 'function') {
+        try {
+          const gName = await Promise.resolve(c.getName(g.id))
+          if (gName && !gName.includes('@')) subject = String(gName).trim()
+        } catch {}
+      }
+      uniqueGroups.push({ ...g, subject: subject || g.id })
     }
   }
 
@@ -949,10 +1022,10 @@ export async function findUserByQuery(rawQuery, conn, chat) {
       }
     }
 
-    const groups = await collectGroupMetadatas(c, chat, false)
+    const groups = await collectGroupMetadatas(c, chat, true)
     for (const { metadata } of groups) {
       for (const p of metadata.participants || []) {
-        const match = matchParticipantRecord(p, lidStandard)
+        const match = matchParticipantRecord(p, lidStandard, c)
         if (match?.lidJid) {
           return {
             targetJid: match.lidJid,
@@ -1060,7 +1133,7 @@ export async function findUserByQuery(rawQuery, conn, chat) {
     }
   }
 
-  const groups = await collectGroupMetadatas(c, chat, false)
+  const groups = await collectGroupMetadatas(c, chat, true)
   for (const { metadata } of groups) {
     for (const p of metadata.participants || []) {
       addCandidate(extractEntryFields(p.id || p.jid || p.lid, p), 'participants')
