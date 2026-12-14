@@ -825,10 +825,7 @@ async function runChat(ctx, input, quotedText) {
     ];
     saveSession(key, live);
 
-    const nota = used.name !== provider.name
-      ? `\n\n_(${provider.name} no respondió, contestó ${used.name})_`
-      : '';
-    const chunks = splitForWhatsApp(formatted + nota);
+    const chunks = splitForWhatsApp(formatted);
     for (let i = 0; i < chunks.length; i += 1) {
       await conn.sendMessage(m.chat, { text: chunks[i] }, i === 0 ? { quoted: m } : undefined);
       if (i < chunks.length - 1) await sleep(CHUNK_DELAY_MS);
