@@ -155,16 +155,36 @@ function cacheViewOnce(m) {
     if (!media && m?.content?.mimetype) { media = m.content; type = String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage'; }
     if (!media) return;
     if (!(media.directPath || media.url)) return;
-    global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null }); console.log('[viewonce] cache', m.id, type, global.viewOnceCache.size);
+    global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null });
     const entry = global.viewOnceCache.get(m.id);
     if (Number(media.fileLength || 0) <= 20 * 1024 * 1024) (async () => { try { const { downloadContentFromMessage } = await import('baileys'); const stream = await downloadContentFromMessage(media, type.replace('Message', '')); const chunks = []; for await (const c of stream) chunks.push(c); entry.buffer = Buffer.concat(chunks); setTimeout(() => { entry.buffer = null; }, 10_000); } catch {} })();
     if (global.viewOnceCache.size > 200) global.viewOnceCache.delete(global.viewOnceCache.keys().next().value);
   } catch {}
 }
 function cachedViewOnce(target) {
-  const hit = global.viewOnceCache.get(target?.id) || global.viewOnceCache.get(`${target?.chat}:${target?.id}`); console.log('[viewonce] lookup', target?.id, Boolean(hit), [...global.viewOnceCache.keys()].slice(-3).join(','));
-  if (!hit || Date.now() - hit.at > 24 * 60 * 60 * 1000) return null;
-  return hit;
+  const hit = global.viewOnceCache.get(target?.id) || global.viewOnceCache.get(`${target?.chat}:${target?.id}`);
+  if (hit && Date.now() - hit.at <= 24 * 60 * 60 * 1000) return hit;
+  // Historial del bot (msgStore de index.js, como Aethero): el mensaje original
+  // completo por chat:id, antes de que WhatsApp quite la URL al citarlo.
+  const store = global.msgStore;
+  if (store && target?.id) {
+    let original = store.get(`${target.chat}:${target.id}`);
+    if (!original) for (const [k, v] of store) if (k.endsWith(':' + target.id)) { original = v; break; }
+    if (original) {
+      let media = null, type = null;
+      const walk = (node, depth, path = '') => {
+        if (!node || typeof node !== 'object' || depth > 6 || media) return;
+        for (const [k, v] of Object.entries(node)) {
+          if ((k === 'imageMessage' || k === 'videoMessage') && !path.includes('quotedMessage') && (v?.directPath || v?.url)) { media = v; type = k; return; }
+          walk(v, depth + 1, path + '/' + k);
+          if (media) return;
+        }
+      };
+      walk(original, 0);
+      if (media) return { media, type, at: Date.now(), buffer: null };
+    }
+  }
+  return null;
 }
 
 // Ver una vez: desenvolver viewOnceMessage/V2 para que /s haga sticker

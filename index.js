@@ -50,6 +50,7 @@ if (!fs.existsSync('./lib/system/tmp')) fs.mkdirSync('./lib/system/tmp', { recur
 global.conns = global.conns || [];
 const reconnecting = new Set();
 const msgStore = new Map();
+global.msgStore = msgStore; // historial para recuperar media citado (ver-una-vez)
 const msgLimit = 500;
 
 async function loadBots() {
