@@ -107,7 +107,9 @@ const handler = async (m, { conn, args, isOwner }) => {
 
     if (!targetJid) {
       return conn.sendMessage(m.chat, {
-        text: hints.error ? `❌ ${hints.error}` : `❌ No encontré ningún usuario, LID o número que coincida con: \`${queryText}\`\n\n💡 _Nota: Si buscabas un @username de WhatsApp que nunca ha interactuado con el bot y tu versión de Baileys no incluye consulta MEX para usernames, pídele que envíe un mensaje o responde a un mensaje suyo._`,
+        text: hints.error
+          ? `❌ ${hints.error}`
+          : `❌ No encontré a \`${queryText}\`.\n> *Revisa el número con código de país o el @username; si nunca escribió al bot, cita un mensaje suyo.*`,
       }, { quoted: m });
     }
   } else if (m.quoted) {
