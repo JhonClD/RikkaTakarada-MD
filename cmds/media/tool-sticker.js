@@ -135,6 +135,26 @@ function inferMimeFromMagicBytes(buffer) {
 }
 
 
+
+// Al citar un ver-una-vez, WhatsApp quita url/directPath del quotedMessage:
+// hay que guardar el media original cuando llega y recuperarlo por id al citar.
+global.viewOnceCache = global.viewOnceCache || new Map();
+function cacheViewOnce(m) {
+  try {
+    const inner = m?.message?.viewOnceMessage?.message || m?.message?.viewOnceMessageV2?.message || m?.message?.viewOnceMessageV2Extension?.message;
+    const media = inner?.imageMessage || inner?.videoMessage || (m?.content?.viewOnce ? m.content : null);
+    if (!media || !(media.directPath || media.url)) return;
+    const type = inner?.videoMessage || String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage';
+    global.viewOnceCache.set(`${m.chat}:${m.id}`, { media, type, at: Date.now() });
+    if (global.viewOnceCache.size > 200) global.viewOnceCache.delete(global.viewOnceCache.keys().next().value);
+  } catch {}
+}
+function cachedViewOnce(target) {
+  const hit = global.viewOnceCache.get(`${target?.chat}:${target?.id}`);
+  if (!hit || Date.now() - hit.at > 24 * 60 * 60 * 1000) return null;
+  return hit;
+}
+
 // Ver una vez: desenvolver viewOnceMessage/V2 para que /s haga sticker
 // citando una foto/video de solo una vez (como el .vv de Aethero, pero sticker).
 function unwrapViewOnce(target) {
@@ -165,6 +185,27 @@ function unwrapViewOnce(target) {
       return target;
     }
     if (src.viewOnce && (src.mimetype || '').startsWith('image/')) target.viewOnce = true;
+  }
+  const current = target.msg || target.content;
+  if (!current?.directPath && !current?.url) {
+    const hit = cachedViewOnce(target);
+    if (hit) {
+      target.msg = hit.media;
+      target.content = hit.media;
+      target.type = hit.type;
+      target.mtype = hit.type;
+      target.mimetype = hit.media.mimetype || '';
+      target.isMedia = true;
+      target.viewOnce = true;
+      target.download = async () => {
+        const { downloadContentFromMessage } = await import('baileys');
+        const stream = await downloadContentFromMessage(hit.media, hit.type.replace('Message', ''));
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        return Buffer.concat(chunks);
+      };
+      return target;
+    }
   }
   // Serialize ya desenvuelve: si el contenido trae viewOnce, marcarlo igual.
   if (target.content?.viewOnce || target.msg?.viewOnce) target.viewOnce = true;
@@ -856,6 +897,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     return m.reply('❌ El sticker se generó, pero no se pudo enviar.');
   }
 };
+
+handler.all = async function (m) { cacheViewOnce(m); };
 
 handler.help = [
   's [pack | autor]',
