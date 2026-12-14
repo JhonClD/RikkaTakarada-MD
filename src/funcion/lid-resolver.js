@@ -472,6 +472,10 @@ function findInfoFromStoredMessages(targetJids, conn, preferredChat = null) {
     global?.store?.messages,
   ].filter(Boolean)
 
+  if (global?.msgStore instanceof Map) {
+    scanMsgList([...global.msgStore.values()])
+  }
+
   if (preferredChat) {
     const cleanPref = cleanJid(preferredChat)
     const prefChatObj = readCacheValue(c?.chats, cleanPref) || readCacheValue(c?.chats, preferredChat)

@@ -57,6 +57,7 @@ function getMessageKeyHints(msgObj) {
     alternateJids: [...new Set(alternateJids)],
     pushName,
     verifiedName,
+    username: msgObj.username || null,
   };
 }
 
@@ -75,6 +76,7 @@ function mergeSenderHintsIfMatching(targetJid, hints, msgObj) {
     alternateJids: [...new Set([...(hints.alternateJids || []), ...msgHints.alternateJids])],
     pushName: hints.pushName || msgHints.pushName,
     verifiedName: hints.verifiedName || msgHints.verifiedName,
+    username: hints.username || msgHints.username,
   };
 }
 
@@ -84,7 +86,7 @@ const handler = async (m, { conn, args, isOwner }) => {
   const mentioned = (
     m.mentionedJid?.length
       ? m.mentionedJid
-      : (m.msg?.contextInfo?.mentionedJid || m.quoted?.mentionedJid || [])
+      : (m.msg?.contextInfo?.mentionedJid || [])
   ).filter(j => typeof j === 'string' && j.includes('@')).map(cleanJid);
 
   let targetJid = null;
