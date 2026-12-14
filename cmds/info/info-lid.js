@@ -200,7 +200,7 @@ const handler = async (m, { conn, args, isOwner }) => {
   }
 
   if (info.unresolved) {
-    lines.push('│', '│ ⚠ _LID sin número asociado: WhatsApp ocultó el teléfono._');
+    lines.push('│', '│ > *⚠ LID sin número asociado: WhatsApp ocultó el teléfono.*');
   }
   lines.push('╰─────────────── ✦');
   const caption = lines.join('\n');
