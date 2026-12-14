@@ -39,15 +39,42 @@ function getMessageKeyHints(msgObj) {
 
   const pushName =
     msgObj.pushName
+    || msgObj.pushname
+    || msgObj._data?.notifyName
     || msgObj.vM?.pushName
     || msgObj.fakeObj?.pushName
-    || (msgObj.name && !msgObj.name.includes('@') ? msgObj.name : null)
+    || (msgObj.name && !msgObj.name.includes('@') && !/^[+\d\s()-]{6,}$/.test(msgObj.name.trim()) ? msgObj.name : null)
+    || null;
+
+  const verifiedName =
+    msgObj.verifiedBizName
+    || msgObj.vM?.verifiedBizName
+    || msgObj.fakeObj?.verifiedBizName
     || null;
 
   return {
     candidateJids: [...new Set(candidateJids)],
     alternateJids: [...new Set(alternateJids)],
     pushName,
+    verifiedName,
+  };
+}
+
+function mergeSenderHintsIfMatching(targetJid, hints, msgObj) {
+  if (!targetJid || !msgObj) return hints;
+  const msgHints = getMessageKeyHints(msgObj);
+  const cleanTarget = cleanJid(targetJid);
+  const targetUser = cleanTarget.split('@')[0];
+  const allMsgJids = [...msgHints.candidateJids, ...msgHints.alternateJids];
+  const sameUser = allMsgJids.some(j => j === cleanTarget || (targetUser && j.split('@')[0] === targetUser));
+  if (!sameUser) return hints;
+
+  return {
+    ...hints,
+    candidateJids: [...new Set([...(hints.candidateJids || []), ...msgHints.candidateJids])],
+    alternateJids: [...new Set([...(hints.alternateJids || []), ...msgHints.alternateJids])],
+    pushName: hints.pushName || msgHints.pushName,
+    verifiedName: hints.verifiedName || msgHints.verifiedName,
   };
 }
 
@@ -88,6 +115,11 @@ const handler = async (m, { conn, args }) => {
     targetJid = hints.candidateJids[0] || hints.alternateJids[0] || cleanJid(m.sender);
   }
 
+  hints = mergeSenderHintsIfMatching(targetJid, hints, m);
+  if (m.quoted) {
+    hints = mergeSenderHintsIfMatching(targetJid, hints, m.quoted);
+  }
+
   const info = await resolveUserIdentity(targetJid, conn, {
     chat: m.chat,
     hints,
@@ -112,26 +144,27 @@ const handler = async (m, { conn, args }) => {
     if (pp) break;
   }
 
-  const displayName = info.names.displayName || '_(no disponible)_';
-  const usernameLine = info.names.username ? `@${info.names.username}` : '_(no disponible)_';
+  const displayName = info.names.displayName || 'No disponible';
+  const usernameLine = info.names.username ? `@${info.names.username}` : 'No disponible';
   const savedNameLine = info.names.savedName && info.names.savedName !== info.names.pushName
     ? `\n✧ *Nombre en Agenda / Bot:*\n\`${info.names.savedName}\``
     : '';
   const verifiedLine = info.names.verifiedName
     ? `\n✧ *Nombre Empresa (Verificado):*\n\`${info.names.verifiedName}\``
     : '';
-  const bioLine = info.bio
-    ? `\n✧ *Biografía / Info:*\n_${info.bio}_`
-    : '';
+  const isNonUserTarget = isGroupJid(info.otherJid) || isNewsletterJid(info.otherJid);
+  const bioLine = isNonUserTarget
+    ? ''
+    : `\n✧ *Biografía / Info:*\n${info.bio ? `_${info.bio}_` : '`No disponible o privada`'}`;
 
   const phoneText = info.phone
     ? `+${info.phone}`
-    : (isGroupJid(info.otherJid) || isNewsletterJid(info.otherJid)
+    : (isNonUserTarget
       ? 'No aplica (chat grupal o canal)'
       : 'No disponible (oculto por privacidad LID)');
 
-  const displayJid = info.phoneJid || info.primaryJid || targetJid || '_(no disponible)_';
-  const lidText = info.lidJid || '_(no disponible)_';
+  const displayJid = info.phoneJid || info.primaryJid || targetJid || 'No disponible';
+  const lidText = info.lidJid || 'No disponible';
   const lidNumericLine = info.lidId
     ? `\n✧ *ID Numérico del LID:*\n\`${info.lidId}\``
     : '';
@@ -143,7 +176,6 @@ const handler = async (m, { conn, args }) => {
     return ` (${admin})`;
   };
 
-  const isNonUserTarget = isGroupJid(info.otherJid) || isNewsletterJid(info.otherJid);
   const groupsLine = isNonUserTarget
     ? ''
     : info.commonGroups?.length
