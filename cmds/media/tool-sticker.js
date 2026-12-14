@@ -134,6 +134,43 @@ function inferMimeFromMagicBytes(buffer) {
   return '';
 }
 
+
+// Ver una vez: desenvolver viewOnceMessage/V2 para que /s haga sticker
+// citando una foto/video de solo una vez (como el .vv de Aethero, pero sticker).
+function unwrapViewOnce(target) {
+  if (!target) return target;
+  const sources = [target.message, target.msg, target.content];
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    const inner = src.viewOnceMessage?.message || src.viewOnceMessageV2?.message || src.viewOnceMessageV2Extension?.message;
+    const media = inner?.imageMessage || inner?.videoMessage;
+    if (media) {
+      target.msg = media;
+      target.content = media;
+      target.type = inner.imageMessage ? 'imageMessage' : 'videoMessage';
+      target.mtype = target.type;
+      target.mimetype = media.mimetype || target.mimetype || '';
+      target.isMedia = true;
+      target.viewOnce = true;
+      const prevDownload = target.download;
+      target.download = async () => {
+        try { return await prevDownload(); } catch {
+          const { downloadContentFromMessage } = await import('baileys');
+          const stream = await downloadContentFromMessage(media, target.type.replace('Message', ''));
+          const chunks = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          return Buffer.concat(chunks);
+        }
+      };
+      return target;
+    }
+    if (src.viewOnce && (src.mimetype || '').startsWith('image/')) target.viewOnce = true;
+  }
+  // Serialize ya desenvuelve: si el contenido trae viewOnce, marcarlo igual.
+  if (target.content?.viewOnce || target.msg?.viewOnce) target.viewOnce = true;
+  return target;
+}
+
 function inspectTarget(target) {
   if (!target || typeof target.download !== 'function') {
     return {
@@ -153,7 +190,7 @@ function inspectTarget(target) {
     !rawMime || rawMime === 'application/octet-stream'
       ? inferMimeFromFileName(media.fileName) || rawMime
       : rawMime;
-  const mtype = String(target.mtype || target.mediaType || '');
+  const mtype = String(target.mtype || target.type || target.mediaType || '');
   const isSticker = mtype === 'stickerMessage' || mime.includes('webp');
   const isGif = mime === 'image/gif' || Boolean(media.gifPlayback);
   const isVideo = mtype === 'videoMessage' || mime.startsWith('video/');
@@ -504,6 +541,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     );
   }
 
+  unwrapViewOnce(m);
+  if (m?.quoted) unwrapViewOnce(m.quoted);
   const selfInfo = inspectTarget(m);
   const quotedInfo = m?.quoted ? inspectTarget(m.quoted) : { hasMedia: false };
   const pendingSession = audioStickerSessions.get(sessionKey) || null;
