@@ -4,9 +4,14 @@ import {
   isPhoneJid,
   isGroupJid,
   isNewsletterJid,
+  isBroadcastJid,
   resolveUserIdentity,
   findUserByQuery,
 } from '../../src/funcion/lid-resolver.js';
+
+function isUserJid(jid) {
+  return typeof jid === 'string' && jid.includes('@') && !isGroupJid(jid) && !isNewsletterJid(jid) && !isBroadcastJid(jid);
+}
 
 function getMessageKeyHints(msgObj) {
   if (!msgObj) return { candidateJids: [], alternateJids: [], pushName: null };
@@ -18,19 +23,19 @@ function getMessageKeyHints(msgObj) {
     msgObj.sender,
     msgObj.participant,
     key.participant,
-    key.remoteJid,
+    isUserJid(key.remoteJid) ? key.remoteJid : null,
     ctx.participant,
-  ].filter(j => typeof j === 'string' && j.includes('@')).map(cleanJid);
+  ].filter(isUserJid).map(cleanJid);
 
   const alternateJids = [
     key.participantAlt,
-    key.remoteJidAlt,
+    isUserJid(key.remoteJidAlt) ? key.remoteJidAlt : null,
     key.senderPn,
     key.participantPn,
     key.peerRecipientPn,
     key.senderLid,
     key.participantLid,
-  ].filter(j => typeof j === 'string' && j.includes('@')).map(cleanJid);
+  ].filter(isUserJid).map(cleanJid);
 
   const pushName =
     msgObj.pushName
@@ -116,7 +121,7 @@ const handler = async (m, { conn, args }) => {
     ? `\n✧ *Nombre Empresa (Verificado):*\n\`${info.names.verifiedName}\``
     : '';
   const bioLine = info.bio
-    ? `\n✧ *Info / Bio:*\n_${info.bio}_`
+    ? `\n✧ *Biografía / Info:*\n_${info.bio}_`
     : '';
 
   const phoneText = info.phone
@@ -131,7 +136,7 @@ const handler = async (m, { conn, args }) => {
     ? `\n✧ *ID Numérico del LID:*\n\`${info.lidId}\``
     : '';
 
-  const groupsLine = info.commonGroups.length
+  const groupsLine = info.commonGroups?.length
     ? `\n\n✧ *Grupos en común (${info.commonGroups.length}):*\n${info.commonGroups.slice(0, 5).map(g => `• ${g.subject}${g.admin ? ` (${g.admin})` : ''}`).join('\n')}${info.commonGroups.length > 5 ? `\n_...y ${info.commonGroups.length - 5} más_` : ''}`
     : '';
 
