@@ -136,9 +136,19 @@ const handler = async (m, { conn, args }) => {
     ? `\n✧ *ID Numérico del LID:*\n\`${info.lidId}\``
     : '';
 
-  const groupsLine = info.commonGroups?.length
-    ? `\n\n✧ *Grupos en común (${info.commonGroups.length}):*\n${info.commonGroups.slice(0, 5).map(g => `• ${g.subject}${g.admin ? ` (${g.admin})` : ''}`).join('\n')}${info.commonGroups.length > 5 ? `\n_...y ${info.commonGroups.length - 5} más_` : ''}`
-    : '';
+  const formatAdminRole = admin => {
+    if (!admin) return '';
+    if (admin === 'superadmin') return ' (Creador)';
+    if (admin === 'admin') return ' (Admin)';
+    return ` (${admin})`;
+  };
+
+  const isNonUserTarget = isGroupJid(info.otherJid) || isNewsletterJid(info.otherJid);
+  const groupsLine = isNonUserTarget
+    ? ''
+    : info.commonGroups?.length
+      ? `\n\n✧ *Grupos en común (${info.commonGroups.length}):*\n${info.commonGroups.slice(0, 12).map(g => `• ${g.subject}${formatAdminRole(g.admin)}`).join('\n')}${info.commonGroups.length > 12 ? `\n_...y ${info.commonGroups.length - 12} más_` : ''}`
+      : '\n\n✧ *Grupos en común (0):*\n_Ninguno detectado_';
 
   const otherMatchesLine = matches.length > 1
     ? `\n\n🔎 *Otras coincidencias (${matches.length - 1}):*\n${matches.slice(1, 5).map(u => `• ${u.pushName || u.savedName || (u.username ? `@${u.username}` : 'Sin nombre')} → \`${u.phoneJid || u.lidJid || u.id}\``).join('\n')}`
