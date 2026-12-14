@@ -145,12 +145,17 @@ function cacheViewOnce(m) {
     const media = inner?.imageMessage || inner?.videoMessage || (m?.content?.viewOnce ? m.content : null);
     if (!media || !(media.directPath || media.url)) return;
     const type = inner?.videoMessage || String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage';
-    global.viewOnceCache.set(`${m.chat}:${m.id}`, { media, type, at: Date.now() });
+    global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null });
+    // Descargar ya y guardar el buffer 10 s internamente: al citar, WhatsApp
+    // quita la URL y el media cifrado puede expirar.
+    const entry = global.viewOnceCache.get(m.id);
+    console.log('[viewonce] guardado', m.id, type);
+    (async () => { try { const { downloadContentFromMessage } = await import('baileys'); const stream = await downloadContentFromMessage(media, type.replace('Message', '')); const chunks = []; for await (const c of stream) chunks.push(c); entry.buffer = Buffer.concat(chunks); setTimeout(() => { entry.buffer = null; }, 10_000); } catch {} })();
     if (global.viewOnceCache.size > 200) global.viewOnceCache.delete(global.viewOnceCache.keys().next().value);
   } catch {}
 }
 function cachedViewOnce(target) {
-  const hit = global.viewOnceCache.get(`${target?.chat}:${target?.id}`);
+  const hit = global.viewOnceCache.get(target?.id) || global.viewOnceCache.get(`${target?.chat}:${target?.id}`);
   if (!hit || Date.now() - hit.at > 24 * 60 * 60 * 1000) return null;
   return hit;
 }
@@ -198,6 +203,7 @@ function unwrapViewOnce(target) {
       target.isMedia = true;
       target.viewOnce = true;
       target.download = async () => {
+        if (hit.buffer?.length) return hit.buffer;
         const { downloadContentFromMessage } = await import('baileys');
         const stream = await downloadContentFromMessage(hit.media, hit.type.replace('Message', ''));
         const chunks = [];
