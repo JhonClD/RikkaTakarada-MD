@@ -348,7 +348,7 @@ function findInLocalStoresSync(targetJid, conn, { deepScan = true } = {}) {
   }
 
   const dbUsers = {}
-  for (const jid of primaryCheckJids()) {
+  for (const jid of [cleaned, best.phoneJid, best.lidJid].filter(Boolean)) {
     try { const u = dbGetUser(jid); if (u) dbUsers[jid] = u } catch {}
   }
   if (Object.keys(dbUsers).length) {
@@ -1381,17 +1381,7 @@ export async function findUserByQuery(rawQuery, conn, chat) {
     }
   }
 
-  const dbUsers = {}
-  for (const jid of primaryCheckJids()) {
-    try { const u = dbGetUser(jid); if (u) dbUsers[jid] = u } catch {}
-  }
-  if (Object.keys(dbUsers).length) {
-    for (const [k, u] of Object.entries(dbUsers)) {
-      if (u && typeof u === 'object') {
-        addCandidate(extractEntryFields(k, u), 'db_users')
-      }
-    }
-  }
+  // db_users: sin índice global; se consulta por JID en resolveUserIdentity
 
   if (Array.isArray(global?.owner)) {
     for (const entry of global.owner) {
