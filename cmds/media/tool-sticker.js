@@ -155,14 +155,14 @@ function cacheViewOnce(m) {
     if (!media && m?.content?.mimetype) { media = m.content; type = String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage'; }
     if (!media) return;
     if (!(media.directPath || media.url)) return;
-    global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null });
+    global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null }); console.log('[viewonce] cache', m.id, type, global.viewOnceCache.size);
     const entry = global.viewOnceCache.get(m.id);
     if (Number(media.fileLength || 0) <= 20 * 1024 * 1024) (async () => { try { const { downloadContentFromMessage } = await import('baileys'); const stream = await downloadContentFromMessage(media, type.replace('Message', '')); const chunks = []; for await (const c of stream) chunks.push(c); entry.buffer = Buffer.concat(chunks); setTimeout(() => { entry.buffer = null; }, 10_000); } catch {} })();
     if (global.viewOnceCache.size > 200) global.viewOnceCache.delete(global.viewOnceCache.keys().next().value);
   } catch {}
 }
 function cachedViewOnce(target) {
-  const hit = global.viewOnceCache.get(target?.id) || global.viewOnceCache.get(`${target?.chat}:${target?.id}`);
+  const hit = global.viewOnceCache.get(target?.id) || global.viewOnceCache.get(`${target?.chat}:${target?.id}`); console.log('[viewonce] lookup', target?.id, Boolean(hit), [...global.viewOnceCache.keys()].slice(-3).join(','));
   if (!hit || Date.now() - hit.at > 24 * 60 * 60 * 1000) return null;
   return hit;
 }
