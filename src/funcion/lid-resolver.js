@@ -252,9 +252,9 @@ function extractEntryFields(key, val) {
 
   const pushName = val.pushName || val.notify || null
   const verifiedName = val.verifiedName || null
-  const savedName = (val.name && !looksLikeRawJidOrPhone(val.name, id || phoneJid || lid))
+  const savedName = (!isGroupJid(id || key) && val.name && !looksLikeRawJidOrPhone(val.name, id || phoneJid || lid))
     ? val.name
-    : (val.subject && !looksLikeRawJidOrPhone(val.subject, id || phoneJid || lid) ? val.subject : null)
+    : null
 
   return {
     id: id || phoneJid || lid || null,
@@ -320,8 +320,10 @@ function findInLocalStoresSync(targetJid, conn, { deepScan = true } = {}) {
 
     if (deepScan) {
       for (const [k, chatObj] of iterStoreEntries(c.chats)) {
-        const chatInfo = extractEntryFields(k, chatObj)
-        if (matchesTarget(chatInfo)) mergeEntry(chatInfo)
+        if (!isGroupJid(k)) {
+          const chatInfo = extractEntryFields(k, chatObj)
+          if (matchesTarget(chatInfo)) mergeEntry(chatInfo)
+        }
 
         const participants = chatObj?.metadata?.participants
         if (Array.isArray(participants)) {
@@ -719,23 +721,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     if (!names.savedName && info.savedName) names.savedName = info.savedName
   }
 
-  if (otherJid && isGroupJid(otherJid) && typeof c?.groupMetadata === 'function') {
-    try {
-      const gMeta = await c.groupMetadata(otherJid)
-      if (gMeta?.subject) names.savedName = gMeta.subject
-      if (gMeta?.desc) bio = String(gMeta.desc).trim()
-    } catch {}
-  }
-
-  if (otherJid && isNewsletterJid(otherJid) && typeof c?.newsletterMetadata === 'function') {
-    try {
-      const nMeta = await c.newsletterMetadata('jid', otherJid)
-      if (nMeta?.name) names.savedName = nMeta.name
-      if (nMeta?.description) bio = String(nMeta.description).trim()
-    } catch {}
-  }
-
-  for (const jid of [...new Set([phoneJid, lidJid, otherJid].filter(Boolean))]) {
+  for (const jid of [...new Set([phoneJid, lidJid].filter(Boolean))]) {
     mergeLocalInfo(findInLocalStoresSync(jid, c, { deepScan: true }), 'stores_locales')
   }
 
@@ -755,7 +741,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
   }
 
-  const primaryCheckJids = () => [...new Set([lidJid, phoneJid, otherJid].filter(Boolean))]
+  const primaryCheckJids = () => [...new Set([lidJid, phoneJid].filter(Boolean))]
   const groups = await collectGroupMetadatas(c, chat, false)
 
   const scanGroups = groupList => {
@@ -832,6 +818,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
   const allTargets = primaryCheckJids()
   if (typeof c?.getName === 'function') {
     for (const jid of allTargets) {
+      if (!isPhoneJid(jid) && !isLidJid(jid)) continue
       try {
         const gName = await Promise.resolve(c.getName(jid))
         if (gName && !looksLikeRawJidOrPhone(gName, jid)) {
@@ -841,28 +828,27 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
   }
 
-  if (!isGroupJid(otherJid) && !isNewsletterJid(otherJid)) {
-    for (const jid of allTargets) {
-      if (!bio && typeof c?.fetchStatus === 'function') {
-        try {
-          const st = await c.fetchStatus(jid)
-          const item = Array.isArray(st) ? st[0] : st
-          const statusText = typeof item?.status === 'string'
-            ? item.status
-            : item?.status?.status
-          if (statusText && String(statusText).trim()) {
-            bio = String(statusText).trim()
-          }
-        } catch {}
-      }
-      if (!businessProfile && typeof c?.getBusinessProfile === 'function') {
-        try {
-          const bp = await c.getBusinessProfile(jid)
-          if (bp && (bp.description || bp.category || bp.email || bp.website?.length)) {
-            businessProfile = bp
-          }
-        } catch {}
-      }
+  for (const jid of allTargets) {
+    if (!isPhoneJid(jid) && !isLidJid(jid)) continue
+    if (!bio && typeof c?.fetchStatus === 'function') {
+      try {
+        const st = await c.fetchStatus(jid)
+        const item = Array.isArray(st) ? st[0] : st
+        const statusText = typeof item?.status === 'string'
+          ? item.status
+          : item?.status?.status
+        if (statusText && String(statusText).trim()) {
+          bio = String(statusText).trim()
+        }
+      } catch {}
+    }
+    if (!businessProfile && typeof c?.getBusinessProfile === 'function') {
+      try {
+        const bp = await c.getBusinessProfile(jid)
+        if (bp && (bp.description || bp.category || bp.email || bp.website?.length)) {
+          businessProfile = bp
+        }
+      } catch {}
     }
   }
 
