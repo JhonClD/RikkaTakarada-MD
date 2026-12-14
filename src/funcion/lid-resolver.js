@@ -1,35 +1,38 @@
-const PHONE_SERVERS = new Set(['s.whatsapp.net', 'c.us', 'hosted'])
-const LID_SERVERS = new Set(['lid', 'hosted.lid'])
-const META_TTL = 30_000
-const META_MAX = 200
+export function isLidJid(jid) {
+  return typeof jid === 'string' && (jid.endsWith('@lid') || jid.endsWith('@hosted.lid'))
+}
 
-const metaCache = new Map()
-const metaInflight = new Map()
+export function isPhoneJid(jid) {
+  return typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us') || jid.endsWith('@hosted'))
+}
 
-const serverOf = jid =>
-  typeof jid === 'string' && jid.includes('@') ? jid.slice(jid.lastIndexOf('@') + 1) : ''
+export function isGroupJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@g.us')
+}
 
-export const jidUser = jid =>
-  typeof jid === 'string' ? jid.split('@')[0].split(':')[0] : ''
+export function isNewsletterJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@newsletter')
+}
 
-export const isLidJid = jid => LID_SERVERS.has(serverOf(jid))
-export const isPhoneJid = jid => PHONE_SERVERS.has(serverOf(jid))
-export const isGroupJid = jid => serverOf(jid) === 'g.us'
-export const isNewsletterJid = jid => serverOf(jid) === 'newsletter'
-export const isStatusJid = jid => jid === 'status@broadcast'
-export const isBroadcastJid = jid => serverOf(jid) === 'broadcast'
+export function isStatusJid(jid) {
+  return jid === 'status@broadcast'
+}
+
+export function isBroadcastJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@broadcast')
+}
 
 export function cleanJid(jid) {
   if (!jid || typeof jid !== 'string') return jid
+
   jid = jid.trim()
 
-  const at = jid.indexOf('@')
-  if (at === -1) return jid
+  if (/:\d+@/.test(jid)) {
+    const [user, server] = jid.split('@')
+    return `${user.split(':')[0]}@${server}`
+  }
 
-  const user = jid.slice(0, at)
-  const colon = user.indexOf(':')
-
-  return colon === -1 ? jid : `${user.slice(0, colon)}@${jid.slice(at + 1)}`
+  return jid
 }
 
 function toPhoneJid(value) {
@@ -37,28 +40,27 @@ function toPhoneJid(value) {
 
   const jid = cleanJid(value.includes('@') ? value : `${value.replace(/\D/g, '')}@s.whatsapp.net`)
 
-  if (!isPhoneJid(jid) || !jidUser(jid)) return null
+  if (!isPhoneJid(jid)) return null
 
-  return jid.endsWith('@c.us') ? `${jidUser(jid)}@s.whatsapp.net` : jid
+  const user = jid.split('@')[0]
+
+  return user ? `${user}@s.whatsapp.net` : null
 }
 
-function toLidJid(value) {
+function cleanUsername(value) {
   if (!value || typeof value !== 'string') return null
 
-  const jid = cleanJid(value.includes('@') ? value : `${value.replace(/\D/g, '')}@lid`)
-
-  return isLidJid(jid) && jidUser(jid) ? jid : null
+  return value.trim().replace(/^@/, '').toLowerCase() || null
 }
 
-export function getAlternatePhoneJid(key) {
-  if (!key) return null
+function readParticipant(p) {
+  const ids = [p?.id, p?.jid, p?.lid].map(cleanJid).filter(Boolean)
 
-  for (const v of [key.participantAlt, key.remoteJidAlt, key.senderPn, key.participantPn]) {
-    const pn = toPhoneJid(v)
-    if (pn) return pn
+  return {
+    lid: ids.find(isLidJid) || null,
+    phone: [p?.phoneNumber, ...ids].map(toPhoneJid).find(Boolean) || null,
+    username: cleanUsername(p?.username || p?.participantUsername)
   }
-
-  return null
 }
 
 function getMapping(conn) {
@@ -67,161 +69,50 @@ function getMapping(conn) {
     || null
 }
 
-function cacheGet(conn, key) {
-  try {
-    return getMapping(conn)?.mappingCache?.get?.(key) ?? null
-  } catch {
-    return null
-  }
+function getCache(conn) {
+  return getMapping(conn)?.mappingCache || null
 }
 
 function fromCacheLidToPn(lidJid, conn) {
-  if (!isLidJid(lidJid)) return null
-  return toPhoneJid(cacheGet(conn, `lid:${jidUser(lidJid)}`))
+  const cache = getCache(conn)
+
+  if (!cache || !isLidJid(lidJid)) return null
+
+  const lid = cleanJid(lidJid).split('@')[0]
+  const value = cache.get(`lid:${lid}`)
+
+  return toPhoneJid(value)
 }
 
 function fromCachePnToLid(phoneJid, conn) {
-  if (!isPhoneJid(phoneJid)) return null
-  return toLidJid(cacheGet(conn, `pn:${jidUser(phoneJid)}`))
-}
+  const cache = getCache(conn)
 
-async function fromMappingLidToPn(lidJid, conn) {
-  try {
-    return toPhoneJid(await getMapping(conn)?.getPNForLID?.(lidJid))
-  } catch {
-    return null
-  }
-}
+  if (!cache || !isPhoneJid(phoneJid)) return null
 
-async function fromMappingPnToLid(phoneJid, conn) {
-  try {
-    return toLidJid(await getMapping(conn)?.getLIDForPN?.(phoneJid))
-  } catch {
-    return null
-  }
-}
+  const pn = cleanJid(phoneJid).split('@')[0]
+  const value = cache.get(`pn:${pn}`)
 
-async function persistMapping(lid, pn, conn) {
-  try {
-    await getMapping(conn)?.storeLIDPNMappings?.([{ lid, pn }])
-  } catch {}
-}
+  if (!value || typeof value !== 'string') return null
 
-async function fetchMetadata(conn, chat) {
-  const hit = metaCache.get(chat)
-  if (hit && Date.now() - hit.at < META_TTL) return hit.data
-
-  if (metaInflight.has(chat)) return metaInflight.get(chat)
-
-  const task = (async () => {
-    try {
-      const data = await conn.groupMetadata(chat)
-
-      metaCache.set(chat, { at: Date.now(), data })
-      if (metaCache.size > META_MAX) metaCache.delete(metaCache.keys().next().value)
-
-      return data
-    } catch {
-      return null
-    } finally {
-      metaInflight.delete(chat)
-    }
-  })()
-
-  metaInflight.set(chat, task)
-  return task
-}
-
-function normalizeParticipant(p) {
-  if (!p) return null
-
-  const id = cleanJid(p.id || p.jid || '')
-
-  return {
-    id,
-    lid: toLidJid(p.lid) || (isLidJid(id) ? id : null),
-    pn: toPhoneJid(p.phoneNumber) || (isPhoneJid(id) ? toPhoneJid(id) : null),
-  }
-}
-
-function findParticipant(participants, jid) {
-  const raw = jidUser(jid)
-  let loose = null
-
-  for (const p of participants) {
-    const e = normalizeParticipant(p)
-    if (!e) continue
-
-    if (e.id === jid || e.lid === jid || e.pn === jid) return e
-
-    if (!loose && raw && [e.id, e.lid, e.pn].some(x => x && jidUser(x) === raw)) loose = e
-  }
-
-  return loose
-}
-
-async function findInChat(jid, conn, chat, want) {
-  if (!jid || !conn || !isGroupJid(chat)) return null
-
-  const local = conn.chats?.[chat]?.metadata?.participants
-
-  if (local?.length) {
-    const e = findParticipant(local, jid)
-    if (e?.[want]) return e
-  }
-
-  const meta = await fetchMetadata(conn, chat)
-
-  if (!meta?.participants?.length) return null
-
-  const e = findParticipant(meta.participants, jid)
-  return e?.[want] ? e : null
-}
-
-export async function resolveFromParticipants(jid, conn, chat) {
-  jid = cleanJid(jid)
-  return (await findInChat(jid, conn, chat, 'pn'))?.pn || null
-}
-
-export async function getLidFromParticipants(jid, conn, chat) {
-  jid = cleanJid(jid)
-  return (await findInChat(jid, conn, chat, 'lid'))?.lid || null
-}
-
-export function clearLidCaches() {
-  metaCache.clear()
-  metaInflight.clear()
+  return value.includes('@')
+    ? cleanJid(value)
+    : `${value}@lid`
 }
 
 export function resolveJidToPhone(jid, conn) {
-  jid = cleanJid(jid)
+  const phoneJid = resolveToPhoneJid(jid, conn)
 
-  if (!jid || typeof jid !== 'string') return null
-
-  if (isPhoneJid(jid)) return jidUser(jid)
-
-  if (isLidJid(jid)) {
-    const pn = fromCacheLidToPn(jid, conn)
-    return pn ? jidUser(pn) : null
-  }
-
-  if (isGroupJid(jid) || isNewsletterJid(jid) || isBroadcastJid(jid)) return null
-
-  return jid.split('@')[0].replace(/\D/g, '') || null
+  return phoneJid ? phoneJid.split('@')[0] : null
 }
 
 export function resolveToPhoneJid(jid, conn) {
   jid = cleanJid(jid)
 
-  if (!jid || typeof jid !== 'string') return null
+  if (!jid) return null
 
-  if (isPhoneJid(jid)) return toPhoneJid(jid)
-
-  if (isLidJid(jid)) return fromCacheLidToPn(jid, conn)
-
-  if (jid.includes('@')) return null
-
-  return toPhoneJid(jid)
+  return isLidJid(jid)
+    ? fromCacheLidToPn(jid, conn)
+    : toPhoneJid(String(jid))
 }
 
 export function normalizeSenderJid(jid, conn) {
@@ -242,55 +133,148 @@ export function getLidForJid(jid, conn) {
   return fromCachePnToLid(jid, conn)
 }
 
-export async function resolveAnyJidDetailed(jid, conn, chat) {
+export async function resolveToPhoneJidAsync(jid, conn) {
   jid = cleanJid(jid)
 
-  if (!jid || typeof jid !== 'string') return { jid: null, phoneJid: null, source: 'none' }
+  if (!jid) return null
 
   if (!isLidJid(jid)) {
-    const phoneJid = resolveToPhoneJid(jid, conn)
-    return { jid: phoneJid || jid, phoneJid, source: phoneJid ? 'direct' : 'none' }
+    return resolveToPhoneJid(jid, conn) || jid
   }
 
-  const hit = (phoneJid, source) => ({ jid: phoneJid, phoneJid, source })
+  const mapping = getMapping(conn)
 
-  const cached = fromCacheLidToPn(jid, conn)
-  if (cached) return hit(cached, 'cache')
+  try {
+    const pn = toPhoneJid(await mapping?.getPNForLID?.(jid))
 
-  const mapped = await fromMappingLidToPn(jid, conn)
-  if (mapped) return hit(mapped, 'mapping')
+    if (pn) return pn
+  } catch {}
 
-  const fromGroup = await resolveFromParticipants(jid, conn, chat)
-  if (fromGroup) {
-    persistMapping(jid, fromGroup, conn)
-    return hit(fromGroup, 'participants')
-  }
-
-  return { jid, phoneJid: null, source: 'none' }
+  return resolveToPhoneJid(jid, conn) || jid
 }
 
-export async function resolveToPhoneJidAsync(jid, conn) {
-  return (await resolveAnyJidDetailed(jid, conn)).jid
-}
-
-export async function resolveAnyJid(jid, conn, chat) {
-  return (await resolveAnyJidDetailed(jid, conn, chat)).jid
-}
-
-export function resolveManyToPhoneJid(jids, conn, chat) {
-  return Promise.all((jids || []).map(j => resolveAnyJid(j, conn, chat)))
-}
-
-export async function getLidForJidAsync(jid, conn, chat = null) {
+export async function getLidForJidAsync(jid, conn) {
   jid = cleanJid(jid)
 
   if (!jid || !isPhoneJid(jid)) return null
 
-  return (
-    await fromMappingPnToLid(jid, conn)
-    || fromCachePnToLid(jid, conn)
-    || (chat ? await getLidFromParticipants(jid, conn, chat) : null)
-  )
+  const mapping = getMapping(conn)
+
+  try {
+    const lid = await mapping?.getLIDForPN?.(jid)
+
+    if (lid && typeof lid === 'string') {
+      return cleanJid(lid.includes('@') ? lid : `${lid}@lid`)
+    }
+  } catch {}
+
+  return getLidForJid(jid, conn)
+}
+
+export async function resolveFromParticipants(jid, conn, chat) {
+  jid = cleanJid(jid)
+
+  if (!jid || !conn || !isGroupJid(chat)) return null
+
+  let metadata = null
+
+  try {
+    metadata = conn.chats?.[chat]?.metadata || await conn.groupMetadata(chat)
+  } catch {}
+
+  const user = jid.split('@')[0]
+
+  for (const p of metadata?.participants || []) {
+    const entry = readParticipant(p)
+    const key = isLidJid(jid) ? entry.lid : entry.phone
+
+    if (key?.split('@')[0] === user && entry.phone) return entry.phone
+  }
+
+  return null
+}
+
+export async function findUser(query, conn, chat, known = {}) {
+  const jid = cleanJid(query)
+  const found = {
+    lid: isLidJid(jid) ? jid : null,
+    phone: toPhoneJid(known.phone) || (isPhoneJid(jid) ? toPhoneJid(jid) : null),
+    username: cleanUsername(known.username)
+  }
+  const wanted = found.lid || found.phone ? null : cleanUsername(jid)
+
+  const absorb = p => {
+    const entry = readParticipant(p)
+    const hit = (wanted && entry.username === wanted)
+      || (found.lid && entry.lid === found.lid)
+      || (found.phone && entry.phone === found.phone)
+
+    if (!hit) return
+
+    found.lid ||= entry.lid
+    found.phone ||= entry.phone
+    found.username ||= entry.username
+  }
+
+  const complete = async () => {
+    if (found.lid && !found.phone) {
+      const pn = await resolveToPhoneJidAsync(found.lid, conn)
+      if (isPhoneJid(pn)) found.phone = pn
+    }
+
+    if (found.phone && !found.lid) {
+      found.lid = await getLidForJidAsync(found.phone, conn)
+    }
+  }
+
+  if (isGroupJid(chat)) {
+    try {
+      (await conn.groupMetadata(chat))?.participants?.forEach(absorb)
+    } catch {}
+  }
+
+  for (const source of [conn.contacts, conn.store?.contacts, conn.chats]) {
+    Object.values(source || {}).forEach(absorb)
+  }
+
+  await complete()
+
+  if (!found.lid || !found.phone) {
+    try {
+      const groups = await conn.groupFetchAllParticipating()
+      Object.values(groups || {}).forEach(group => group.participants?.forEach(absorb))
+    } catch {}
+
+    await complete()
+  }
+
+  return found
+}
+
+export async function resolveAnyJid(jid, conn, chat) {
+  jid = cleanJid(jid)
+
+  if (!jid) return null
+
+  if (isPhoneJid(jid)) {
+    return jid.endsWith('@c.us')
+      ? `${jid.split('@')[0]}@s.whatsapp.net`
+      : jid
+  }
+
+  const fromMapping = await resolveToPhoneJidAsync(jid, conn)
+
+  if (fromMapping && isPhoneJid(fromMapping)) {
+    return fromMapping
+  }
+
+  const fromParticipants = await resolveFromParticipants(jid, conn, chat)
+
+  if (fromParticipants && isPhoneJid(fromParticipants)) {
+    return fromParticipants
+  }
+
+  return jid
 }
 
 export function resolveUserId(jid, conn, fallback = null) {
@@ -309,4 +293,4 @@ export function normalizeParticipantEntry(p, conn) {
     )
 
   return normalizeSenderJid(jid, conn) || jid || ''
-}
+    }
