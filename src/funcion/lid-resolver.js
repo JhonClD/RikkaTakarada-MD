@@ -246,14 +246,16 @@ function extractEntryFields(key, val) {
       || (typeof key === 'string' && isPhoneJid(cleanJid(key)) ? cleanJid(key) : '')
   )
 
-  const username = val.username
-    ? String(val.username).replace(/^@/, '').trim()
+  const rawUsername = val.username || val.userName
+  const username = rawUsername
+    ? String(rawUsername).replace(/^@/, '').trim()
     : null
 
-  const pushName = val.pushName || val.notify || null
-  const verifiedName = val.verifiedName || null
-  const savedName = (!isGroupJid(id || key) && val.name && !looksLikeRawJidOrPhone(val.name, id || phoneJid || lid))
-    ? val.name
+  const pushName = val.pushName || val.pushname || val.notify || val.notifyName || null
+  const verifiedName = val.verifiedName || val.verifiedBizName || null
+  const rawSavedName = val.name || val.vname || val.nombre || val.registeredName || null
+  const savedName = (!isGroupJid(id || key) && rawSavedName && !looksLikeRawJidOrPhone(rawSavedName, id || phoneJid || lid))
+    ? String(rawSavedName).trim()
     : null
 
   return {
@@ -351,7 +353,140 @@ function findInLocalStoresSync(targetJid, conn, { deepScan = true } = {}) {
     if (!best.savedName && ownerMatch.name) best.savedName = ownerMatch.name
   }
 
+  for (const meObj of [c?.user, c?.authState?.creds?.me].filter(Boolean)) {
+    const meInfo = extractEntryFields(meObj.id || '', meObj)
+    if (matchesTarget(meInfo)) mergeEntry(meInfo)
+  }
+
   return best
+}
+
+function getStoreMessagesList(msgContainer) {
+  if (!msgContainer) return []
+  if (Array.isArray(msgContainer)) return msgContainer
+  if (Array.isArray(msgContainer.array)) return msgContainer.array
+  if (msgContainer instanceof Map) return Array.from(msgContainer.values())
+  if (typeof msgContainer.toJSON === 'function') {
+    const json = msgContainer.toJSON()
+    if (Array.isArray(json)) return json
+  }
+  if (typeof msgContainer === 'object') return Object.values(msgContainer)
+  return []
+}
+
+function findInfoFromStoredMessages(targetJids, conn, preferredChat = null) {
+  const c = getGlobalConn(conn)
+  const cleanTargets = [...new Set((targetJids || []).filter(Boolean).map(cleanJid))]
+  if (!cleanTargets.length || !c) return null
+
+  const targetLids = new Set(cleanTargets.filter(isLidJid).map(j => j.split('@')[0]))
+  const targetPns = new Set(cleanTargets.filter(isPhoneJid).map(j => j.split('@')[0]))
+
+  const matchesMsgSender = msg => {
+    if (!msg || typeof msg !== 'object') return false
+    const k = msg.key || {}
+    const jids = [
+      k.participant,
+      k.participantAlt,
+      k.senderPn,
+      k.participantPn,
+      k.senderLid,
+      k.participantLid,
+      isGroupJid(k.remoteJid) ? null : k.remoteJid,
+      isGroupJid(k.remoteJidAlt) ? null : k.remoteJidAlt,
+      msg.participant,
+      msg.sender,
+    ]
+      .filter(j => typeof j === 'string' && j.includes('@'))
+      .map(cleanJid)
+
+    for (const j of jids) {
+      if (cleanTargets.includes(j)) return true
+      const user = j.split('@')[0]
+      if (isLidJid(j) && targetLids.has(user)) return true
+      if (isPhoneJid(j) && targetPns.has(user)) return true
+    }
+    return false
+  }
+
+  const found = {
+    pushName: null,
+    verifiedName: null,
+    phoneJid: null,
+    lidJid: null,
+  }
+
+  const scanMsgList = list => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const msg = list[i]
+      if (!matchesMsgSender(msg)) continue
+
+      const k = msg.key || {}
+      const allMsgJids = [
+        k.participant,
+        k.participantAlt,
+        k.senderPn,
+        k.participantPn,
+        k.senderLid,
+        k.participantLid,
+        isGroupJid(k.remoteJid) ? null : k.remoteJid,
+        isGroupJid(k.remoteJidAlt) ? null : k.remoteJidAlt,
+        msg.sender,
+      ].filter(j => typeof j === 'string' && j.includes('@')).map(cleanJid)
+
+      if (!found.phoneJid) {
+        const pn = allMsgJids.find(isPhoneJid)
+        if (pn) found.phoneJid = toPhoneJid(pn)
+      }
+      if (!found.lidJid) {
+        const lid = allMsgJids.find(isLidJid)
+        if (lid) found.lidJid = lid
+      }
+      if (!found.pushName && msg.pushName && !looksLikeRawJidOrPhone(msg.pushName)) {
+        found.pushName = String(msg.pushName).trim()
+      }
+      if (!found.verifiedName && msg.verifiedBizName && !looksLikeRawJidOrPhone(msg.verifiedBizName)) {
+        found.verifiedName = String(msg.verifiedBizName).trim()
+      }
+
+      if (found.pushName && found.phoneJid && found.lidJid) return true
+    }
+    return false
+  }
+
+  const msgStores = [
+    c?.messages,
+    c?.store?.messages,
+    global?.store?.messages,
+  ].filter(Boolean)
+
+  if (preferredChat) {
+    const cleanPref = cleanJid(preferredChat)
+    const prefChatObj = readCacheValue(c?.chats, cleanPref) || readCacheValue(c?.chats, preferredChat)
+    if (prefChatObj?.messages && scanMsgList(getStoreMessagesList(prefChatObj.messages))) {
+      return found
+    }
+    for (const store of msgStores) {
+      const container = readCacheValue(store, cleanPref) || readCacheValue(store, preferredChat)
+      if (container && scanMsgList(getStoreMessagesList(container))) return found
+    }
+  }
+
+  for (const chatStore of [c?.chats, c?.store?.chats, global?.store?.chats].filter(Boolean)) {
+    for (const [, chatObj] of iterStoreEntries(chatStore)) {
+      if (chatObj?.messages && scanMsgList(getStoreMessagesList(chatObj.messages))) {
+        return found
+      }
+    }
+  }
+
+  for (const store of msgStores) {
+    for (const [, container] of iterStoreEntries(store)) {
+      if (scanMsgList(getStoreMessagesList(container))) return found
+    }
+  }
+
+  return found
 }
 
 async function fromAuthStateLidToPn(lidJid, conn) {
@@ -802,7 +937,13 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
   }
 
-  const primaryCheckJids = () => [...new Set([lidJid, phoneJid].filter(Boolean))]
+  const primaryCheckJids = () => [...new Set([phoneJid, lidJid].filter(Boolean))]
+
+  const msgHintInfo = findInfoFromStoredMessages(primaryCheckJids(), c, chat)
+  if (msgHintInfo) {
+    mergeLocalInfo(msgHintInfo, 'historial_mensajes')
+  }
+
   const groups = await collectGroupMetadatas(c, chat, Boolean(deepGroupScan))
 
   const scanGroups = groupList => {
@@ -835,6 +976,11 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     mergeLocalInfo(findInLocalStoresSync(jid, c, { deepScan: true }), 'stores_locales')
   }
 
+  if (!names.pushName || !phoneJid || !lidJid) {
+    const msgHintInfo2 = findInfoFromStoredMessages(primaryCheckJids(), c, chat)
+    if (msgHintInfo2) mergeLocalInfo(msgHintInfo2, 'historial_mensajes')
+  }
+
   const prevPnBeforeDb = phoneJid
   const prevLidBeforeDb = lidJid
   const dbUsers = global?.db?.data?.users
@@ -842,9 +988,11 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     for (const jid of primaryCheckJids()) {
       const u = dbUsers[jid]
       if (u) {
-        if (!names.dbName && u.name && !looksLikeRawJidOrPhone(u.name, jid)) names.dbName = u.name
-        if (!names.pushName && u.pushName) names.pushName = u.pushName
-        if (!names.username && u.username) names.username = String(u.username).replace(/^@/, '')
+        const dbSaved = u.name || u.nombre || u.registeredName
+        if (!names.dbName && dbSaved && !looksLikeRawJidOrPhone(dbSaved, jid)) names.dbName = String(dbSaved).trim()
+        const dbPush = u.pushName || u.pushname || u.notify
+        if (!names.pushName && dbPush && !looksLikeRawJidOrPhone(dbPush, jid)) names.pushName = String(dbPush).trim()
+        if (!names.username && (u.username || u.userName)) names.username = String(u.username || u.userName).replace(/^@/, '').trim()
         if (!phoneJid && (u.jid || u.phone || u.number)) {
           const pn = toPhoneJid(String(u.jid || u.phone || u.number))
           if (pn) { phoneJid = pn; sources.add('db_users') }
@@ -856,7 +1004,7 @@ export async function resolveUserIdentity(target, conn, options = {}) {
       }
     }
 
-    if ((lidJid && !phoneJid) || (phoneJid && !lidJid)) {
+    if ((lidJid && !phoneJid) || (phoneJid && !lidJid) || !names.pushName) {
       const targetLidUser = lidJid ? lidJid.split('@')[0] : null
       const targetPnUser = phoneJid ? phoneJid.split('@')[0] : null
       for (const [k, u] of Object.entries(dbUsers)) {
@@ -869,8 +1017,11 @@ export async function resolveUserIdentity(target, conn, options = {}) {
         if (hit) {
           if (!phoneJid && uPn) { phoneJid = uPn; sources.add('db_users') }
           if (!lidJid && uLid && isLidJid(uLid)) { lidJid = uLid; sources.add('db_users') }
-          if (!names.dbName && u.name && !looksLikeRawJidOrPhone(u.name, uPn || uLid)) names.dbName = u.name
-          if (!names.username && u.username) names.username = String(u.username).replace(/^@/, '')
+          const dbSaved = u.name || u.nombre || u.registeredName
+          if (!names.dbName && dbSaved && !looksLikeRawJidOrPhone(dbSaved, uPn || uLid)) names.dbName = String(dbSaved).trim()
+          const dbPush = u.pushName || u.pushname || u.notify
+          if (!names.pushName && dbPush && !looksLikeRawJidOrPhone(dbPush, uPn || uLid)) names.pushName = String(dbPush).trim()
+          if (!names.username && (u.username || u.userName)) names.username = String(u.username || u.userName).replace(/^@/, '').trim()
           break
         }
       }
@@ -882,9 +1033,28 @@ export async function resolveUserIdentity(target, conn, options = {}) {
   }
 
   const allTargets = primaryCheckJids()
+  const userTargets = allTargets.filter(jid => isPhoneJid(jid) || isLidJid(jid))
+
+  if (!names.username && userTargets.length && typeof c?.getUsernames === 'function') {
+    try {
+      let res = await c.getUsernames(...userTargets)
+      if (!Array.isArray(res) && !res?.length) {
+        res = await c.getUsernames(userTargets)
+      }
+      const list = Array.isArray(res) ? res : (res ? [res] : [])
+      for (const entry of list) {
+        const uname = entry?.username || entry?.userName
+        if (uname && String(uname).trim()) {
+          names.username = String(uname).replace(/^@/, '').trim()
+          sources.add('getUsernames')
+          break
+        }
+      }
+    } catch {}
+  }
+
   if (typeof c?.getName === 'function') {
-    for (const jid of allTargets) {
-      if (!isPhoneJid(jid) && !isLidJid(jid)) continue
+    for (const jid of userTargets) {
       try {
         const gName = await Promise.resolve(c.getName(jid))
         if (gName && !looksLikeRawJidOrPhone(gName, jid)) {
@@ -894,15 +1064,14 @@ export async function resolveUserIdentity(target, conn, options = {}) {
     }
   }
 
-  for (const jid of allTargets) {
-    if (!isPhoneJid(jid) && !isLidJid(jid)) continue
+  for (const jid of userTargets) {
     if (!bio && typeof c?.fetchStatus === 'function') {
       try {
         const st = await c.fetchStatus(jid)
         const item = Array.isArray(st) ? st[0] : st
-        const statusText = typeof item?.status === 'string'
-          ? item.status
-          : item?.status?.status
+        const statusText = typeof item === 'string'
+          ? item
+          : (typeof item?.status === 'string' ? item.status : item?.status?.status)
         if (statusText && String(statusText).trim()) {
           bio = String(statusText).trim()
         }
@@ -916,6 +1085,10 @@ export async function resolveUserIdentity(target, conn, options = {}) {
         }
       } catch {}
     }
+  }
+
+  if (!bio && businessProfile?.description) {
+    bio = String(businessProfile.description).trim()
   }
 
   names.displayName =
@@ -1137,6 +1310,52 @@ export async function findUserByQuery(rawQuery, conn, chat) {
   for (const { metadata } of groups) {
     for (const p of metadata.participants || []) {
       addCandidate(extractEntryFields(p.id || p.jid || p.lid, p), 'participants')
+    }
+  }
+
+  const addMessageCandidate = msg => {
+    if (!msg || typeof msg !== 'object' || !msg.pushName) return
+    const k = msg.key || {}
+    const jids = [
+      k.participant,
+      k.participantAlt,
+      k.senderPn,
+      k.participantPn,
+      k.senderLid,
+      k.participantLid,
+      isGroupJid(k.remoteJid) ? null : k.remoteJid,
+      isGroupJid(k.remoteJidAlt) ? null : k.remoteJidAlt,
+      msg.participant,
+      msg.sender,
+    ].filter(j => typeof j === 'string' && j.includes('@')).map(cleanJid)
+
+    if (!jids.length) return
+    const pn = jids.find(isPhoneJid)
+    const lid = jids.find(isLidJid)
+    addCandidate({
+      id: pn || lid || jids[0],
+      phoneJid: pn ? toPhoneJid(pn) : null,
+      lidJid: lid || null,
+      username: null,
+      pushName: !looksLikeRawJidOrPhone(msg.pushName) ? String(msg.pushName).trim() : null,
+      verifiedName: msg.verifiedBizName ? String(msg.verifiedBizName).trim() : null,
+      savedName: null,
+    }, 'historial_mensajes')
+  }
+
+  for (const chatStore of [c?.chats, c?.store?.chats, global?.store?.chats].filter(Boolean)) {
+    for (const [, chatObj] of iterStoreEntries(chatStore)) {
+      if (chatObj?.messages) {
+        const list = getStoreMessagesList(chatObj.messages)
+        for (let i = list.length - 1; i >= 0; i--) addMessageCandidate(list[i])
+      }
+    }
+  }
+
+  for (const store of [c?.messages, c?.store?.messages, global?.store?.messages].filter(Boolean)) {
+    for (const [, container] of iterStoreEntries(store)) {
+      const list = getStoreMessagesList(container)
+      for (let i = list.length - 1; i >= 0; i--) addMessageCandidate(list[i])
     }
   }
 
