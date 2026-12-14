@@ -34,15 +34,30 @@ const saveThemeState = (state) => {
   fs.mkdirSync(DATA_DIR, { recursive: true })
   fs.writeFileSync(THEME_STATE_FILE, JSON.stringify(state, null, 2))
 }
+// Un cambio de solo burbujas (preset) no toca el fondo: la imagen ya
+// capturada se conserva, o /theme get la perdería al cambiar el color.
+export const mergeThemeEntry = (prev, info, imageFile = null) => {
+  const entry = { ...info, at: new Date().toISOString() }
+  if (imageFile) entry.imageFile = imageFile
+  if (info.type === 'image') entry.wallpaperLabel = 'fondo con imagen'
+  if (info.type === 'preset' && prev?.imageFile) {
+    entry.imageFile = prev.imageFile
+    entry.wallpaperLabel = prev.wallpaperLabel || 'fondo con imagen'
+    if (!String(entry.label || '').includes(entry.wallpaperLabel)) {
+      entry.label = `${entry.label} · ${entry.wallpaperLabel}`
+    }
+  }
+  return entry
+}
 const recordTheme = (chat, info, imageBuffer = null) => {
   const state = loadThemeState()
-  const entry = { ...info, at: new Date().toISOString() }
+  let imageFile = null
   if (imageBuffer?.length) {
     fs.mkdirSync(THEME_IMAGES_DIR, { recursive: true })
-    const file = path.join(THEME_IMAGES_DIR, `${chat.replace(/[^0-9]/g, '')}.jpg`)
-    fs.writeFileSync(file, imageBuffer)
-    entry.imageFile = file
+    imageFile = path.join(THEME_IMAGES_DIR, `${chat.replace(/[^0-9]/g, '')}.jpg`)
+    fs.writeFileSync(imageFile, imageBuffer)
   }
+  const entry = mergeThemeEntry(state[chat], info, imageFile)
   state[chat] = entry
   saveThemeState(state)
   return entry
@@ -417,18 +432,24 @@ handler.all = async function (m) {
     const setting = m.message?.protocolMessage?.chatThemeSetting
     if (!setting) return
     if (setting.clearTheme) return recordTheme(m.chat, { type: 'reset', label: 'tema predeterminado' })
+    // WhatsApp puede mandar fondo y burbujas en el mismo aviso: se
+    // registran los dos, no solo el fondo.
+    const scheme = setting.colorSchemeId || null
+    const withScheme = (label) => scheme ? `${label} · burbujas ${scheme}` : label
     if (setting.customImage?.directPath) {
       const img = await downloadWallpaperImage(setting.customImage).catch(() => null)
-      return recordTheme(m.chat, { type: 'image', label: 'fondo con imagen' }, img)
+      const label = img ? withScheme('fondo con imagen') : withScheme('fondo con imagen (no se pudo descargar; vuelve a aplicarlo)')
+      return recordTheme(m.chat, { type: 'image', label, scheme }, img)
     }
-    if (setting.colorSchemeId) return recordTheme(m.chat, { type: 'preset', label: setting.colorSchemeId, scheme: setting.colorSchemeId })
     if (setting.solidColor) {
       const argb = setting.solidColor.backgroundLightArgb ?? setting.solidColor.backgroundDarkArgb
       const hex = typeof argb === 'number' ? (argb & 0xffffff).toString(16).padStart(6, '0') : null
-      return recordTheme(m.chat, { type: 'solid', label: hex ? `#${hex.toUpperCase()}` : 'fondo de color sólido', hex })
+      return recordTheme(m.chat, { type: 'solid', label: withScheme(hex ? `#${hex.toUpperCase()}` : 'fondo de color sólido'), hex, scheme })
     }
-    if (setting.stockImage) return recordTheme(m.chat, { type: 'stock', label: 'imagen de la galería de WhatsApp' })
-    if (setting.defaultWallpaper) return recordTheme(m.chat, { type: 'default', label: 'fondo predeterminado' })
+    if (setting.stockImage) return recordTheme(m.chat, { type: 'stock', label: withScheme('imagen de la galería de WhatsApp'), scheme })
+    if (setting.animatedWallpaper) return recordTheme(m.chat, { type: 'animated', label: withScheme('fondo animado de WhatsApp'), scheme })
+    if (setting.defaultWallpaper) return recordTheme(m.chat, { type: 'default', label: withScheme('fondo predeterminado'), scheme })
+    if (scheme) return recordTheme(m.chat, { type: 'preset', label: scheme, scheme })
   } catch (e) { console.error('[tema] captura:', e?.message || e) }
 }
 
