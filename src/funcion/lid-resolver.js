@@ -1,123 +1,447 @@
+const LID_SERVERS = ['@lid', '@hosted.lid']
+const PHONE_SERVERS = ['@s.whatsapp.net', '@c.us', '@hosted']
+
+function getGlobalConn(conn) {
+  return conn || global?.conn || null
+}
+
+function readCacheValue(cache, key) {
+  if (!cache || !key) return null
+  if (typeof cache.get === 'function') return cache.get(key) ?? null
+  return Object.prototype.hasOwnProperty.call(cache, key) ? cache[key] : null
+}
+
+function iterStoreEntries(store) {
+  if (!store) return []
+  if (store instanceof Map) return Array.from(store.entries())
+  if (Array.isArray(store)) return store.map((v, i) => [v?.id || String(i), v])
+  if (typeof store === 'object') return Object.entries(store)
+  return []
+}
+
+function normalizeText(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+}
+
+function isPlainDigits(value) {
+  return typeof value === 'string' && /^\d+$/.test(value.trim())
+}
+
+function looksLikeRawJidOrPhone(text, jid = '') {
+  if (!text || typeof text !== 'string') return true
+  const t = text.trim()
+  if (!t) return true
+  if (t.includes('@')) return true
+  const digitsOnly = t.replace(/[\s+()-]/g, '')
+  const jidUser = cleanJid(jid).split('@')[0]
+  return /^\d+$/.test(digitsOnly) && (digitsOnly === jidUser || digitsOnly.length >= 7)
+}
+
+export function isHostedLidJid(jid) {
+  return typeof jid === 'string' && jid.trim().toLowerCase().endsWith('@hosted.lid')
+}
+
+export function isHostedPhoneJid(jid) {
+  return typeof jid === 'string' && jid.trim().toLowerCase().endsWith('@hosted')
+}
+
 export function isLidJid(jid) {
-  return typeof jid === 'string' && (jid.endsWith('@lid') || jid.endsWith('@hosted.lid'))
+  if (typeof jid !== 'string') return false
+  const lower = jid.trim().toLowerCase()
+  return LID_SERVERS.some(suffix => lower.endsWith(suffix))
 }
 
 export function isPhoneJid(jid) {
-  return typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us') || jid.endsWith('@hosted'))
+  if (typeof jid !== 'string') return false
+  const lower = jid.trim().toLowerCase()
+  return PHONE_SERVERS.some(suffix => lower.endsWith(suffix))
 }
 
 export function isGroupJid(jid) {
-  return typeof jid === 'string' && jid.endsWith('@g.us')
+  return typeof jid === 'string' && jid.trim().toLowerCase().endsWith('@g.us')
 }
 
 export function isNewsletterJid(jid) {
-  return typeof jid === 'string' && jid.endsWith('@newsletter')
+  return typeof jid === 'string' && jid.trim().toLowerCase().endsWith('@newsletter')
 }
 
 export function isStatusJid(jid) {
-  return jid === 'status@broadcast'
+  return typeof jid === 'string' && jid.trim().toLowerCase() === 'status@broadcast'
 }
 
 export function isBroadcastJid(jid) {
-  return typeof jid === 'string' && jid.endsWith('@broadcast')
+  return typeof jid === 'string' && jid.trim().toLowerCase().endsWith('@broadcast')
 }
 
 export function cleanJid(jid) {
   if (!jid || typeof jid !== 'string') return jid
 
   jid = jid.trim()
+  if (!jid.includes('@')) return jid
 
-  if (/:\d+@/.test(jid)) {
-    const [user, server] = jid.split('@')
-    return `${user.split(':')[0]}@${server}`
+  const atIndex = jid.lastIndexOf('@')
+  let user = jid.slice(0, atIndex)
+  const server = jid.slice(atIndex + 1).toLowerCase()
+
+  if (user.includes(':')) {
+    user = user.split(':')[0]
   }
 
-  return jid
+  return `${user}@${server}`
 }
 
-function toPhoneJid(value) {
+export function getJidTypeLabel(jid) {
+  jid = cleanJid(jid)
+  if (!jid || typeof jid !== 'string') return 'Desconocido'
+  if (isHostedLidJid(jid)) return 'LID Hosted (@hosted.lid)'
+  if (jid.endsWith('@lid')) return 'LID Estándar (@lid)'
+  if (isHostedPhoneJid(jid)) return 'Teléfono Hosted (@hosted)'
+  if (jid.endsWith('@s.whatsapp.net')) return 'Teléfono WhatsApp (@s.whatsapp.net)'
+  if (jid.endsWith('@c.us')) return 'Teléfono Legacy (@c.us)'
+  if (isGroupJid(jid)) return 'Grupo (@g.us)'
+  if (isNewsletterJid(jid)) return 'Canal / Newsletter (@newsletter)'
+  if (isStatusJid(jid)) return 'Estados (status@broadcast)'
+  if (isBroadcastJid(jid)) return 'Difusión (@broadcast)'
+  return 'Otro JID'
+}
+
+export function toPhoneJid(value) {
   if (!value || typeof value !== 'string') return null
+  const cleaned = cleanJid(value)
 
-  const jid = cleanJid(value.includes('@') ? value : `${value.replace(/\D/g, '')}@s.whatsapp.net`)
-
-  if (!isPhoneJid(jid)) return null
-
-  const user = jid.split('@')[0]
-
-  return user ? `${user}@s.whatsapp.net` : null
-}
-
-function cleanUsername(value) {
-  if (!value || typeof value !== 'string') return null
-
-  return value.trim().replace(/^@/, '').toLowerCase() || null
-}
-
-function readParticipant(p) {
-  const ids = [p?.id, p?.jid, p?.lid].map(cleanJid).filter(Boolean)
-
-  return {
-    lid: ids.find(isLidJid) || null,
-    phone: [p?.phoneNumber, ...ids].map(toPhoneJid).find(Boolean) || null,
-    username: cleanUsername(p?.username || p?.participantUsername)
+  if (isLidJid(cleaned) || isGroupJid(cleaned) || isNewsletterJid(cleaned) || isBroadcastJid(cleaned)) {
+    return null
   }
+
+  if (isPhoneJid(cleaned)) {
+    const [user, server] = cleaned.split('@')
+    const digits = user.replace(/\D/g, '')
+    if (!digits) return null
+    return server === 'c.us'
+      ? `${digits}@s.whatsapp.net`
+      : `${digits}@${server}`
+  }
+
+  if (cleaned.includes('@')) return null
+  const digits = cleaned.replace(/\D/g, '')
+  return digits.length >= 6 ? `${digits}@s.whatsapp.net` : null
+}
+
+export function toLidJid(value, preferredServer = 'lid') {
+  if (!value || typeof value !== 'string') return null
+  const cleaned = cleanJid(value)
+
+  if (isLidJid(cleaned)) return cleaned
+  if (cleaned.includes('@')) return null
+
+  const digits = cleaned.replace(/\D/g, '')
+  if (!digits) return null
+  const server = preferredServer === 'hosted.lid' ? 'hosted.lid' : 'lid'
+  return `${digits}@${server}`
 }
 
 function getMapping(conn) {
-  return conn?.signalRepository?.lidMapping
-    || global?.conn?.signalRepository?.lidMapping
-    || null
+  const c = getGlobalConn(conn)
+  return c?.signalRepository?.lidMapping || null
 }
 
 function getCache(conn) {
   return getMapping(conn)?.mappingCache || null
 }
 
+function getAllContactSources(conn) {
+  const c = getGlobalConn(conn)
+  return [
+    c?.contacts,
+    c?.store?.contacts,
+    global?.store?.contacts,
+  ].filter(Boolean)
+}
+
 function fromCacheLidToPn(lidJid, conn) {
   const cache = getCache(conn)
-
   if (!cache || !isLidJid(lidJid)) return null
 
-  const lid = cleanJid(lidJid).split('@')[0]
-  const value = cache.get(`lid:${lid}`)
+  const cleaned = cleanJid(lidJid)
+  const lid = cleaned.split('@')[0]
+  const candidates = [`lid:${lid}`, cleaned, `${lid}@lid`, `${lid}@hosted.lid`, lid]
 
-  return toPhoneJid(value)
+  for (const key of candidates) {
+    const value = readCacheValue(cache, key)
+    if (!value || typeof value !== 'string') continue
+    if (isLidJid(value)) continue
+    const pn = toPhoneJid(value)
+    if (pn) return pn
+  }
+
+  return null
 }
 
 function fromCachePnToLid(phoneJid, conn) {
   const cache = getCache(conn)
-
   if (!cache || !isPhoneJid(phoneJid)) return null
 
-  const pn = cleanJid(phoneJid).split('@')[0]
-  const value = cache.get(`pn:${pn}`)
+  const cleaned = cleanJid(phoneJid)
+  const pn = cleaned.split('@')[0]
+  const candidates = [`pn:${pn}`, cleaned, `${pn}@s.whatsapp.net`, pn]
 
-  if (!value || typeof value !== 'string') return null
+  for (const key of candidates) {
+    const value = readCacheValue(cache, key)
+    if (!value || typeof value !== 'string') continue
+    if (isPhoneJid(value)) continue
+    const lid = toLidJid(value)
+    if (lid) return lid
+  }
 
-  return value.includes('@')
-    ? cleanJid(value)
-    : `${value}@lid`
+  return null
+}
+
+function fromOwnerConfig(jid) {
+  const cleaned = cleanJid(jid)
+  if (!cleaned || !Array.isArray(global?.owner)) return null
+  const rawUser = cleaned.split('@')[0].replace(/\D/g, '')
+
+  for (const entry of global.owner) {
+    if (!Array.isArray(entry)) continue
+    const [ownerNum, ownerName, , ownerLid] = entry
+    const cleanNum = String(ownerNum || '').replace(/\D/g, '')
+    const cleanLid = ownerLid ? cleanJid(String(ownerLid)) : null
+    const cleanLidUser = cleanLid ? cleanLid.split('@')[0].replace(/\D/g, '') : ''
+
+    const matchesPn = isPhoneJid(cleaned) && cleanNum && cleanNum === rawUser
+    const matchesLid = isLidJid(cleaned) && cleanLid && (cleanLid === cleaned || (cleanLidUser && cleanLidUser === rawUser))
+
+    if (matchesPn || matchesLid) {
+      return {
+        phoneJid: cleanNum ? `${cleanNum}@s.whatsapp.net` : null,
+        lidJid: cleanLid && isLidJid(cleanLid) ? cleanLid : toLidJid(cleanLid),
+        name: ownerName || null,
+      }
+    }
+  }
+
+  return null
+}
+
+function extractEntryFields(key, val) {
+  if (!val || typeof val !== 'object') return null
+
+  const id = cleanJid(val.id || val.jid || (typeof key === 'string' && key.includes('@') ? key : ''))
+  const explicitLid = toLidJid(val.lid || val.lidJid || '')
+  const lid = explicitLid
+    || (isLidJid(id) ? id : null)
+    || (typeof key === 'string' && isLidJid(cleanJid(key)) ? cleanJid(key) : null)
+
+  const phoneJid = toPhoneJid(
+    val.phoneNumber
+      || val.pn
+      || val.phone
+      || val.number
+      || (isPhoneJid(val.jid) ? val.jid : '')
+      || (isPhoneJid(id) ? id : '')
+      || (typeof key === 'string' && isPhoneJid(cleanJid(key)) ? cleanJid(key) : '')
+  )
+
+  const username = val.username
+    ? String(val.username).replace(/^@/, '').trim()
+    : null
+
+  const pushName = val.pushName || val.notify || null
+  const verifiedName = val.verifiedName || null
+  const savedName = (val.name && !looksLikeRawJidOrPhone(val.name, id || phoneJid || lid))
+    ? val.name
+    : (val.subject && !looksLikeRawJidOrPhone(val.subject, id || phoneJid || lid) ? val.subject : null)
+
+  return {
+    id: id || phoneJid || lid || null,
+    lidJid: isLidJid(lid) ? lid : null,
+    phoneJid: isPhoneJid(phoneJid) ? phoneJid : null,
+    username,
+    pushName,
+    verifiedName,
+    savedName,
+  }
+}
+
+function findInLocalStoresSync(targetJid, conn, { deepScan = true } = {}) {
+  const c = getGlobalConn(conn)
+  const cleaned = cleanJid(targetJid)
+  if (!cleaned) return null
+  const targetUser = cleaned.split('@')[0]
+  const searchingLid = isLidJid(cleaned)
+  const searchingPn = isPhoneJid(cleaned)
+
+  const best = {
+    phoneJid: searchingPn ? toPhoneJid(cleaned) : null,
+    lidJid: searchingLid ? cleaned : null,
+    username: null,
+    pushName: null,
+    verifiedName: null,
+    savedName: null,
+  }
+
+  const mergeEntry = info => {
+    if (!info) return
+    if (!best.phoneJid && info.phoneJid) best.phoneJid = info.phoneJid
+    if (!best.lidJid && info.lidJid) best.lidJid = info.lidJid
+    if (!best.username && info.username) best.username = info.username
+    if (!best.pushName && info.pushName) best.pushName = info.pushName
+    if (!best.verifiedName && info.verifiedName) best.verifiedName = info.verifiedName
+    if (!best.savedName && info.savedName) best.savedName = info.savedName
+  }
+
+  const matchesTarget = info => {
+    if (!info) return false
+    if (info.id === cleaned || info.lidJid === cleaned || info.phoneJid === cleaned) return true
+    if (searchingLid && info.lidJid?.split('@')[0] === targetUser) return true
+    if (searchingPn && info.phoneJid?.split('@')[0] === targetUser) return true
+    return false
+  }
+
+  for (const source of getAllContactSources(c)) {
+    const direct = typeof source.get === 'function' ? source.get(cleaned) : source[cleaned]
+    if (direct) mergeEntry(extractEntryFields(cleaned, direct))
+
+    if (deepScan) {
+      for (const [k, v] of iterStoreEntries(source)) {
+        const info = extractEntryFields(k, v)
+        if (matchesTarget(info)) mergeEntry(info)
+      }
+    }
+  }
+
+  if (c?.chats) {
+    const directChat = typeof c.chats.get === 'function' ? c.chats.get(cleaned) : c.chats[cleaned]
+    if (directChat) mergeEntry(extractEntryFields(cleaned, directChat))
+
+    if (deepScan) {
+      for (const [k, chatObj] of iterStoreEntries(c.chats)) {
+        const chatInfo = extractEntryFields(k, chatObj)
+        if (matchesTarget(chatInfo)) mergeEntry(chatInfo)
+
+        const participants = chatObj?.metadata?.participants
+        if (Array.isArray(participants)) {
+          for (const p of participants) {
+            const pInfo = extractEntryFields(p.id || p.jid || p.lid, p)
+            if (matchesTarget(pInfo)) mergeEntry(pInfo)
+          }
+        }
+      }
+    }
+  }
+
+  const dbUsers = global?.db?.data?.users
+  if (dbUsers && typeof dbUsers === 'object') {
+    for (const candidateKey of [cleaned, best.phoneJid, best.lidJid].filter(Boolean)) {
+      const u = dbUsers[candidateKey]
+      if (u) mergeEntry(extractEntryFields(candidateKey, u))
+    }
+  }
+
+  const ownerMatch = fromOwnerConfig(cleaned)
+  if (ownerMatch) {
+    if (!best.phoneJid && ownerMatch.phoneJid) best.phoneJid = ownerMatch.phoneJid
+    if (!best.lidJid && ownerMatch.lidJid) best.lidJid = ownerMatch.lidJid
+    if (!best.savedName && ownerMatch.name) best.savedName = ownerMatch.name
+  }
+
+  return best
+}
+
+async function fromAuthStateLidToPn(lidJid, conn) {
+  const c = getGlobalConn(conn)
+  const keys = c?.authState?.keys
+  if (!keys?.get || !isLidJid(lidJid)) return null
+
+  const cleaned = cleanJid(lidJid)
+  const user = cleaned.split('@')[0]
+  const candidates = [`${user}_reverse`, user, cleaned, `${user}@lid`, `${user}@hosted.lid`]
+
+  try {
+    const data = await keys.get('lid-mapping', candidates)
+    if (!data || typeof data !== 'object') return null
+
+    for (const key of candidates) {
+      const raw = data[key]
+      if (!raw) continue
+      const str = typeof raw === 'string' ? raw : (raw.pn || raw.jid || raw.phoneNumber || '')
+      if (!str || isLidJid(str)) continue
+      const pn = toPhoneJid(str)
+      if (pn) return pn
+    }
+  } catch {}
+
+  return null
+}
+
+async function fromAuthStatePnToLid(phoneJid, conn) {
+  const c = getGlobalConn(conn)
+  const keys = c?.authState?.keys
+  if (!keys?.get || !isPhoneJid(phoneJid)) return null
+
+  const cleaned = cleanJid(phoneJid)
+  const user = cleaned.split('@')[0]
+  const candidates = [user, cleaned, `${user}@s.whatsapp.net`]
+
+  try {
+    const data = await keys.get('lid-mapping', candidates)
+    if (!data || typeof data !== 'object') return null
+
+    for (const key of candidates) {
+      const raw = data[key]
+      if (!raw) continue
+      const str = typeof raw === 'string' ? raw : (raw.lid || raw.jid || raw.id || '')
+      if (!str || isPhoneJid(str)) continue
+      const lid = toLidJid(str)
+      if (lid) return lid
+    }
+  } catch {}
+
+  return null
 }
 
 export function resolveJidToPhone(jid, conn) {
-  const phoneJid = resolveToPhoneJid(jid, conn)
+  jid = cleanJid(jid)
+  if (!jid || typeof jid !== 'string') return null
 
-  return phoneJid ? phoneJid.split('@')[0] : null
+  if (isPhoneJid(jid)) {
+    return jid.split('@')[0].replace(/\D/g, '') || null
+  }
+
+  if (isLidJid(jid)) {
+    const resolved = fromCacheLidToPn(jid, conn)
+      || findInLocalStoresSync(jid, conn, { deepScan: false })?.phoneJid
+      || null
+    return resolved ? resolved.split('@')[0].replace(/\D/g, '') : null
+  }
+
+  return jid.split('@')[0]?.replace(/[^0-9]/g, '') || null
 }
 
 export function resolveToPhoneJid(jid, conn) {
   jid = cleanJid(jid)
-
   if (!jid) return null
 
-  return isLidJid(jid)
-    ? fromCacheLidToPn(jid, conn)
-    : toPhoneJid(String(jid))
+  if (isPhoneJid(jid)) {
+    return toPhoneJid(jid)
+  }
+
+  if (isLidJid(jid)) {
+    return fromCacheLidToPn(jid, conn)
+      || findInLocalStoresSync(jid, conn, { deepScan: false })?.phoneJid
+      || null
+  }
+
+  const phone = String(jid).replace(/[^0-9]/g, '')
+  return phone ? `${phone}@s.whatsapp.net` : null
 }
 
 export function normalizeSenderJid(jid, conn) {
   jid = cleanJid(jid)
-
   if (!jid) return jid
 
   return isLidJid(jid)
@@ -127,149 +451,198 @@ export function normalizeSenderJid(jid, conn) {
 
 export function getLidForJid(jid, conn) {
   jid = cleanJid(jid)
-
-  if (!jid || !isPhoneJid(jid)) return null
+  if (!jid) return null
+  if (isLidJid(jid)) return jid
+  if (!isPhoneJid(jid)) return null
 
   return fromCachePnToLid(jid, conn)
+    || findInLocalStoresSync(jid, conn, { deepScan: false })?.lidJid
+    || null
 }
 
 export async function resolveToPhoneJidAsync(jid, conn) {
+  const c = getGlobalConn(conn)
   jid = cleanJid(jid)
-
   if (!jid) return null
 
   if (!isLidJid(jid)) {
-    return resolveToPhoneJid(jid, conn) || jid
+    return resolveToPhoneJid(jid, c) || jid
   }
 
-  const mapping = getMapping(conn)
+  const mapping = getMapping(c)
+  const user = jid.split('@')[0]
+  const lidVariants = [...new Set([jid, `${user}@lid`, `${user}@hosted.lid`])]
 
-  try {
-    const pn = toPhoneJid(await mapping?.getPNForLID?.(jid))
+  for (const variant of lidVariants) {
+    try {
+      const pn = await mapping?.getPNForLID?.(variant)
+      if (pn && typeof pn === 'string' && !isLidJid(pn)) {
+        const normalized = toPhoneJid(pn)
+        if (normalized) return normalized
+      }
+    } catch {}
+  }
 
-    if (pn) return pn
-  } catch {}
+  const fromCache = fromCacheLidToPn(jid, c)
+  if (fromCache) return fromCache
 
-  return resolveToPhoneJid(jid, conn) || jid
+  const fromAuth = await fromAuthStateLidToPn(jid, c)
+  if (fromAuth) return fromAuth
+
+  const fromLocal = findInLocalStoresSync(jid, c, { deepScan: true })?.phoneJid
+  if (fromLocal) return fromLocal
+
+  return jid
 }
 
 export async function getLidForJidAsync(jid, conn) {
+  const c = getGlobalConn(conn)
   jid = cleanJid(jid)
+  if (!jid) return null
+  if (isLidJid(jid)) return jid
+  if (!isPhoneJid(jid)) return null
 
-  if (!jid || !isPhoneJid(jid)) return null
+  const mapping = getMapping(c)
+  const user = jid.split('@')[0]
+  const pnVariants = [...new Set([jid, `${user}@s.whatsapp.net`])]
 
-  const mapping = getMapping(conn)
+  for (const variant of pnVariants) {
+    try {
+      const lid = await mapping?.getLIDForPN?.(variant)
+      if (lid && typeof lid === 'string' && !isPhoneJid(lid)) {
+        const normalized = toLidJid(lid)
+        if (normalized) return normalized
+      }
+    } catch {}
+  }
+
+  const fromCache = fromCachePnToLid(jid, c)
+  if (fromCache) return fromCache
+
+  const fromAuth = await fromAuthStatePnToLid(jid, c)
+  if (fromAuth) return fromAuth
+
+  const fromLocal = findInLocalStoresSync(jid, c, { deepScan: true })?.lidJid
+  if (fromLocal) return fromLocal
 
   try {
-    const lid = await mapping?.getLIDForPN?.(jid)
-
-    if (lid && typeof lid === 'string') {
-      return cleanJid(lid.includes('@') ? lid : `${lid}@lid`)
+    if (typeof c?.onWhatsApp === 'function') {
+      const res = await c.onWhatsApp(user)
+      const first = Array.isArray(res) ? res[0] : res
+      if (first?.lid && isLidJid(cleanJid(first.lid))) {
+        return cleanJid(first.lid)
+      }
     }
   } catch {}
 
-  return getLidForJid(jid, conn)
+  return null
 }
 
-export async function resolveFromParticipants(jid, conn, chat) {
+async function collectGroupMetadatas(conn, preferredChat, includeFetchAll = false) {
+  const c = getGlobalConn(conn)
+  const groups = []
+  const seen = new Set()
+
+  const addGroup = (chatId, meta) => {
+    const cleanChat = cleanJid(chatId)
+    if (!cleanChat || !isGroupJid(cleanChat) || !meta || seen.has(cleanChat)) return
+    seen.add(cleanChat)
+    groups.push({ chatId: cleanChat, metadata: meta })
+  }
+
+  if (preferredChat && isGroupJid(preferredChat)) {
+    let meta = c?.chats?.[preferredChat]?.metadata || null
+    if (typeof c?.groupMetadata === 'function') {
+      try {
+        const fresh = await c.groupMetadata(preferredChat)
+        if (fresh?.participants?.length) meta = fresh
+      } catch {}
+    }
+    if (meta) addGroup(preferredChat, meta)
+  }
+
+  if (c?.chats) {
+    for (const [chatId, chatObj] of iterStoreEntries(c.chats)) {
+      if (isGroupJid(chatId) && chatObj?.metadata?.participants?.length) {
+        addGroup(chatId, chatObj.metadata)
+      }
+    }
+  }
+
+  if (includeFetchAll && typeof c?.groupFetchAllParticipating === 'function') {
+    try {
+      const allGroups = await c.groupFetchAllParticipating()
+      for (const [chatId, meta] of iterStoreEntries(allGroups)) {
+        addGroup(chatId, meta)
+      }
+    } catch {}
+  }
+
+  return groups
+}
+
+function matchParticipantRecord(p, targetJid) {
+  const cleaned = cleanJid(targetJid)
+  const raw = cleaned.split('@')[0]
+  const id = cleanJid(p.id || p.jid || '')
+  const lid = cleanJid(p.lid || '')
+  const pn = toPhoneJid(p.phoneNumber || p.pn || '')
+  const resolvedPn = pn || (isPhoneJid(id) ? toPhoneJid(id) : null)
+  const resolvedLid = isLidJid(lid) ? lid : (isLidJid(id) ? id : null)
+
+  const isMatch =
+    id === cleaned
+    || lid === cleaned
+    || pn === cleaned
+    || (raw && id?.split('@')[0] === raw)
+    || (raw && lid?.split('@')[0] === raw)
+    || (raw && pn?.split('@')[0] === raw)
+
+  if (!isMatch) return null
+
+  return {
+    phoneJid: resolvedPn,
+    lidJid: resolvedLid,
+    username: p.username ? String(p.username).replace(/^@/, '').trim() : null,
+    pushName: p.notify || p.pushName || null,
+    savedName: (p.name && !looksLikeRawJidOrPhone(p.name, id || resolvedPn || resolvedLid)) ? p.name : null,
+    admin: p.admin || null,
+  }
+}
+
+export async function resolveFromParticipants(jid, conn, chat, options = {}) {
   jid = cleanJid(jid)
+  const c = getGlobalConn(conn)
+  if (!jid || !c) return null
 
-  if (!jid || !conn || !isGroupJid(chat)) return null
+  const groups = await collectGroupMetadatas(c, chat, Boolean(options.fetchAllGroups))
 
-  let metadata = null
-
-  try {
-    metadata = conn.chats?.[chat]?.metadata || await conn.groupMetadata(chat)
-  } catch {}
-
-  const user = jid.split('@')[0]
-
-  for (const p of metadata?.participants || []) {
-    const entry = readParticipant(p)
-    const key = isLidJid(jid) ? entry.lid : entry.phone
-
-    if (key?.split('@')[0] === user && entry.phone) return entry.phone
+  for (const { metadata } of groups) {
+    for (const p of metadata.participants || []) {
+      const match = matchParticipantRecord(p, jid)
+      if (!match) continue
+      if (match.phoneJid) return match.phoneJid
+      if (isPhoneJid(cleanJid(p.id || ''))) return cleanJid(p.id)
+    }
   }
 
   return null
 }
 
-export async function findUser(query, conn, chat, known = {}) {
-  const jid = cleanJid(query)
-  const found = {
-    lid: isLidJid(jid) ? jid : null,
-    phone: toPhoneJid(known.phone) || (isPhoneJid(jid) ? toPhoneJid(jid) : null),
-    username: cleanUsername(known.username)
-  }
-  const wanted = found.lid || found.phone ? null : cleanUsername(jid)
-
-  const absorb = p => {
-    const entry = readParticipant(p)
-    const hit = (wanted && entry.username === wanted)
-      || (found.lid && entry.lid === found.lid)
-      || (found.phone && entry.phone === found.phone)
-
-    if (!hit) return
-
-    found.lid ||= entry.lid
-    found.phone ||= entry.phone
-    found.username ||= entry.username
-  }
-
-  const complete = async () => {
-    if (found.lid && !found.phone) {
-      const pn = await resolveToPhoneJidAsync(found.lid, conn)
-      if (isPhoneJid(pn)) found.phone = pn
-    }
-
-    if (found.phone && !found.lid) {
-      found.lid = await getLidForJidAsync(found.phone, conn)
-    }
-  }
-
-  if (isGroupJid(chat)) {
-    try {
-      (await conn.groupMetadata(chat))?.participants?.forEach(absorb)
-    } catch {}
-  }
-
-  for (const source of [conn.contacts, conn.store?.contacts, conn.chats]) {
-    Object.values(source || {}).forEach(absorb)
-  }
-
-  await complete()
-
-  if (!found.lid || !found.phone) {
-    try {
-      const groups = await conn.groupFetchAllParticipating()
-      Object.values(groups || {}).forEach(group => group.participants?.forEach(absorb))
-    } catch {}
-
-    await complete()
-  }
-
-  return found
-}
-
 export async function resolveAnyJid(jid, conn, chat) {
   jid = cleanJid(jid)
-
   if (!jid) return null
 
   if (isPhoneJid(jid)) {
-    return jid.endsWith('@c.us')
-      ? `${jid.split('@')[0]}@s.whatsapp.net`
-      : jid
+    return toPhoneJid(jid)
   }
 
   const fromMapping = await resolveToPhoneJidAsync(jid, conn)
-
   if (fromMapping && isPhoneJid(fromMapping)) {
     return fromMapping
   }
 
-  const fromParticipants = await resolveFromParticipants(jid, conn, chat)
-
+  const fromParticipants = await resolveFromParticipants(jid, conn, chat, { fetchAllGroups: false })
   if (fromParticipants && isPhoneJid(fromParticipants)) {
     return fromParticipants
   }
@@ -293,4 +666,459 @@ export function normalizeParticipantEntry(p, conn) {
     )
 
   return normalizeSenderJid(jid, conn) || jid || ''
+}
+
+export async function resolveUserIdentity(target, conn, options = {}) {
+  const c = getGlobalConn(conn)
+  const {
+    chat = null,
+    hints = {},
+    deepGroupScan = true,
+  } = options
+
+  const seedJids = [
+    target,
+    ...(hints.candidateJids || []),
+    ...(hints.alternateJids || []),
+  ]
+    .filter(j => typeof j === 'string' && j.trim())
+    .map(cleanJid)
+
+  const foundPhone = seedJids.find(isPhoneJid)
+  let phoneJid = foundPhone ? toPhoneJid(foundPhone) : null
+  let lidJid = seedJids.find(isLidJid) || null
+  const otherJid = seedJids.find(j => !isPhoneJid(j) && !isLidJid(j)) || null
+
+  const names = {
+    username: hints.username ? String(hints.username).replace(/^@/, '').trim() : null,
+    pushName: hints.pushName || null,
+    savedName: hints.savedName || null,
+    verifiedName: hints.verifiedName || null,
+    dbName: null,
+    displayName: null,
+  }
+
+  const sources = new Set(hints.sources || [])
+  const commonGroups = []
+  let bio = null
+  let businessProfile = null
+
+  const mergeLocalInfo = (info, sourceName) => {
+    if (!info) return
+    if (!phoneJid && info.phoneJid) {
+      phoneJid = info.phoneJid
+      if (sourceName) sources.add(sourceName)
     }
+    if (!lidJid && info.lidJid) {
+      lidJid = info.lidJid
+      if (sourceName) sources.add(sourceName)
+    }
+    if (!names.username && info.username) names.username = info.username
+    if (!names.pushName && info.pushName) names.pushName = info.pushName
+    if (!names.verifiedName && info.verifiedName) names.verifiedName = info.verifiedName
+    if (!names.savedName && info.savedName) names.savedName = info.savedName
+  }
+
+  if (otherJid && isGroupJid(otherJid) && typeof c?.groupMetadata === 'function') {
+    try {
+      const gMeta = await c.groupMetadata(otherJid)
+      if (gMeta?.subject) names.savedName = gMeta.subject
+      if (gMeta?.desc) bio = String(gMeta.desc).trim()
+    } catch {}
+  }
+
+  if (otherJid && isNewsletterJid(otherJid) && typeof c?.newsletterMetadata === 'function') {
+    try {
+      const nMeta = await c.newsletterMetadata('jid', otherJid)
+      if (nMeta?.name) names.savedName = nMeta.name
+      if (nMeta?.description) bio = String(nMeta.description).trim()
+    } catch {}
+  }
+
+  for (const jid of [...new Set([phoneJid, lidJid, otherJid].filter(Boolean))]) {
+    mergeLocalInfo(findInLocalStoresSync(jid, c, { deepScan: true }), 'stores_locales')
+  }
+
+  if (lidJid && !phoneJid) {
+    const resolvedPn = await resolveToPhoneJidAsync(lidJid, c)
+    if (resolvedPn && isPhoneJid(resolvedPn)) {
+      phoneJid = toPhoneJid(resolvedPn)
+      sources.add('lidMapping/authState')
+    }
+  }
+
+  if (phoneJid && !lidJid) {
+    const resolvedLid = await getLidForJidAsync(phoneJid, c)
+    if (resolvedLid && isLidJid(resolvedLid)) {
+      lidJid = resolvedLid
+      sources.add('lidMapping/authState')
+    }
+  }
+
+  const primaryCheckJids = () => [...new Set([lidJid, phoneJid, otherJid].filter(Boolean))]
+  const groups = await collectGroupMetadatas(c, chat, false)
+
+  const scanGroups = groupList => {
+    for (const { chatId, metadata } of groupList) {
+      for (const p of metadata.participants || []) {
+        for (const qJid of primaryCheckJids()) {
+          const match = matchParticipantRecord(p, qJid)
+          if (!match) continue
+          mergeLocalInfo(match, chatId === cleanJid(chat) ? 'grupo_actual' : 'otro_grupo')
+          commonGroups.push({
+            id: chatId,
+            subject: metadata.subject || chatId,
+            admin: match.admin,
+          })
+          break
+        }
+      }
+    }
+  }
+
+  scanGroups(groups)
+
+  if (deepGroupScan && ((lidJid && !phoneJid) || (phoneJid && !lidJid))) {
+    const allGroups = await collectGroupMetadatas(c, chat, true)
+    const cachedIds = new Set(groups.map(g => g.chatId))
+    const extraGroups = allGroups.filter(g => !cachedIds.has(g.chatId))
+    if (extraGroups.length) scanGroups(extraGroups)
+  }
+
+  for (const jid of primaryCheckJids()) {
+    mergeLocalInfo(findInLocalStoresSync(jid, c, { deepScan: true }), 'stores_locales')
+  }
+
+  const dbUsers = global?.db?.data?.users
+  if (dbUsers && typeof dbUsers === 'object') {
+    for (const jid of primaryCheckJids()) {
+      const u = dbUsers[jid]
+      if (u) {
+        if (!names.dbName && u.name && !looksLikeRawJidOrPhone(u.name, jid)) names.dbName = u.name
+        if (!names.pushName && u.pushName) names.pushName = u.pushName
+        if (!names.username && u.username) names.username = String(u.username).replace(/^@/, '')
+        if (!phoneJid && (u.jid || u.phone || u.number)) {
+          const pn = toPhoneJid(String(u.jid || u.phone || u.number))
+          if (pn) { phoneJid = pn; sources.add('db_users') }
+        }
+        if (!lidJid && u.lid) {
+          const l = toLidJid(String(u.lid))
+          if (l) { lidJid = l; sources.add('db_users') }
+        }
+      }
+    }
+
+    if ((lidJid && !phoneJid) || (phoneJid && !lidJid)) {
+      const targetLidUser = lidJid ? lidJid.split('@')[0] : null
+      const targetPnUser = phoneJid ? phoneJid.split('@')[0] : null
+      for (const [k, u] of Object.entries(dbUsers)) {
+        if (!u || typeof u !== 'object') continue
+        const uLid = toLidJid(u.lid || '') || (isLidJid(cleanJid(k)) ? cleanJid(k) : null)
+        const uPn = toPhoneJid(u.jid || u.phone || u.number || (isPhoneJid(cleanJid(k)) ? cleanJid(k) : ''))
+        const hit =
+          (targetLidUser && uLid?.split('@')[0] === targetLidUser)
+          || (targetPnUser && uPn?.split('@')[0] === targetPnUser)
+        if (hit) {
+          if (!phoneJid && uPn) { phoneJid = uPn; sources.add('db_users') }
+          if (!lidJid && uLid && isLidJid(uLid)) { lidJid = uLid; sources.add('db_users') }
+          if (!names.dbName && u.name && !looksLikeRawJidOrPhone(u.name, uPn || uLid)) names.dbName = u.name
+          if (!names.username && u.username) names.username = String(u.username).replace(/^@/, '')
+          break
+        }
+      }
+    }
+  }
+
+  const allTargets = primaryCheckJids()
+  if (typeof c?.getName === 'function') {
+    for (const jid of allTargets) {
+      try {
+        const gName = await Promise.resolve(c.getName(jid))
+        if (gName && !looksLikeRawJidOrPhone(gName, jid)) {
+          if (!names.savedName) names.savedName = String(gName).trim()
+        }
+      } catch {}
+    }
+  }
+
+  if (!isGroupJid(otherJid) && !isNewsletterJid(otherJid)) {
+    for (const jid of allTargets) {
+      if (!bio && typeof c?.fetchStatus === 'function') {
+        try {
+          const st = await c.fetchStatus(jid)
+          const item = Array.isArray(st) ? st[0] : st
+          const statusText = typeof item?.status === 'string'
+            ? item.status
+            : item?.status?.status
+          if (statusText && String(statusText).trim()) {
+            bio = String(statusText).trim()
+          }
+        } catch {}
+      }
+      if (!businessProfile && typeof c?.getBusinessProfile === 'function') {
+        try {
+          const bp = await c.getBusinessProfile(jid)
+          if (bp && (bp.description || bp.category || bp.email || bp.website?.length)) {
+            businessProfile = bp
+          }
+        } catch {}
+      }
+    }
+  }
+
+  names.displayName =
+    names.pushName
+    || names.savedName
+    || names.verifiedName
+    || names.dbName
+    || (names.username ? `@${names.username}` : null)
+
+  const primaryJid = phoneJid || lidJid || otherJid || null
+  const phone = phoneJid ? phoneJid.split('@')[0].replace(/\D/g, '') : null
+  const lidId = lidJid ? lidJid.split('@')[0].replace(/\D/g, '') : null
+
+  const uniqueGroups = []
+  const seenGroupIds = new Set()
+  for (const g of commonGroups) {
+    if (!seenGroupIds.has(g.id)) {
+      seenGroupIds.add(g.id)
+      uniqueGroups.push(g)
+    }
+  }
+
+  return {
+    primaryJid,
+    phoneJid,
+    phone,
+    lidJid,
+    lidId,
+    otherJid,
+    type: getJidTypeLabel(lidJid || primaryJid),
+    names,
+    bio,
+    businessProfile,
+    commonGroups: uniqueGroups,
+    sources: Array.from(sources),
+    unresolved: Boolean(lidJid && !phoneJid),
+  }
+}
+
+export async function findUserByQuery(rawQuery, conn, chat) {
+  const c = getGlobalConn(conn)
+  const query = String(rawQuery || '').trim()
+  if (!query) return { targetJid: null, hints: {}, matches: [] }
+
+  if (query.includes('@') && !query.startsWith('@')) {
+    const cleaned = cleanJid(query)
+    return {
+      targetJid: cleaned,
+      hints: { sources: ['jid_directo'] },
+      matches: [],
+    }
+  }
+
+  const withoutAt = query.replace(/^@+/, '').trim()
+  const compactDigits = withoutAt.replace(/[\s+().-]/g, '')
+
+  if (isPlainDigits(compactDigits) && compactDigits.length >= 5) {
+    const lidStandard = `${compactDigits}@lid`
+    const lidHosted = `${compactDigits}@hosted.lid`
+
+    const localAsLid =
+      findInLocalStoresSync(lidStandard, c, { deepScan: true })?.lidJid
+      || findInLocalStoresSync(lidHosted, c, { deepScan: true })?.lidJid
+      || (fromCacheLidToPn(lidStandard, c) ? lidStandard : null)
+      || (await fromAuthStateLidToPn(lidStandard, c) ? lidStandard : null)
+
+    let onWaResult = null
+    if (typeof c?.onWhatsApp === 'function') {
+      try {
+        const res = await c.onWhatsApp(compactDigits)
+        const first = Array.isArray(res) ? res[0] : res
+        if (first?.exists) onWaResult = first
+      } catch {}
+    }
+
+    if (onWaResult?.exists && onWaResult?.jid) {
+      const pnJid = cleanJid(onWaResult.jid)
+      const hintLid = onWaResult.lid ? cleanJid(onWaResult.lid) : localAsLid
+      return {
+        targetJid: pnJid,
+        hints: {
+          candidateJids: [pnJid, hintLid].filter(Boolean),
+          sources: ['onWhatsApp'],
+        },
+        matches: [],
+      }
+    }
+
+    if (localAsLid) {
+      return {
+        targetJid: localAsLid,
+        hints: {
+          candidateJids: [localAsLid],
+          sources: ['lid_detectado_local'],
+        },
+        matches: [],
+      }
+    }
+
+    const groups = await collectGroupMetadatas(c, chat, false)
+    for (const { metadata } of groups) {
+      for (const p of metadata.participants || []) {
+        const match = matchParticipantRecord(p, lidStandard)
+        if (match?.lidJid) {
+          return {
+            targetJid: match.lidJid,
+            hints: {
+              candidateJids: [match.lidJid, match.phoneJid].filter(Boolean),
+              username: match.username,
+              pushName: match.pushName,
+              savedName: match.savedName,
+              sources: ['grupo_lid'],
+            },
+            matches: [],
+          }
+        }
+      }
+    }
+
+    if (compactDigits.length >= 13) {
+      return {
+        targetJid: lidStandard,
+        hints: {
+          candidateJids: [lidStandard],
+          ambiguousBareDigits: compactDigits,
+          sources: ['heuristica_lid'],
+        },
+        matches: [],
+      }
+    }
+
+    return {
+      targetJid: `${compactDigits}@s.whatsapp.net`,
+      hints: { sources: ['numero_directo'] },
+      matches: [],
+    }
+  }
+
+  const needle = normalizeText(withoutAt)
+  if (!needle) return { targetJid: null, hints: {}, matches: [] }
+
+  for (const methodName of ['findUserByUsername', 'resolveUsername', 'getLIDForUsername', 'fetchUsername']) {
+    if (typeof c?.[methodName] === 'function') {
+      try {
+        const res = await c[methodName](withoutAt)
+        const foundJid = cleanJid(res?.jid || res?.lid || res?.id || (typeof res === 'string' ? res : ''))
+        if (foundJid && foundJid.includes('@')) {
+          return {
+            targetJid: foundJid,
+            hints: {
+              username: withoutAt,
+              candidateJids: [foundJid, res?.phoneNumber ? toPhoneJid(res.phoneNumber) : null].filter(Boolean),
+              sources: [`baileys_${methodName}`],
+            },
+            matches: [],
+          }
+        }
+      } catch {}
+    }
+  }
+
+  const candidates = new Map()
+  const addCandidate = (info, fallbackSource) => {
+    if (!info) return
+    const key = info.phoneJid || info.lidJid || info.id
+    if (!key || isGroupJid(key) || isNewsletterJid(key) || isBroadcastJid(key)) return
+
+    const fields = [
+      { val: info.username, weight: 10 },
+      { val: info.pushName, weight: 4 },
+      { val: info.savedName, weight: 3 },
+      { val: info.verifiedName, weight: 2 },
+    ]
+
+    let bestScore = 0
+    for (const f of fields) {
+      const norm = normalizeText(f.val)
+      if (!norm) continue
+      if (norm === needle) bestScore = Math.max(bestScore, 100 + f.weight)
+      else if (norm.startsWith(needle)) bestScore = Math.max(bestScore, 70 + f.weight)
+      else if (norm.includes(needle)) bestScore = Math.max(bestScore, 40 + f.weight)
+    }
+
+    if (bestScore === 0) return
+
+    const existing = candidates.get(key)
+    if (!existing || bestScore > existing.score) {
+      candidates.set(key, {
+        ...info,
+        key,
+        score: bestScore,
+        source: existing?.source || fallbackSource,
+      })
+    }
+  }
+
+  for (const source of getAllContactSources(c)) {
+    for (const [k, v] of iterStoreEntries(source)) {
+      addCandidate(extractEntryFields(k, v), 'contacts')
+    }
+  }
+
+  if (c?.chats) {
+    for (const [k, chatObj] of iterStoreEntries(c.chats)) {
+      if (!isGroupJid(k)) {
+        addCandidate(extractEntryFields(k, chatObj), 'chats')
+      }
+    }
+  }
+
+  const groups = await collectGroupMetadatas(c, chat, false)
+  for (const { metadata } of groups) {
+    for (const p of metadata.participants || []) {
+      addCandidate(extractEntryFields(p.id || p.jid || p.lid, p), 'participants')
+    }
+  }
+
+  const dbUsers = global?.db?.data?.users
+  if (dbUsers && typeof dbUsers === 'object') {
+    for (const [k, u] of Object.entries(dbUsers)) {
+      if (u && typeof u === 'object') {
+        addCandidate(extractEntryFields(k, u), 'db_users')
+      }
+    }
+  }
+
+  if (Array.isArray(global?.owner)) {
+    for (const entry of global.owner) {
+      if (!Array.isArray(entry)) continue
+      const [ownerNum, ownerName, , ownerLid] = entry
+      addCandidate({
+        id: ownerNum ? `${String(ownerNum).replace(/\D/g, '')}@s.whatsapp.net` : cleanJid(ownerLid),
+        phoneJid: ownerNum ? `${String(ownerNum).replace(/\D/g, '')}@s.whatsapp.net` : null,
+        lidJid: ownerLid ? cleanJid(String(ownerLid)) : null,
+        savedName: ownerName || null,
+      }, 'owner')
+    }
+  }
+
+  const sorted = Array.from(candidates.values()).sort((a, b) => b.score - a.score)
+  if (!sorted.length) {
+    return { targetJid: null, hints: {}, matches: [] }
+  }
+
+  const top = sorted[0]
+  return {
+    targetJid: top.phoneJid || top.lidJid || top.id,
+    hints: {
+      candidateJids: [top.phoneJid, top.lidJid, top.id].filter(Boolean),
+      username: top.username,
+      pushName: top.pushName,
+      savedName: top.savedName,
+      verifiedName: top.verifiedName,
+      sources: [top.source],
+    },
+    matches: sorted.slice(0, 6),
+  }
+}
