@@ -78,7 +78,8 @@ function mergeSenderHintsIfMatching(targetJid, hints, msgObj) {
   };
 }
 
-const handler = async (m, { conn, args }) => {
+const handler = async (m, { conn, args, isOwner }) => {
+  if (!isOwner) return m.reply('꒰ ✗ ꒱ Solo el *owner* puede usar este comando.');
   const queryText = args.join(' ').trim();
   const mentioned = (
     m.mentionedJid?.length
@@ -230,4 +231,5 @@ const handler = async (m, { conn, args }) => {
 handler.help = ['jid', 'lid', 'myjid'];
 handler.tags = ['info'];
 handler.command = /^(jid|lid|myjid|miid|infojid)$/i;
+handler.owner = true;
 export default handler;
