@@ -564,24 +564,7 @@ function startTyping(conn, chatId) {
 
 function helpText(usedPrefix, command) {
   const p = usedPrefix + command;
-  return [
-    '*🤖 IA — cualquier IA, con API o sin API*',
-    '',
-    `*${p} <pregunta>* — chatear (recuerda la charla; también puedes citar un mensaje)`,
-    `*${p} reset* — olvidar la charla`,
-    `*${p} -list* — proveedores disponibles`,
-    `*${p} -use <proveedor> [modelo]* — elegir IA para ti`,
-    `*${p} -system <texto>* — personalidad/instrucciones para ti`,
-    '',
-    '*Solo owner:*',
-    `*${p} -key <proveedor> <clave>* — poner clave API (solo en privado). Con *off* en vez de clave, la borra`,
-    `*${p} -add <nombre> <url> <modelo> [clave]* — agregar cualquier IA OpenAI-compatible`,
-    `*${p} -del <nombre>* — quitar proveedor personalizado (o la clave de uno integrado)`,
-    `*${p} -default <proveedor> [modelo]* — IA por defecto para todos`,
-    `*${p} -test [proveedor|all]* — probar si responde y cuánto tarda`,
-    '',
-    `_Ej: ${p} -use groq_ · _${p} explícame qué es una API_`,
-  ].join('\n');
+  return `_${p} explícame qué es una API_`;
 }
 
 function listText(config, session, p) {
