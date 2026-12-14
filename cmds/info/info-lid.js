@@ -148,75 +148,62 @@ const handler = async (m, { conn, args, isOwner }) => {
   }
 
   const displayName = info.names.displayName || 'No disponible';
-  const usernameLine = info.names.username ? `@${info.names.username}` : 'No disponible';
-  const savedNameLine = info.names.savedName && info.names.savedName !== info.names.pushName
-    ? `\n✧ *Nombre en Agenda / Bot:*\n\`${info.names.savedName}\``
-    : '';
-  const verifiedLine = info.names.verifiedName
-    ? `\n✧ *Nombre Empresa (Verificado):*\n\`${info.names.verifiedName}\``
-    : '';
   const isNonUserTarget = isGroupJid(info.otherJid) || isNewsletterJid(info.otherJid);
-  const bioLine = isNonUserTarget
-    ? ''
-    : `\n✧ *Biografía / Info:*\n${info.bio ? `_${info.bio}_` : '`No disponible o privada`'}`;
-
   const phoneText = info.phone
     ? `+${info.phone}`
-    : (isNonUserTarget
-      ? 'No aplica (chat grupal o canal)'
-      : 'No disponible (oculto por privacidad LID)');
-
+    : (isNonUserTarget ? 'No aplica' : 'Oculto por privacidad LID');
   const displayJid = info.phoneJid || info.primaryJid || targetJid || 'No disponible';
   const lidText = info.lidJid || 'No disponible';
-  const lidNumericLine = info.lidId
-    ? `\n✧ *ID Numérico del LID:*\n\`${info.lidId}\``
-    : '';
+
+  const row = (icon, label, value) => `│ ${icon} *${label}*\n│    ╰┈➤ \`${value}\``;
+  const lines = [
+    '╭─「 ✦ *𝗜𝗡𝗙𝗢 𝗗𝗘𝗟 𝗨𝗦𝗨𝗔𝗥𝗜𝗢* 」',
+    '│',
+    row('❖', 'Nombre', displayName),
+  ];
+  if (info.names.username) lines.push(row('✦', 'Usuario', `@${info.names.username}`));
+  if (info.names.savedName && info.names.savedName !== info.names.pushName) lines.push(row('⌗', 'Agenda / Bot', info.names.savedName));
+  if (info.names.verifiedName) lines.push(row('✔', 'Verificado', info.names.verifiedName));
+  if (!isNonUserTarget) lines.push(row('✧', 'Biografía', info.bio || 'No disponible o privada'));
+  lines.push(
+    '│',
+    '├─「 *IDENTIDAD* 」',
+    row('◈', 'Tipo', info.type),
+    row('☏', 'Número', phoneText),
+    row('⌘', 'JID', displayJid),
+    row('⚷', 'LID', lidText),
+  );
+  if (info.lidId) lines.push(row('#', 'ID del LID', info.lidId));
 
   const formatAdminRole = admin => {
     if (!admin) return '';
-    if (admin === 'superadmin') return ' (Creador)';
-    if (admin === 'admin') return ' (Admin)';
-    return ` (${admin})`;
+    if (admin === 'superadmin') return ' · Creador';
+    if (admin === 'admin') return ' · Admin';
+    return ` · ${admin}`;
   };
 
-  const groupsLine = isNonUserTarget
-    ? ''
-    : info.commonGroups?.length
-      ? `\n\n✧ *Grupos en común (${info.commonGroups.length}):*\n${info.commonGroups.slice(0, 12).map(g => `• ${g.subject}${formatAdminRole(g.admin)}`).join('\n')}${info.commonGroups.length > 12 ? `\n_...y ${info.commonGroups.length - 12} más_` : ''}`
-      : '\n\n✧ *Grupos en común (0):*\n_Ninguno detectado_';
+  if (!isNonUserTarget) {
+    lines.push('│', `├─「 *GRUPOS EN COMÚN · ${info.commonGroups?.length || 0}* 」`);
+    if (info.commonGroups?.length) {
+      for (const g of info.commonGroups.slice(0, 12)) lines.push(`│    ╰┈➤ ${g.subject}${formatAdminRole(g.admin)}`);
+      if (info.commonGroups.length > 12) lines.push(`│    ╰┈➤ _…y ${info.commonGroups.length - 12} más_`);
+    } else {
+      lines.push('│    ╰┈➤ _Ninguno detectado_');
+    }
+  }
 
-  const otherMatchesLine = matches.length > 1
-    ? `\n\n🔎 *Otras coincidencias (${matches.length - 1}):*\n${matches.slice(1, 5).map(u => `• ${u.pushName || u.savedName || (u.username ? `@${u.username}` : 'Sin nombre')} → \`${u.phoneJid || u.lidJid || u.id}\``).join('\n')}`
-    : '';
+  if (matches.length > 1) {
+    lines.push('│', `├─「 *OTRAS COINCIDENCIAS · ${matches.length - 1}* 」`);
+    for (const u of matches.slice(1, 5)) {
+      lines.push(`│    ╰┈➤ ${u.pushName || u.savedName || (u.username ? `@${u.username}` : 'Sin nombre')} → \`${u.phoneJid || u.lidJid || u.id}\``);
+    }
+  }
 
-  const warnLine = info.unresolved
-    ? '\n\n⚠️ _LID sin número asociado: WhatsApp ocultó el teléfono y no entregó mapeo en Baileys, contactos ni grupos compartidos._'
-    : '';
-
-  const caption =
-`╔═════✰⋆⋅☆⋅⋆✰═════╗
-     ೃ⁀➷  *Info Del Usuario*
-╚═════✰⋆⋅☆⋅⋆✰═════╝
-
-✧ *Nombre / PushName:*
-\`${displayName}\`
-
-✧ *Usuario de WhatsApp (@username):*
-\`${usernameLine}\`${savedNameLine}${verifiedLine}${bioLine}
-
-✧ *Tipo de Identidad:*
-\`${info.type}\`
-
-✧ *Número de WhatsApp:*
-\`${phoneText}\`
-
-✧ *JID Principal:*
-\`${displayJid}\`
-
-✧ *LID (ID Vinculado):*
-\`${lidText}\`${lidNumericLine}${groupsLine}${otherMatchesLine}${warnLine}
-
-☆✦・*・✦・*・✦・*・✦・*・✦☆`;
+  if (info.unresolved) {
+    lines.push('│', '│ ⚠ _LID sin número asociado: WhatsApp ocultó el teléfono._');
+  }
+  lines.push('╰─────────────── ✦');
+  const caption = lines.join('\n');
 
   const mentionJid = info.phoneJid || info.lidJid;
   const mentions = mentionJid && (isPhoneJid(mentionJid) || isLidJid(mentionJid))
