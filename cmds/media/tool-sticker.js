@@ -153,7 +153,7 @@ function cacheViewOnce(m) {
     };
     walk(m?.message, 0);
     if (!media && m?.content?.viewOnce) { media = m.content; type = String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage'; }
-    if (!media) return;
+    if (!media) { if (/image|video/i.test(JSON.stringify(Object.keys(m?.message || {})))) console.log('[viewonce] no detectado', m.id, Object.keys(m?.message || {}).join(','), m?.type, m?.content?.viewOnce); return; }
     if (!(media.directPath || media.url)) { console.log('[viewonce] sin directPath', m.id, Object.keys(media).join(',')); return; }
     global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null });
     const entry = global.viewOnceCache.get(m.id);
