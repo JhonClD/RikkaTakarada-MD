@@ -146,19 +146,18 @@ function cacheViewOnce(m) {
     const walk = (node, depth, path = '') => {
       if (!node || typeof node !== 'object' || depth > 6 || media) return;
       for (const [k, v] of Object.entries(node)) {
-        if ((k === 'imageMessage' || k === 'videoMessage') && v?.viewOnce) { media = v; type = k; media._path = path + '/' + k; return; }
+        if ((k === 'imageMessage' || k === 'videoMessage') && !path.includes('quotedMessage')) { media = v; type = k; return; }
         walk(v, depth + 1, path + '/' + k);
         if (media) return;
       }
     };
     walk(m?.message, 0);
-    if (!media && m?.content?.viewOnce) { media = m.content; type = String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage'; }
-    if (!media) { if (/image|video/i.test(JSON.stringify(Object.keys(m?.message || {})))) console.log('[viewonce] no detectado', m.id, Object.keys(m?.message || {}).join(','), m?.type, m?.content?.viewOnce); return; }
-    if (!(media.directPath || media.url)) { console.log('[viewonce] sin directPath', m.id, media._path, Object.keys(media).join(','), 'msgkeys', Object.keys(m?.message || {}).join(','), 'contentkeys', Object.keys(m?.content || {}).join(',')); return; }
+    if (!media && m?.content?.mimetype) { media = m.content; type = String(media.mimetype || '').startsWith('video/') ? 'videoMessage' : 'imageMessage'; }
+    if (!media) return;
+    if (!(media.directPath || media.url)) return;
     global.viewOnceCache.set(m.id, { media, type, at: Date.now(), buffer: null });
     const entry = global.viewOnceCache.get(m.id);
-    console.log('[viewonce] guardado', m.id, type);
-    (async () => { try { const { downloadContentFromMessage } = await import('baileys'); const stream = await downloadContentFromMessage(media, type.replace('Message', '')); const chunks = []; for await (const c of stream) chunks.push(c); entry.buffer = Buffer.concat(chunks); console.log('[viewonce] buffer', m.id, entry.buffer.length); setTimeout(() => { entry.buffer = null; }, 10_000); } catch (e) { console.log('[viewonce] descarga falló', m.id, e.message); } })();
+    if (Number(media.fileLength || 0) <= 20 * 1024 * 1024) (async () => { try { const { downloadContentFromMessage } = await import('baileys'); const stream = await downloadContentFromMessage(media, type.replace('Message', '')); const chunks = []; for await (const c of stream) chunks.push(c); entry.buffer = Buffer.concat(chunks); setTimeout(() => { entry.buffer = null; }, 10_000); } catch {} })();
     if (global.viewOnceCache.size > 200) global.viewOnceCache.delete(global.viewOnceCache.keys().next().value);
   } catch {}
 }
