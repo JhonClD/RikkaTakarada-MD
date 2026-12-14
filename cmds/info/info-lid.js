@@ -108,8 +108,8 @@ const handler = async (m, { conn, args, isOwner }) => {
     if (!targetJid) {
       return conn.sendMessage(m.chat, {
         text: hints.error
-          ? `❌ ${hints.error}`
-          : `❌ No encontré a \`${queryText}\`.\n> *Revisa el número con código de país o el @username; si nunca escribió al bot, cita un mensaje suyo.*`,
+          ? `> ❌ ${hints.error}`
+          : `> ❌ No encontré a \`${queryText}\`.\n> *Revisa el número con código de país o el @username; si nunca escribió al bot, cita un mensaje suyo.*`,
       }, { quoted: m });
     }
   } else if (m.quoted) {
