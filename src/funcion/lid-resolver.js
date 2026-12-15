@@ -1170,7 +1170,7 @@ export async function findUserByQuery(rawQuery, conn, chat) {
       if (query.length < 10) {
         return {
           targetJid: null,
-          hints: { error: `El número \`+${query}\` está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/51${query}\`.` },
+          hints: { error: `El número \`+${query}\` está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/+51911111111\`.` },
           matches: [],
         }
       }
@@ -1181,7 +1181,7 @@ export async function findUserByQuery(rawQuery, conn, chat) {
           if (!first?.exists) {
             return {
               targetJid: null,
-              hints: { error: `El número \`+${query}\` no existe en WhatsApp o está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/51${query}\`.` },
+              hints: { error: `El número \`+${query}\` no existe en WhatsApp o está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/+51911111111\`.` },
               matches: [],
             }
           }
