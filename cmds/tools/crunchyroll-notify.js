@@ -1354,7 +1354,14 @@ async function enrichWithSeriesTitles(episodes) {
     while (next < episodes.length) {
       const ep = episodes[next++]
       try {
-        const t = await getSeriesTitle(ep.series, ep.seasonNumber)
+        let t = await getSeriesTitle(ep.series, ep.seasonNumber)
+        // Título en español sin match (Chitose en la botella de ramune,
+        // 2026-12-15: cover null y salió miniatura en vez de póster):
+        // reintentar con el título en inglés del browse en-US.
+        if (!t?.cover && ep.seriesTitleEn && ep.seriesTitleEn !== ep.series) {
+          const en = await getSeriesTitle(ep.seriesTitleEn, ep.seasonNumber)
+          if (en?.cover || en?.romaji) t = en
+        }
         if (t?.romaji && t.romaji !== ep.series) ep.series = t.romaji
         if (t?.english && t.english !== ep.series) ep.seriesTitleEn = t.english
         if (t?.cover) ep.coverImage = t.cover

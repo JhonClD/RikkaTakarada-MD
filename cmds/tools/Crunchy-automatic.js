@@ -640,6 +640,9 @@ async function getCoverImage(ep) {
   if (!seriesCover && ep?.series) {
     try { seriesCover = (await getSeriesTitle(ep.series, ep.seasonNumber))?.cover || null } catch {}
   }
+  if (!seriesCover && ep?.seriesTitleEn && ep.seriesTitleEn !== ep.series) {
+    try { seriesCover = (await getSeriesTitle(ep.seriesTitleEn, ep.seasonNumber))?.cover || null } catch {}
+  }
   const candidates = [...new Set([seriesCover, ep?.image].map((u) => String(u || '').trim()).filter(Boolean))]
   const retryDelayMs = globalThis.__crAutoDlCoverRetryDelayMs ?? 4000
   for (let round = 0; round < 2; round++) {
