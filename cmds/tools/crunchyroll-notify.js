@@ -2470,7 +2470,11 @@ function commitNotificationState(notification) {
 }
 
 async function getLatestEpisodes(limit = 10) {
-  const episodes = await fetchBrowseEpisodes()
+  // Deep siempre: es el /crlist interno que usa Crunchy-automatic para
+  // recuperar episodios tras estar apagado (catch-up 20, requeue 50).
+  // Con las páginas normales un episodio enterrado entre doblajes
+  // (Gensou Suikoden ep. 11, 2026-12-15) no aparecía y no se encolaba.
+  const episodes = await fetchBrowseEpisodes(DEEP_SCAN_PAGES, { maxPages: DEEP_SCAN_PAGES })
   const sliced = episodes.slice(0, limit)
   // El título ya viene del browse; el enriquecimiento MAL es opcional y en
   // serie (no bloquea el envío con 10 títulos si CR_MAL_NOTIFY=0).
