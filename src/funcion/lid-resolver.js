@@ -1167,6 +1167,13 @@ export async function findUserByQuery(rawQuery, conn, chat) {
   if (waMe) {
     query = waMe[1].replace(/^\+/, '')
     if (/^\d{5,15}$/.test(query)) {
+      if (query.length < 10) {
+        return {
+          targetJid: null,
+          hints: { error: `El número \`+${query}\` está incompleto. Revisa que lleve el código de país, por ejemplo \`wa.me/51${query}\`.` },
+          matches: [],
+        }
+      }
       if (typeof c?.onWhatsApp === 'function') {
         try {
           const res = await withTimeout(c.onWhatsApp(query), 8000)
