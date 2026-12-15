@@ -1691,14 +1691,30 @@ function seedSeriesWatchlist(watchlist, episodes) {
 // (aniyomi-addons/crunchyroll-ext: data: [{ id, title, ... }]; verificado
 // en vivo 2026-12-06). `fetchFn` es inyectable para los tests; si no se
 // pasa, vale el override global `__crSeriesFetchFn` o el crFetch real.
+// cms/series y cms/seasons por www primero, igual que el browse: beta-api
+// no devuelve algunas series (Suikoden GT00393473, 2026-12-15: temporadas
+// vacías en es-419 y en-US por beta, mientras el browse www sí la trae).
+// Si www viene vacío o falla reintentable, cae a beta-api.
+async function seriesFetch(path, params, fetchFn = null) {
+  const doFetch = resolveSeriesFetch(fetchFn)
+  try {
+    const res = await doFetch(path, params, CR_BASE)
+    const data = Array.isArray(res?.data) ? res.data : (Array.isArray(res?.items) ? res.items : [])
+    if (data.length) return res
+  } catch (err) {
+    if (!isBrowseRetryable(err)) throw err
+  }
+  return doFetch(path, params, CR_BETA)
+}
+
 async function fetchSeriesSeasons(seriesId, fetchFn = null) {
   const doFetch = resolveSeriesFetch(fetchFn)
-  let res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  let res = await seriesFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'es-419', preferred_audio_language: 'ja-JP' }, fetchFn)
   let data = Array.isArray(res?.data) ? res.data : []
   if (!data.length) {
     // Hay series que en es-419 devuelven temporadas vacías (Suikoden,
     // 2026-12-15: sembrada por AniList y su poll no encontraba nada).
-    res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'en-US', preferred_audio_language: 'ja-JP' })
+    res = await seriesFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'en-US', preferred_audio_language: 'ja-JP' }, fetchFn)
     data = Array.isArray(res?.data) ? res.data : []
   }
   return data.map(s => ({
@@ -1717,10 +1733,10 @@ async function fetchSeriesSeasons(seriesId, fetchFn = null) {
 // SERIES_PAGE_MAX vueltas para no quedarse colgado si el API no pagina.
 async function fetchSeasonEpisodes(seasonId, fetchFn = null) {
   const doFetch = resolveSeriesFetch(fetchFn)
-  let first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  let first = await seriesFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP' }, fetchFn)
   let rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
   if (!rows.length) {
-    first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'en-US', preferred_audio_language: 'ja-JP' })
+    first = await seriesFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'en-US', preferred_audio_language: 'ja-JP' }, fetchFn)
     rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
   }
   const total = Number(first?.total) || rows.length
