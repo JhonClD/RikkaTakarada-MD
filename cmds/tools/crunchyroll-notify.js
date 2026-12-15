@@ -1693,8 +1693,14 @@ function seedSeriesWatchlist(watchlist, episodes) {
 // pasa, vale el override global `__crSeriesFetchFn` o el crFetch real.
 async function fetchSeriesSeasons(seriesId, fetchFn = null) {
   const doFetch = resolveSeriesFetch(fetchFn)
-  const res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
-  const data = Array.isArray(res?.data) ? res.data : []
+  let res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  let data = Array.isArray(res?.data) ? res.data : []
+  if (!data.length) {
+    // Hay series que en es-419 devuelven temporadas vacías (Suikoden,
+    // 2026-12-15: sembrada por AniList y su poll no encontraba nada).
+    res = await doFetch(`/content/v2/cms/series/${seriesId}/seasons`, { locale: 'en-US', preferred_audio_language: 'ja-JP' })
+    data = Array.isArray(res?.data) ? res.data : []
+  }
   return data.map(s => ({
     id: String(s?.id || '').trim(),
     title: String(s?.title || ''),
@@ -1711,8 +1717,12 @@ async function fetchSeriesSeasons(seriesId, fetchFn = null) {
 // SERIES_PAGE_MAX vueltas para no quedarse colgado si el API no pagina.
 async function fetchSeasonEpisodes(seasonId, fetchFn = null) {
   const doFetch = resolveSeriesFetch(fetchFn)
-  const first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
-  const rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
+  let first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'es-419', preferred_audio_language: 'ja-JP' })
+  let rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
+  if (!rows.length) {
+    first = await doFetch(`/content/v2/cms/seasons/${seasonId}/episodes`, { locale: 'en-US', preferred_audio_language: 'ja-JP' })
+    rows = Array.isArray(first?.data) ? [...first.data] : (Array.isArray(first?.items) ? [...first.items] : [])
+  }
   const total = Number(first?.total) || rows.length
   let start = rows.length
   let pages = 1
