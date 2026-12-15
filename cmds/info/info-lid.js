@@ -158,11 +158,14 @@ const handler = async (m, { conn, args, isOwner }) => {
   const lidText = info.lidJid || 'No disponible';
 
   const row = (icon, label, value) => `│ ${icon} *${label}*\n│    ╰┈➤ \`${value}\``;
+  const mentionJidEarly = info.phoneJid || info.lidJid || null;
+  const mentionText = mentionJidEarly ? `@${mentionJidEarly.split('@')[0]}` : null;
   const lines = [
     '╭─「 ✦ *𝗜𝗡𝗙𝗢 𝗗𝗘𝗟 𝗨𝗦𝗨𝗔𝗥𝗜𝗢* 」',
     '│',
     row('❖', 'Nombre', displayName),
   ];
+  if (mentionText) lines.push(`│ ✦ *Mención*\n│    ╰┈➤ ${mentionText}`);
   if (info.names.username) lines.push(row('✦', 'Usuario', `@${info.names.username}`));
   if (info.names.savedName && info.names.savedName !== info.names.pushName) lines.push(row('⌗', 'Agenda / Bot', info.names.savedName));
   if (info.names.verifiedName) lines.push(row('✔', 'Verificado', info.names.verifiedName));
