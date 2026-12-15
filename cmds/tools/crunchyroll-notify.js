@@ -1049,12 +1049,15 @@ function formatCaption(ep, notification = null) {
 }
 
 function getPageCount() {
-  const pages = Number(process.env.CR_PAGES ?? 1)
-  return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 1
+  const pages = Number(process.env.CR_PAGES ?? 2)
+  return Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 2
 }
 
 const DEEP_SCAN_INTERVAL_MS = 10 * 60_000
-const DEEP_SCAN_PAGES = Math.max(4, envNum('CR_DEEP_SCAN_PAGES', 4, 1))
+const DEEP_SCAN_PAGES = Math.max(5, envNum('CR_DEEP_SCAN_PAGES', 5, 1))
+// Paso entre páginas con solape, igual que Rem: newly_added se mueve
+// mientras se pagina y sin solape un episodio puede caer entre páginas.
+const BROWSE_PAGE_STEP = 95
 
 // --- Títulos en Romaji (MAL → AniList → Kitsu) ---
 const TITLE_CACHE_PATH = join(TMP_DIR, 'titles-cache.json')
@@ -1373,7 +1376,7 @@ function isBrowseRetryable(err) {
 
 async function fetchBrowsePage(locale, pageIndex, pageSize = 100) {
   const baseParams = {
-    start: String(pageIndex * pageSize),
+    start: String(pageIndex === 0 ? 0 : pageIndex * BROWSE_PAGE_STEP),
     sort_by: 'newly_added',
     type: 'episode',
     locale,
@@ -2092,9 +2095,25 @@ async function runAnilistCrossCheck(watchlist, { force = false } = {}) {
   try {
     const schedule = await fetchAnilistWeekSchedule()
     let checked = 0
+    let added = 0
     for (const [seriesId, info] of schedule) {
-      const entry = watchlist.series?.[seriesId]
-      if (!entry) continue
+      let entry = watchlist.series?.[seriesId]
+      if (!entry) {
+        // Serie en emisión en Crunchyroll que el browse nunca surfaca
+        // (caso Gensou Suikoden ep. 11 «Reunion», GE00393485JAJP,
+        // 2026-12-15: no estaba en la watchlist y el chequeo por serie
+        // jamás la revisaba). AniList ya trae su ID de serie: se siembra
+        // aquí y el poll por serie la caza; la adopción silenciosa evita
+        // avisar su historial viejo.
+        if (!watchlist.series) watchlist.series = {}
+        entry = watchlist.series[seriesId] = {
+          title: String(info.title || seriesId), seasonIds: [], addedAt: now,
+          seasonsRefreshedAt: 0, lastPolledAt: 0, lastError: null,
+          latestSeason: null, maxEpisode: 0, canonical: {},
+        }
+        added++
+        console.log(`[CR-Notify] AniList: serie nueva seguida ${entry.title} (${seriesId}).`)
+      }
       checked++
       // Solo cuenta si el episodio ya debería estar desbloqueado en CR.
       if (info.airingAt + ANILIST_CR_DELAY_MS > now) continue
@@ -2109,10 +2128,10 @@ async function runAnilistCrossCheck(watchlist, { force = false } = {}) {
       }
     }
     _stats.lastAnilistLagged = _seriesLag.size
-    return { checked, lagged: [..._seriesLag] }
+    return { checked, lagged: [..._seriesLag], added }
   } catch (err) {
     console.warn(`[CR-Notify] AniList: cross-check omitido: ${err?.message || err}`)
-    return { checked: 0, lagged: [..._seriesLag] }
+    return { checked: 0, lagged: [..._seriesLag], added: 0 }
   }
 }
 
@@ -2321,7 +2340,8 @@ async function fetchNewEpisodes(deep = false) {
       if (discovery.added || discovery.pages) saveSeriesWatchlist(watchlist)
       _stats.lastDiscoveryAt = Number(watchlist.lastDiscoveryAt) || 0
       _stats.lastDiscoveryAdded = discovery.added || 0
-      await runAnilistCrossCheck(watchlist)
+      const anilist = await runAnilistCrossCheck(watchlist)
+      if (anilist.added) saveSeriesWatchlist(watchlist)
       _stats.lastAnilistLagged = _seriesLag.size
       const seriesRes = await fetchSeriesEpisodes(watchlist)
       if (seriesRes.watchlistChanged) saveSeriesWatchlist(watchlist)
