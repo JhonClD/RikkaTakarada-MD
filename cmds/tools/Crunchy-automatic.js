@@ -1172,7 +1172,7 @@ async function catchUpMissedEpisodes({ limit = CATCHUP_LIMIT, seedIfFirstRun = t
   if (cfg.autoDl === false || !getAutoDlTargets(cfg).length) return { skipped: 'disabled' }
   await waitForNotifyIdle()
   const episodes = (await (globalThis.__crAutoDlGetLatest || getLatestEpisodes)(limit)) || []
-  const result = { checked: episodes.length, queued: [], alreadyHandled: 0, rejected: 0, seeded: false }
+  const result = { checked: episodes.length, queued: [], alreadyHandled: 0, rejected: 0, rejectedList: [], seeded: false }
   if (!episodes.length) return result
 
   const seenList = loadAutoDlSeen()
@@ -1193,7 +1193,16 @@ async function catchUpMissedEpisodes({ limit = CATCHUP_LIMIT, seedIfFirstRun = t
     if (handled.has(id)) { result.alreadyHandled++; continue }
     // enqueueAutoDl vuelve a validar cola, enfriamiento, audio permitido y cola llena.
     if (enqueueAutoDl({ type: 'episode', key: `catchup:${id}`, episode: ep }) === true) result.queued.push(ep)
-    else result.rejected++
+    else {
+      result.rejected++
+      const reason = !isAllowedAutoDlAudio(ep.audioLocale) ? `audio ${ep.audioLocale || '?'}`
+        : lacksSpanishSubs(ep) ? 'sin subs en español'
+        : loadQueue().some(item => String(item.episodeId) === id) ? 'ya en cola'
+        : getAutoDlCooldowns()[id] ? 'en enfriamiento'
+        : (loadAutoDlSeen() || []).includes(id) ? 'ya visto' : 'cola llena u otro'
+      result.rejectedList.push({ ep, reason })
+      console.log(`[Crunchy-automatic] Sync rechazado ${ep.series || ''} Ep ${ep.epNum ?? ''} (${id}): ${reason}.`)
+    }
   }
   return result
 }
@@ -1508,8 +1517,9 @@ async function handler(m, { conn, command, args, isOwner }) {
         return conn.sendMessage(m.chat, { text: '⛔ La auto-descarga está desactivada o no hay grupos configurados (*.cr -on*).' }, { quoted: m })
       }
       const list = res.queued.map(ep => `• ${ep.series || ep.id} Ep ${ep.epNum ?? ''} (\`${ep.id}\`)`).join('\n')
+      const rejectedList = (res.rejectedList || []).map(({ ep, reason }) => `• ${ep.series || ep.id} Ep ${ep.epNum ?? ''} — ${reason}`).join('\n')
       return conn.sendMessage(m.chat, {
-        text: `🔄 *Recuperación de episodios*\n\nRevisados: *${res.checked}*\nEncolados: *${res.queued.length}*\nYa gestionados: *${res.alreadyHandled}*\nRechazados (audio no permitido, sin subs en español, cola llena o en enfriamiento): *${res.rejected}*${list ? `\n\n${list}` : ''}`,
+        text: `🔄 *Recuperación de episodios*\n\nRevisados: *${res.checked}*\nEncolados: *${res.queued.length}*\nYa gestionados: *${res.alreadyHandled}*\nRechazados: *${res.rejected}*${list ? `\n\n${list}` : ''}${rejectedList ? `\n\n${rejectedList}` : ''}`,
       }, { quoted: m })
     } catch (err) {
       return conn.sendMessage(m.chat, { text: `❌ No pude consultar Crunchyroll: ${String(err?.message || err).slice(0, 200)}` }, { quoted: m })
@@ -1530,11 +1540,11 @@ async function handler(m, { conn, command, args, isOwner }) {
       return conn.sendMessage(m.chat, { text: '⛔ No hay grupos de auto-descarga configurados. Usa *.cr -on* en el grupo central primero.' }, { quoted: m })
     }
 
-    // Fuentes del episodio: últimos 50 de Crunchyroll, fallo guardado o última detección.
+    // Fuentes del episodio: browse profundo completo (5 págs.), fallo guardado o última detección.
     let latest = null
     const getLatest = async () => {
       if (latest) return latest
-      try { latest = await (globalThis.__crAutoDlGetLatest || getLatestEpisodes)(50) } catch { latest = [] }
+      try { latest = await (globalThis.__crAutoDlGetLatest || getLatestEpisodes)(500) } catch { latest = [] }
       return latest
     }
     const lines = []
@@ -1554,7 +1564,7 @@ async function handler(m, { conn, command, args, isOwner }) {
         || (failedKey ? failures[failedKey]?.episode : null)
         || (String(detected?.id || '').toLowerCase() === lower ? detected : null)
       if (!ep?.id) {
-        lines.push(`❌ \`${rawId}\`: no lo encontré entre los últimos 50 episodios de Crunchyroll.`); continue
+        lines.push(`❌ \`${rawId}\`: no lo encontré en el browse profundo de Crunchyroll.`); continue
       }
       if (lacksSpanishSubs(ep)) {
         lines.push(`⏸ \`${rawId}\`: aún no tiene subtítulos en español (solo ${(ep.subLocales || []).join(', ')}). Se descargará cuando lleguen.`); continue
