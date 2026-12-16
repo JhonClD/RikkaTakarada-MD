@@ -251,9 +251,14 @@ function requeueExpiredFailures() {
 }
 function clearAutoDlCooldown(id) {
   const failures = loadAutoDlFailures()
-  if (!Object.hasOwn(failures, String(id))) return
-  delete failures[String(id)]
-  writeJsonAtomic(FAILED_PATH, failures)
+  let changed = false
+  for (const [key, entry] of Object.entries(failures)) {
+    if (key === String(id) || String(entry?.episode?.id || '') === String(id)) {
+      delete failures[key]
+      changed = true
+    }
+  }
+  if (changed) writeJsonAtomic(FAILED_PATH, failures)
 }
 function forgetAutoDlSeen(id) {
   const seen = loadAutoDlSeen() || []
@@ -1191,6 +1196,8 @@ async function catchUpMissedEpisodes({ limit = CATCHUP_LIMIT, seedIfFirstRun = t
     if (!ep?.id) continue
     const id = String(ep.id)
     if (handled.has(id)) { result.alreadyHandled++; continue }
+    // Recuperación (manual y automática al arrancar): quita el enfriamiento.
+    clearAutoDlCooldown(id)
     // enqueueAutoDl vuelve a validar cola, enfriamiento, audio permitido y cola llena.
     if (enqueueAutoDl({ type: 'episode', key: `catchup:${id}`, episode: ep }) === true) result.queued.push(ep)
     else {
