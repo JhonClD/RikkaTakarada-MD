@@ -1,5 +1,9 @@
 import axios from 'axios';
 import { format } from 'util';
+import fs from 'fs';
+import path from 'path';
+import { pipeline } from 'stream/promises';
+import { Transform } from 'stream';
 
 const MIME_MAP = {
   video: ['video/mp4', 'video/webm', 'video/avi', 'video/mkv', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska', 'video/mpeg', 'video/3gpp'],
@@ -20,6 +24,7 @@ const EXT_MAP = {
 };
 
 const MAX_VIDEO_SIZE = 60 * 1024 * 1024;
+const MAX_FILE_SIZE = 1900 * 1024 * 1024; // tope documento WhatsApp ~2 GB
 
 const react = (conn, m, emoji) =>
   conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } });
@@ -70,12 +75,66 @@ async function fetchBuffer(url) {
   throw new Error(lastError?.message || 'No se pudo acceder al recurso tras múltiples intentos');
 }
 
+async function downloadToFile(url, dest, onProgress) {
+  const res = await axios.get(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', Accept: '*/*' },
+    responseType: 'stream',
+    timeout: 60000,
+    maxContentLength: MAX_FILE_SIZE,
+    maxBodyLength: MAX_FILE_SIZE,
+    validateStatus: (st) => st >= 200 && st < 300,
+  });
+  const total = parseInt(res.headers['content-length'] || '0');
+  if (total > MAX_FILE_SIZE) { res.data.destroy(); throw new Error(`Archivo demasiado grande: ${(total/1073741824).toFixed(2)} GB (máx. 1,9 GB)`); }
+  let size = 0, lastPct = -10;
+  const counter = new Transform({
+    transform(chunk, enc, cb) {
+      size += chunk.length;
+      if (size > MAX_FILE_SIZE) return cb(new Error('Archivo demasiado grande (máx. 1,9 GB)'));
+      if (total && onProgress) {
+        const pct = Math.floor(size / total * 100);
+        if (pct >= lastPct + 10) { lastPct = pct; onProgress(pct, size, total); }
+      }
+      cb(null, chunk);
+    }
+  });
+  await pipeline(res.data, counter, fs.createWriteStream(dest));
+  return { size, contentType: res.headers['content-type'] || '' };
+}
+
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (!text) throw `❌ Uso: ${usedPrefix + command} <url>`;
   if (!/^https?:\/\//.test(text.trim())) throw '❌ URL inválida';
 
   const url = text.trim();
   await react(conn, m, '⏳');
+
+  const urlObj0 = new URL(url);
+  const ext0 = urlObj0.pathname.split('.').pop()?.toLowerCase() || '';
+  if (EXT_MAP[ext0] === 'video') {
+    const fileName = decodeURIComponent(urlObj0.pathname.split('/').pop() || `video_${Date.now()}.${ext0}`);
+    fs.mkdirSync('temp', { recursive: true });
+    const dest = path.join('temp', `get_${Date.now()}_${fileName.replace(/[^\w. -]/g, '_')}`);
+    try {
+      const { size, contentType } = await downloadToFile(url, dest, (pct) => react(conn, m, '📥').catch(() => {}));
+      await react(conn, m, '📤');
+      if (ext0 === 'mp4' && size > MAX_VIDEO_SIZE) {
+        const mkvName = fileName.replace(/\.mp4$/i, '.mkv');
+        await conn.sendMessage(m.chat, { document: { url: dest }, mimetype: 'application/x-matroska', fileName: mkvName }, { quoted: m });
+      } else if (size > MAX_VIDEO_SIZE) {
+        await conn.sendMessage(m.chat, { document: { url: dest }, mimetype: contentType || 'video/mp4', fileName }, { quoted: m });
+      } else {
+        await conn.sendMessage(m.chat, { video: { url: dest }, mimetype: contentType.includes('video/') ? contentType : 'video/mp4', fileName }, { quoted: m });
+      }
+      await react(conn, m, '✅');
+    } catch (e) {
+      await react(conn, m, '❌');
+      throw `❌ Error: ${e?.message || e}`;
+    } finally {
+      fs.promises.unlink(dest).catch(() => {});
+    }
+    return;
+  }
 
   try {
     const { buf, contentType } = await fetchBuffer(url);
