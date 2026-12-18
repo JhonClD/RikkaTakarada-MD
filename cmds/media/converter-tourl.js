@@ -6,13 +6,13 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   let mime = (q.msg || q).mimetype || ''
   let originalName = (q.msg || q).fileName || ''
 
-  const numMatch = command.match(/(\d+)$/)
+  const numMatch = command.match(/(\d+)$/) || (text || '').trim().match(/^(\d+)$/)
   const serviceIndex = numMatch ? parseInt(numMatch[1]) - 1 : null
-  const isListCmd = /^(tourllist|urllist)$/i.test(command)
+  const isListCmd = /^(tourllist|urllist)$/i.test(command) || /^list$/i.test((text || '').trim())
 
   if (isListCmd) {
     const lista = SERVICES.map((s, i) =>
-      `  *${i + 1}.* ${s.name} → \`${usedPrefix}tourl${i + 1}\``
+      `  *${i + 1}.* ${s.name} → \`${usedPrefix}tourl ${i + 1}\``
     ).join('\n')
     return m.reply(
       `✧˚ ༘ ⋆｡˚ *SERVIDORES DISPONIBLES*\n\n${lista}\n\n` +
@@ -22,10 +22,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   if (serviceIndex !== null && (serviceIndex < 0 || serviceIndex >= SERVICES.length)) {
     const max = SERVICES.length
-    return m.reply(`❌ Servidor inválido. Usa del 1 al ${max}.\nVer lista: ${usedPrefix}tourllist`)
+    return m.reply(`❌ Servidor inválido. Usa del 1 al ${max}.\nVer lista: ${usedPrefix}tourl list`)
   }
 
-  if (text) {
+  if (text && !/^\d+$/.test(text.trim())) {
     buffer = Buffer.from(text, 'utf-8')
     mime = 'text/plain'
   } else if (!mime || mime === 'text/plain' || !/image|video|audio|sticker|document/.test(mime)) {
@@ -90,7 +90,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['tourl', 'tourl[1-11]', 'tourllist']
+handler.help = ['tourl', 'tourl [1-11]', 'tourl list']
 handler.tags = ['converter']
 handler.command = /^(upload|uploader|tourl\d*|tourllist|urllist)$/i
 
