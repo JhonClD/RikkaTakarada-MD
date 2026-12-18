@@ -60,10 +60,22 @@ const handler = async (m, { conn, text, usedPrefix, isOwner }) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'rikka-rclone-dl-'))
     const localPath = path.join(dir, fileName)
     try {
-      const info = JSON.parse(await rclone(['lsjson', `${REMOTE()}:${remotePath}`], 60_000))
+      const info = JSON.parse(await rclone(['lsjson', '--stat', `${REMOTE()}:${remotePath.replace(/\/$/, '')}`], 60_000))
       const entry = Array.isArray(info) ? info[0] : info
       if (!entry) throw new Error('No existe')
-      if (entry.IsDir) throw new Error(`Es carpeta, lista con ${usedPrefix}rclone list ${remotePath}`)
+      if (entry.IsDir) {
+        const dirPath = remotePath.replace(/\/$/, '')
+        const out = await rclone(['lsf', `${REMOTE()}:${dirPath}`, '--max-depth', '1'], 60_000)
+        const items = out.trim().split('\n').filter(Boolean).slice(0, 50)
+        global.__rcloneLastList = global.__rcloneLastList || {}
+        global.__rcloneLastList[m.chat] = { dir: dirPath, items }
+        const msg = `✧˚ ༘ ⋆｡˚ *DRIVE* \`${dirPath}\`\n\n` +
+          (items.length ? items.map((i, n) => `*${n + 1}.* ${i}`).join('\n') : 'Vacía.') +
+          `\n\n> ${usedPrefix}rclone dl <número>`
+        if (statusKey) await conn.sendMessage(m.chat, { text: msg, edit: statusKey }, { quoted: m })
+        else await m.reply(msg)
+        return
+      }
       if (entry.Size > MAX_DL) throw new Error('Pesa más de 1,9 GB')
       await rclone(['copyto', `${REMOTE()}:${remotePath}`, localPath])
       const st = await stat(localPath)
