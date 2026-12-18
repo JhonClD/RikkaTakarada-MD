@@ -192,7 +192,8 @@ export const SERVICES = [
   { name: 'Imghippo',       fn: uploadToImghippo,      direct: true  },
   { name: 'Qu.ax',          fn: uploadToQuax,          direct: true  },
   { name: 'Tmpfile',        fn: uploadToTmpfile,       direct: true  },
-  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  }
+  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  },
+  { name: 'Rclone Drive',   fn: uploadToRcloneDrive,   direct: false }
 ];
 
 export async function uploadWithFallback(buffer, forcedExt, forcedMime) {
