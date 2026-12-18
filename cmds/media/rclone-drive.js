@@ -32,10 +32,12 @@ const handler = async (m, { conn, text, usedPrefix, isOwner }) => {
       const out = await rclone(['lsf', `${REMOTE()}:${dir}`, '--max-depth', '1'], 60_000)
       const items = out.trim().split('\n').filter(Boolean).slice(0, 50)
       if (!items.length) return m.reply('✧˚ ༘ ⋆｡˚ Drive vacío ahí.')
+      global.__rcloneLastList = global.__rcloneLastList || {}
+      global.__rcloneLastList[m.chat] = { dir, items }
       return m.reply(
         `✧˚ ༘ ⋆｡˚ *DRIVE* ${dir ? `\`${dir}\`` : '(raíz)'}\n\n` +
-        items.map(i => `⭑ ${i}`).join('\n') +
-        `\n\n> ${usedPrefix}rclone dl <ruta>`
+        items.map((i, n) => `*${n + 1}.* ${i}`).join('\n') +
+        `\n\n> ${usedPrefix}rclone dl <número>`
       )
     } catch (e) {
       return m.reply(`❌ Error: ${String(e?.stderr || e?.message || e).trim().split('\n').pop()}`)
@@ -44,8 +46,14 @@ const handler = async (m, { conn, text, usedPrefix, isOwner }) => {
 
   if (sub === 'dl' || sub === 'download' || sub === 'get') {
     if (!isOwner) return m.reply('⛔ Solo el *owner* puede descargar del Drive.')
-    const remotePath = cleanPath(rest)
-    if (!remotePath) return m.reply(`> ${usedPrefix}rclone dl <ruta en Drive>`)
+    let remotePath = cleanPath(rest)
+    if (/^\d+$/.test(remotePath)) {
+      const last = global.__rcloneLastList?.[m.chat]
+      const item = last?.items?.[parseInt(remotePath) - 1]
+      if (!item) return m.reply(`Primero lista con ${usedPrefix}rclone list`)
+      remotePath = cleanPath(last.dir ? `${last.dir}/${item}` : item)
+    }
+    if (!remotePath) return m.reply(`> ${usedPrefix}rclone dl <número>`)
     const fileName = path.basename(remotePath)
     let statusKey = null
     try { ({ key: statusKey } = await m.reply(`✧˚ ༘ ⋆｡˚ Descargando *${fileName}* de Drive...`)) } catch { }
@@ -54,7 +62,8 @@ const handler = async (m, { conn, text, usedPrefix, isOwner }) => {
     try {
       const info = JSON.parse(await rclone(['lsjson', `${REMOTE()}:${remotePath}`], 60_000))
       const entry = Array.isArray(info) ? info[0] : info
-      if (!entry || entry.IsDir) throw new Error('Es una carpeta o no existe')
+      if (!entry) throw new Error('No existe')
+      if (entry.IsDir) throw new Error(`Es carpeta, lista con ${usedPrefix}rclone list ${remotePath}`)
       if (entry.Size > MAX_DL) throw new Error('Pesa más de 1,9 GB')
       await rclone(['copyto', `${REMOTE()}:${remotePath}`, localPath])
       const st = await stat(localPath)
