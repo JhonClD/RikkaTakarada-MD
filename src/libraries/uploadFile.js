@@ -1,5 +1,5 @@
 import { fileTypeFromBuffer } from 'file-type';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -158,7 +158,7 @@ async function uploadToUguu(buffer, ext, mime) {
   throw new Error('Uguu.se falló');
 }
 
-export async function uploadToRcloneDrive(buffer, ext, mime) {
+export async function uploadToRcloneDrive(buffer, ext, mime, onProgress) {
   const bin = process.env.RCLONE_BIN || 'rclone';
   const remote = (process.env.RCLONE_REMOTE || 'gdrive').replace(/:$/, '');
   const folder = (process.env.RCLONE_FOLDER || 'RikkaUploads').replace(/^\/+|\/+$/g, '');
@@ -168,7 +168,27 @@ export async function uploadToRcloneDrive(buffer, ext, mime) {
   const remotePath = `${remote}:${folder}/${fileName}`;
   try {
     await writeFile(localPath, buffer);
-    await execFileAsync(bin, ['copyto', localPath, remotePath], { timeout: 600_000 });
+    await new Promise((resolve, reject) => {
+      const child = spawn(bin, ['copyto', localPath, remotePath, '--progress', '--stats', '1s', '--stats-one-line']);
+      let stderr = '';
+      const timer = setTimeout(() => { child.kill(); reject(new Error('timeout')); }, 600_000);
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+        const matches = [...stderr.matchAll(/Transferred:\s+([\d.]+)\s*([KMGT]?i?B)\s*\/\s*([\d.]+)\s*([KMGT]?i?B),\s*(\d{1,3})%/g)];
+        const last = matches[matches.length - 1];
+        if (last && onProgress) {
+          onProgress(Math.min(100, parseInt(last[5])), `${parseFloat(last[1]).toFixed(2)}${last[2]}`, `${parseFloat(last[3]).toFixed(2)}${last[4]}`);
+        }
+        if (stderr.length > 8192) stderr = stderr.slice(-4096);
+      });
+      child.on('error', (e) => { clearTimeout(timer); reject(e); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else { const e = new Error(stderr.trim().split('\n').pop() || `rclone salió con ${code}`); e.stderr = stderr; reject(e); }
+      });
+    });
+    if (onProgress) onProgress(100);
     const { stdout } = await execFileAsync(bin, ['link', remotePath], { timeout: 60_000 });
     const url = stdout.trim().split(/\s+/).find(s => /^https?:\/\//.test(s));
     if (url) return url;
