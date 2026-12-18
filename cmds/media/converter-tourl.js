@@ -90,7 +90,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.help = ['tourl', 'tourl [1-11]', 'tourl list']
+handler.help = ['tourl', 'tourl [1-10]', 'tourl list']
 handler.tags = ['converter']
 handler.command = /^(upload|uploader|tourl\d*|tourllist|urllist)$/i
 

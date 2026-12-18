@@ -158,7 +158,7 @@ async function uploadToUguu(buffer, ext, mime) {
   throw new Error('Uguu.se falló');
 }
 
-async function uploadToRcloneDrive(buffer, ext, mime) {
+export async function uploadToRcloneDrive(buffer, ext, mime) {
   const bin = process.env.RCLONE_BIN || 'rclone';
   const remote = (process.env.RCLONE_REMOTE || 'gdrive').replace(/:$/, '');
   const folder = (process.env.RCLONE_FOLDER || 'RikkaUploads').replace(/^\/+|\/+$/g, '');
@@ -192,8 +192,7 @@ export const SERVICES = [
   { name: 'Imghippo',       fn: uploadToImghippo,      direct: true  },
   { name: 'Qu.ax',          fn: uploadToQuax,          direct: true  },
   { name: 'Tmpfile',        fn: uploadToTmpfile,       direct: true  },
-  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  },
-  { name: 'Rclone Drive',   fn: uploadToRcloneDrive,   direct: false }
+  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  }
 ];
 
 export async function uploadWithFallback(buffer, forcedExt, forcedMime) {
