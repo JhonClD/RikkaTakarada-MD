@@ -1,4 +1,11 @@
 import { fileTypeFromBuffer } from 'file-type';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const TIMEOUT_MS = 120_000;
 
@@ -151,6 +158,30 @@ async function uploadToUguu(buffer, ext, mime) {
   throw new Error('Uguu.se falló');
 }
 
+async function uploadToRcloneDrive(buffer, ext, mime) {
+  const bin = process.env.RCLONE_BIN || 'rclone';
+  const remote = (process.env.RCLONE_REMOTE || 'gdrive').replace(/:$/, '');
+  const folder = (process.env.RCLONE_FOLDER || 'RikkaUploads').replace(/^\/+|\/+$/g, '');
+  const fileName = `file_${Date.now()}.${ext}`;
+  const dir = await mkdtemp(path.join(tmpdir(), 'rikka-rclone-'));
+  const localPath = path.join(dir, fileName);
+  const remotePath = `${remote}:${folder}/${fileName}`;
+  try {
+    await writeFile(localPath, buffer);
+    await execFileAsync(bin, ['copyto', localPath, remotePath], { timeout: 600_000 });
+    const { stdout } = await execFileAsync(bin, ['link', remotePath], { timeout: 60_000 });
+    const url = stdout.trim().split(/\s+/).find(s => /^https?:\/\//.test(s));
+    if (url) return url;
+    throw new Error('Rclone: subió pero no devolvió enlace');
+  } catch (e) {
+    if (e?.code === 'ENOENT') throw new Error('Rclone no está instalado en el host');
+    const detail = String(e?.stderr || e?.message || e).trim().split('\n').pop();
+    throw new Error(`Rclone Drive: ${detail}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export const SERVICES = [
   { name: 'Adoolab',        fn: uploadToAdoolab,       direct: true  },
   { name: 'Dix.lat',        fn: uploadToDixLat,        direct: true  },
@@ -161,7 +192,8 @@ export const SERVICES = [
   { name: 'Imghippo',       fn: uploadToImghippo,      direct: true  },
   { name: 'Qu.ax',          fn: uploadToQuax,          direct: true  },
   { name: 'Tmpfile',        fn: uploadToTmpfile,       direct: true  },
-  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  }
+  { name: 'Uguu.se',        fn: uploadToUguu,          direct: true  },
+  { name: 'Rclone Drive',   fn: uploadToRcloneDrive,   direct: false }
 ];
 
 export async function uploadWithFallback(buffer, forcedExt, forcedMime) {
