@@ -1,7 +1,82 @@
 import { fileTypeFromBuffer } from 'file-type'
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
 import { uploadToRcloneDrive } from '../../src/libraries/uploadFile.js'
 
-const handler = async (m, { conn, text }) => {
+const execFileAsync = promisify(execFile)
+const BIN = () => process.env.RCLONE_BIN || 'rclone'
+const REMOTE = () => (process.env.RCLONE_REMOTE || 'gdrive').replace(/:$/, '')
+const MAX_DL = 1900 * 1024 * 1024
+
+async function rclone(args, timeout = 600_000) {
+  const { stdout } = await execFileAsync(BIN(), args, { timeout, maxBuffer: 16 * 1024 * 1024 })
+  return stdout
+}
+
+function cleanPath(p) {
+  return String(p || '').trim().replace(/^\/+/, '').replace(/\.\.+/g, '.')
+}
+
+const handler = async (m, { conn, text, usedPrefix, isOwner }) => {
+  const raw = (text || '').trim()
+  const sub = raw.split(/\s+/)[0]?.toLowerCase()
+  const rest = raw.slice(sub?.length || 0).trim()
+
+  if (sub === 'list' || sub === 'ls') {
+    if (!isOwner) return m.reply('⛔ Solo el *owner* puede ver el Drive.')
+    const dir = cleanPath(rest)
+    try {
+      const out = await rclone(['lsf', `${REMOTE()}:${dir}`, '--max-depth', '1'], 60_000)
+      const items = out.trim().split('\n').filter(Boolean).slice(0, 50)
+      if (!items.length) return m.reply('✧˚ ༘ ⋆｡˚ Drive vacío ahí.')
+      return m.reply(
+        `✧˚ ༘ ⋆｡˚ *DRIVE* ${dir ? `\`${dir}\`` : '(raíz)'}\n\n` +
+        items.map(i => `⭑ ${i}`).join('\n') +
+        `\n\n> ${usedPrefix}rclone dl <ruta>`
+      )
+    } catch (e) {
+      return m.reply(`❌ Error: ${String(e?.stderr || e?.message || e).trim().split('\n').pop()}`)
+    }
+  }
+
+  if (sub === 'dl' || sub === 'download' || sub === 'get') {
+    if (!isOwner) return m.reply('⛔ Solo el *owner* puede descargar del Drive.')
+    const remotePath = cleanPath(rest)
+    if (!remotePath) return m.reply(`> ${usedPrefix}rclone dl <ruta en Drive>`)
+    const fileName = path.basename(remotePath)
+    let statusKey = null
+    try { ({ key: statusKey } = await m.reply(`✧˚ ༘ ⋆｡˚ Descargando *${fileName}* de Drive...`)) } catch { }
+    const dir = await mkdtemp(path.join(tmpdir(), 'rikka-rclone-dl-'))
+    const localPath = path.join(dir, fileName)
+    try {
+      const info = JSON.parse(await rclone(['lsjson', `${REMOTE()}:${remotePath}`], 60_000))
+      const entry = Array.isArray(info) ? info[0] : info
+      if (!entry || entry.IsDir) throw new Error('Es una carpeta o no existe')
+      if (entry.Size > MAX_DL) throw new Error('Pesa más de 1,9 GB')
+      await rclone(['copyto', `${REMOTE()}:${remotePath}`, localPath])
+      const st = await stat(localPath)
+      const buffer = await readFile(localPath)
+      const ft = await fileTypeFromBuffer(buffer)
+      await conn.sendMessage(m.chat, {
+        document: buffer,
+        fileName,
+        mimetype: ft?.mime || entry.MimeType || 'application/octet-stream',
+        caption: `⭑ ₊ ⭒ *${fileName}* ꩜ \`${(st.size / 1024 / 1024).toFixed(2)} MB\``
+      }, { quoted: m })
+      if (statusKey) await conn.sendMessage(m.chat, { delete: statusKey }).catch(() => {})
+    } catch (e) {
+      const msg = `❌ Error: ${String(e?.stderr || e?.message || e).trim().split('\n').pop()}`
+      if (statusKey) await conn.sendMessage(m.chat, { text: msg, edit: statusKey }, { quoted: m }).catch(() => m.reply(msg))
+      else await m.reply(msg)
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+    return
+  }
+
   const q = m.quoted ? m.quoted : m
   let buffer
   let mime = (q.msg || q).mimetype || ''
@@ -54,7 +129,7 @@ const handler = async (m, { conn, text }) => {
   }
 }
 
-handler.help = ['rclone', 'drive']
+handler.help = ['rclone', 'rclone list', 'rclone dl <ruta>']
 handler.tags = ['converter']
 handler.command = /^(rclone|drive)$/i
 
