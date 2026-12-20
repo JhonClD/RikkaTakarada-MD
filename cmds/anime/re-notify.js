@@ -438,13 +438,16 @@ export function subsLabel(subs) {
 // capítulo queda solo el número; sin tipo/audios/subs se omite la línea.
 export function buildCaption({ titulo, epNum, episodeTitle, animeFormat, audio, subs }) {
   const subsText = subsLabel(subs)
+  // Singular/plural según cuántos haya (orden de CID): 1 = ᴀᴜᴅɪᴏ/sᴜʙ.
+  const audioLabel = audio && audio.split(' · ').length > 1 ? 'ᴀᴜᴅɪᴏs' : 'ᴀᴜᴅɪᴏ'
+  const subsTag = subsText && subsText.split(' · ').length > 1 ? 'sᴜʙs' : 'sᴜʙ'
   return [
     `> ❀ ᴛíᴛᴜʟᴏ » ${titulo}`,
     `> ✰ ᴄᴀᴘɪᴛᴜʟᴏ » ${Number(epNum)}${episodeTitle ? ` | ${episodeTitle}` : ''}`,
     animeFormat ? `> ᗢ ᴛɪᴘᴏ » ${animeFormat}` : null,
     '> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *1080p*',
-    audio ? `> ❍ ᴀᴜᴅɪᴏs » ${audio}` : null,
-    subsText ? `> ⊞ sᴜʙs » ${subsText}` : null,
+    audio ? `> ❍ ${audioLabel} » ${audio}` : null,
+    subsText ? `> ⊞ ${subsTag} » ${subsText}` : null,
   ].filter(Boolean).join('\n')
 }
 
