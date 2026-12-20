@@ -2063,8 +2063,7 @@ async function enviarEpisodio(chatId, ep) {
       }
     }
 
-    const ahora = formatClock()
-    const caption = `*${titulo}*\nEpisodio ${zeroPad(epNum)} · ${ahora}\n${epUrl}`
+    const caption = `> *${titulo}*\n> Episodio ${zeroPad(epNum)}`
     if (coverBuffer) await enviarConReintento(chatId, { image: coverBuffer, caption })
     else await enviarConReintento(chatId, { text: caption })
 
@@ -2101,7 +2100,7 @@ async function enviarEpisodio(chatId, ep) {
       fileName,
       mimetype: 'video/mp4',
       jpegThumbnail,
-      caption: `*${titulo}*\nEpisodio ${zeroPad(epNum)} · ${sizeMB} MB`,
+      caption: `> *${titulo}*\n> Episodio ${zeroPad(epNum)} · ${sizeMB} MB`,
     })
     global.jkLastSent = { titulo, epNum, at: Date.now(), sizeMB }
     console.log(`[jk-notify] 🚀 Enviado como documento: ${fileName} (${sizeMB} MB)`)
