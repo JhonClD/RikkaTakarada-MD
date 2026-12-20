@@ -484,21 +484,28 @@ export function parseManifiestoShuu(texto) {
 }
 
 export function mapasFfmpeg(langs, subsLangs = [], manifiesto = null) {
-  // Con manifiesto: solo pistas que existen en él, con el LANGUAGE
-  // exacto que declara. Sin manifiesto: lo que declara la API.
-  const enManifiesto = (lista, deseado) => lista.find((l) => normLang(l) === deseado)
+  // Con manifiesto: solo pistas que existen en él, mapeadas por índice
+  // de stream de su tipo (ffmpeg rechaza `m:language:<lang>?`: el `?`
+  // opcional no va tras un selector de metadata). Sin manifiesto: lo
+  // que declara la API, por metadata y sin `?`.
+  const buscar = (lista, deseado) => {
+    const idx = lista.findIndex((l) => normLang(l) === deseado)
+    return idx < 0 ? null : { lang: lista[idx], idx }
+  }
   const audiosDisp = manifiesto ? manifiesto.audios : langs
   const subsDisp = manifiesto ? manifiesto.subs : subsLangs
-  const audios = ['ja', 'es-419', 'es-es']
-    .map((d) => enManifiesto(audiosDisp, d))
+  const audiosSel = ['ja', 'es-419', 'es-es']
+    .map((d) => buscar(audiosDisp, d))
     .filter(Boolean)
-  if (!audios.length) {
-    const en = enManifiesto(audiosDisp, 'en')
-    if (en) audios.push(en)
+  if (!audiosSel.length) {
+    const en = buscar(audiosDisp, 'en')
+    if (en) audiosSel.push(en)
   }
-  const subs = ['es-419', 'es-es']
-    .map((d) => enManifiesto(subsDisp, d))
+  const subsSel = ['es-419', 'es-es']
+    .map((d) => buscar(subsDisp, d))
     .filter(Boolean)
+  const audios = audiosSel.map((s) => s.lang)
+  const subs = subsSel.map((s) => s.lang)
   // Video: la variante de mayor resolución según el orden del manifiesto.
   let videoIdx = 0
   if (manifiesto?.variantes?.length) {
@@ -508,11 +515,13 @@ export function mapasFfmpeg(langs, subsLangs = [], manifiesto = null) {
     })
   }
   const args = ['-map', `0:v:${videoIdx}`]
-  // `?` = mapeo opcional: si ffmpeg no expone esa pista aunque el
-  // manifiesto la declare, no mata la descarga entera.
-  for (const l of audios) args.push('-map', `0:a:m:language:${l}?`)
-  if (!audios.length && manifiesto?.audios?.length) args.push('-map', '0:a:0?')
-  for (const l of subs) args.push('-map', `0:s:m:language:${l}?`)
+  for (const s of audiosSel) {
+    args.push('-map', manifiesto ? `0:a:${s.idx}` : `0:a:m:language:${s.lang}`)
+  }
+  if (!audiosSel.length && audiosDisp.length) args.push('-map', '0:a:0?')
+  for (const s of subsSel) {
+    args.push('-map', manifiesto ? `0:s:${s.idx}` : `0:s:m:language:${s.lang}`)
+  }
   return { args, audios, subs }
 }
 
@@ -539,7 +548,7 @@ async function descargarEpisodio(ep, destPath) {
     manifiesto = parseManifiestoShuu(texto)
     if (!manifiesto.variantes.length && !manifiesto.audios.length) manifiesto = null
   } catch (err) {
-    console.warn(`[shuu-notify] No se pudo leer el manifiesto HLS (${err.message}); mapeo opcional según API`)
+    console.warn(`[shuu-notify] No se pudo leer el manifiesto HLS (${err.message}); mapeo según API`)
   }
   const { args: maps, audios, subs } = mapasFfmpeg(ep.langs, ep.subsLangs, manifiesto)
   console.log(`[shuu-notify] Descargando ${ep.titulo} ep ${ep.epNum}: audios [${audios.join(', ') || 'ninguno'}], subs [${subs.join(', ') || 'ninguno'}]${manifiesto ? '' : ' (sin manifiesto)'}`)
