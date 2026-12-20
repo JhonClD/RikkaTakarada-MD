@@ -1192,8 +1192,8 @@ export function badgeRecencyMinutes(text, now = new Date()) {
   if (m) return Number(m[1]) * 1440
   m = t.match(/hace\s+(\d+)\s*semanas?/)
   if (m) return Number(m[1]) * 10080
-  if (t.includes('hoy')) return 720
-  if (t.includes('ayer')) return 2160
+  if (t.includes('hoy')) return 360
+  if (t.includes('ayer')) return 1440
   m = t.match(/(?:lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo)\s+(\d{1,2})/)
   if (m) {
     const fecha = new Date(now.getFullYear(), now.getMonth(), Number(m[1]), 12)
