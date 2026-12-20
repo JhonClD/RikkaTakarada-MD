@@ -1162,43 +1162,78 @@ if (!IS_TEST_RUN) {
 
 // ─── Handler de comandos ──────────────────────────────────────────────────────
 
-// JID de grupo como argumento: /re-start 120363407005218117@g.us solo
-// activa el grupo central (el primero) desde cualquier chat. Si ya hay
-// central, con JID no se agregan más grupos: los demás se activan con
-// /re-start dentro del grupo. Sin argumento, el grupo actual.
+// Activación con JID igual que tio-notify (tiostart <id_grupo>): el JID
+// activa ese grupo desde cualquier chat; el primer grupo activado es el
+// central y los siguientes reciben reenviado. La confirmación se manda
+// solo al grupo central, no al chat donde se escribió el comando.
+// Sin argumento, se activa el grupo actual.
+function parseGroupTargetId(rawToken) {
+  const cleaned = String(rawToken || '').trim().replace(/^[`'"<>]+|[`'"<>.,;]+$/g, '')
+  if (!cleaned) return null
+  if (/^[0-9]+(?:-[0-9]+)?@g\.us$/i.test(cleaned)) {
+    return cleaned.toLowerCase()
+  }
+  if (/^[0-9]{8,}-[0-9]{6,}$/.test(cleaned)) {
+    return `${cleaned}@g.us`
+  }
+  if (/^[0-9]{12,}$/.test(cleaned)) {
+    return `${cleaned}@g.us`
+  }
+  return null
+}
+
+function parseStartArgs(rawText) {
+  const tokens = String(rawText || '').trim().split(/\s+/).filter(Boolean)
+  let targetGroupId = null
+  let minutesArg = null
+  let invalidToken = null
+
+  for (const token of tokens) {
+    const groupId = parseGroupTargetId(token)
+    if (groupId && !targetGroupId) {
+      targetGroupId = groupId
+      continue
+    }
+    if (/^\d+$/.test(token) && minutesArg === null) {
+      minutesArg = Number.parseInt(token, 10)
+      continue
+    }
+    invalidToken = token
+  }
+
+  return { targetGroupId, minutesArg, invalidToken }
+}
+
 export function parseGroupJidArg(text) {
-  const match = String(text || '').match(/\b(\d{10,})@g\.us\b/)
-  return match ? `${match[1]}@g.us` : null
+  return parseStartArgs(text).targetGroupId
 }
 
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (conn) global.reConn = conn
 
   if (command === 're-start') {
-    const jidArg = parseGroupJidArg(text)
-    const targetChat = jidArg || m.chat
+    const { targetGroupId, minutesArg, invalidToken } = parseStartArgs(text)
+    if (invalidToken) {
+      return m.reply(`❌ ID de grupo no válido: \`${invalidToken}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}re-start 120363407005218117@g.us\`).`)
+    }
+    const targetChat = targetGroupId || m.chat
     if (!targetChat.endsWith('@g.us')) {
-      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo o con el JID del grupo central: *${usedPrefix}re-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
+      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo o con el JID del grupo: *${usedPrefix}re-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
     }
-    // Con JID solo se activa el central: si ya hay central y el JID es otro
-    // grupo, no se agrega; los demás se activan dentro del grupo.
-    const centralPrevio = getCentralChatId()
-    if (jidArg && centralPrevio && jidArg !== centralPrevio) {
-      return m.reply(`⚠️ Con JID solo se activa el grupo central, y ya hay uno: \`${centralPrevio}\`.\nPara agregar otro grupo, usa *${usedPrefix}re-start* dentro de ese grupo.`)
-    }
-    const min = parseInt(String(text || '').replace(/\d+@g\.us/g, '').trim(), 10)
-    const intervalArg = (!Number.isNaN(min) && min >= 1 && min <= 60) ? min : null
-    const yaHabiaCentral = Boolean(getCentralChatId())
+    const intervalArg = (Number.isInteger(minutesArg) && minutesArg >= 1 && minutesArg <= 60) ? minutesArg : null
     iniciarNotificador(targetChat, conn, intervalArg)
+    // El central se resuelve DESPUÉS de activar: si este es el primer grupo,
+    // él mismo pasa a ser el central. Como en tio-notify, con JID la
+    // confirmación va solo al central, no al chat del comando.
     const centralChatId = getCentralChatId()
     const esCentral = targetChat === centralChatId
-    await conn.sendMessage(m.chat, {
-      text: `✅ *Notificador Re:ANIME activado*${targetChat !== m.chat ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ ${esCentral ? '🎯 *Ese grupo es el central: ahí se publica primero cada episodio.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━\n\n_Usa ${usedPrefix}re-stop para detener._`,
-    }, { quoted: m })
+    const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
 
-    // Base de vistos solo al crear el primer central; si ya había central,
-    // un grupo nuevo no debe marcar la portada actual como vista.
-    if (!yaHabiaCentral) {
+    // Base de vistos bajo el central si aún no tiene, como en tio-notify;
+    // un grupo nuevo con central ya existente no marca la portada como vista.
+    let baseLine = ''
+    if (centralChatId && !loadSeen()[centralChatId]) {
       try {
         const lista = await fetchLatestEpisodesRE()
         const { seen, ids } = seenDelCentral(centralChatId)
@@ -1208,23 +1243,37 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
         }
         seen[centralChatId] = ids.slice(-MAX_SEEN_PER_CHAT)
         saveSeen(seen)
-        await conn.sendMessage(m.chat, {
-          text: `📋 *${lista.length}* episodios de Re:ANIME registrados como base.\n_Solo los nuevos se enviarán._`,
-        }, { quoted: m })
+        baseLine = `\n📋 *${lista.length}* episodios de Re:ANIME registrados como base.\n> Solo los nuevos se enviarán.`
       } catch (err) {
-        await conn.sendMessage(m.chat, { text: `⚠️ Chequeo inicial falló: ${err.message}` }, { quoted: m })
+        baseLine = `\n⚠️ Chequeo inicial falló: ${err.message}`
       }
     }
+
+    await conn.sendMessage(responseChatId, {
+      text: `✅ *Notificador Re:ANIME activado*${targetChat !== responseChatId ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━${baseLine}\n\n_Usa ${usedPrefix}re-stop para detener._`,
+    }, quoteOpt)
     return
   }
 
   if (command === 're-stop') {
-    const targetChat = parseGroupJidArg(text) || m.chat
+    const rawArg = String(text || '').trim()
+    const targetGroupId = rawArg ? parseGroupTargetId(rawArg) : null
+    if (rawArg && !targetGroupId) {
+      return m.reply(`❌ ID de grupo no válido: \`${rawArg}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}re-stop 120363407005218117@g.us\`).`)
+    }
+    const targetChat = targetGroupId || m.chat
     if (!getRecipientChatIds().includes(targetChat)) return m.reply(`ℹ️ El notificador no estaba activo en ${targetChat === m.chat ? 'este grupo' : `\`${targetChat}\``}.`)
     const eraCentral = targetChat === getCentralChatId()
     detenerNotificador(targetChat)
     const nuevoCentral = getCentralChatId()
-    return m.reply(`🛑 *Notificador detenido en ${targetChat === m.chat ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}re-start para reactivar._`)
+    // Como en tio-notify: con JID la confirmación va solo al central
+    // (al nuevo, si el detenido era el central); sin grupos, al chat.
+    const responseChatId = targetGroupId ? (nuevoCentral || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
+    await conn.sendMessage(responseChatId, {
+      text: `🛑 *Notificador detenido en ${targetChat === responseChatId ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}re-start para reactivar._`,
+    }, quoteOpt)
+    return
   }
 
   if (command === 're-status') {
