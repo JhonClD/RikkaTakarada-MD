@@ -606,7 +606,7 @@ const scraperRuntime = {
       levels: 1,
       forwardHeaders: false,
       method: 'POST',
-      buildBody: (provider, url) => JSON.stringify({ url, formats: ['rawHtml'], onlyMainContent: false }),
+      buildBody: (provider, url) => JSON.stringify({ url, formats: ['rawHtml'], onlyMainContent: false, maxAge: 0 }),
       extract: (text) => {
         let json
         try { json = JSON.parse(text) } catch (_) { return text }
@@ -1162,7 +1162,7 @@ export function extractJkAnimeLinks(html, baseUrl) {
 
 function isRecentBadge(text) {
   const normalized = String(text || '').trim().toLowerCase()
-  return normalized.includes('hoy')
+  return (/\d{1,2}\s*$/.test(normalized) && !/^ep\b/.test(normalized)) || normalized.includes('hoy')
     || normalized.includes('ayer')
     || normalized.includes('hace ')
     || normalized.includes('recién')
@@ -1194,6 +1194,12 @@ export function badgeRecencyMinutes(text, now = new Date()) {
   if (m) return Number(m[1]) * 10080
   if (t.includes('hoy')) return 720
   if (t.includes('ayer')) return 2160
+  m = t.match(/(?:lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo)\s+(\d{1,2})/)
+  if (m) {
+    const fecha = new Date(now.getFullYear(), now.getMonth(), Number(m[1]), 12)
+    if (fecha > now) fecha.setMonth(fecha.getMonth() - 1)
+    return Math.max(0, Math.round((now - fecha) / 60000))
+  }
   m = t.match(/(\d{1,2})\s+([a-záéíóú]+)/)
   if (m && MESES_ES[m[2].slice(0, 3)] !== undefined) {
     const fecha = new Date(now.getFullYear(), MESES_ES[m[2].slice(0, 3)], Number(m[1]), 12)
