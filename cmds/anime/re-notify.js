@@ -1162,21 +1162,29 @@ if (!IS_TEST_RUN) {
 
 // ─── Handler de comandos ──────────────────────────────────────────────────────
 
+// JID de grupo como argumento: /re-start 120363407005218117@g.us activa
+// ese grupo desde cualquier chat. Sin argumento, el grupo actual.
+export function parseGroupJidArg(text) {
+  const match = String(text || '').match(/\b(\d{10,})@g\.us\b/)
+  return match ? `${match[1]}@g.us` : null
+}
+
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (conn) global.reConn = conn
 
   if (command === 're-start') {
-    if (!m.chat.endsWith('@g.us')) {
-      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo: el primer grupo activado es el central.`)
+    const targetChat = parseGroupJidArg(text) || m.chat
+    if (!targetChat.endsWith('@g.us')) {
+      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo o con el JID del grupo: *${usedPrefix}re-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
     }
-    const min = parseInt(text?.trim(), 10)
+    const min = parseInt(String(text || '').replace(/\d+@g\.us/g, '').trim(), 10)
     const intervalArg = (!Number.isNaN(min) && min >= 5 && min <= 60) ? min : null
     const yaHabiaCentral = Boolean(getCentralChatId())
-    iniciarNotificador(m.chat, conn, intervalArg)
+    iniciarNotificador(targetChat, conn, intervalArg)
     const centralChatId = getCentralChatId()
-    const esCentral = m.chat === centralChatId
+    const esCentral = targetChat === centralChatId
     await conn.sendMessage(m.chat, {
-      text: `✅ *Notificador Re:ANIME activado*\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Este grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━\n\n_Usa ${usedPrefix}re-stop para detener._`,
+      text: `✅ *Notificador Re:ANIME activado*${targetChat !== m.chat ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ ${esCentral ? '🎯 *Ese grupo es el central: ahí se publica primero cada episodio.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━\n\n_Usa ${usedPrefix}re-stop para detener._`,
     }, { quoted: m })
 
     // Base de vistos solo al crear el primer central; si ya había central,
@@ -1202,11 +1210,12 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 
   if (command === 're-stop') {
-    if (!getRecipientChatIds().includes(m.chat)) return m.reply('ℹ️ El notificador no estaba activo en este grupo.')
-    const eraCentral = m.chat === getCentralChatId()
-    detenerNotificador(m.chat)
+    const targetChat = parseGroupJidArg(text) || m.chat
+    if (!getRecipientChatIds().includes(targetChat)) return m.reply(`ℹ️ El notificador no estaba activo en ${targetChat === m.chat ? 'este grupo' : `\`${targetChat}\``}.`)
+    const eraCentral = targetChat === getCentralChatId()
+    detenerNotificador(targetChat)
     const nuevoCentral = getCentralChatId()
-    return m.reply(`🛑 *Notificador detenido en este grupo.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}re-start para reactivar._`)
+    return m.reply(`🛑 *Notificador detenido en ${targetChat === m.chat ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}re-start para reactivar._`)
   }
 
   if (command === 're-status') {
@@ -1333,8 +1342,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 handler.command = /^(re-start|re-stop|re-status|re-check|re-queue|re-flush|re-unblock|re-servers|re-interval|re-example)$/i
 handler.tags = ['anime', 'notificaciones']
 handler.help = [
-  're-start [min]',
-  're-stop',
+  're-start [min|JID grupo]',
+  're-stop [JID grupo]',
   're-status',
   're-check',
   're-queue',
