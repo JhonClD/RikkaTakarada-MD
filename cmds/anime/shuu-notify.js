@@ -25,7 +25,7 @@
 //   no hay central, ese JID pasa a serlo; los demás grupos se activan
 //   escribiendo el comando dentro de cada grupo.
 
-import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
+import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
 import fs from 'node:fs'
 import path from 'node:path'
 import fsp from 'node:fs/promises'
@@ -359,6 +359,31 @@ export function etiquetaEvento(tipos) {
   if (has('lat')) return 'Latino'
   if (has('cas')) return 'Castellano'
   return 'Subtitulado'
+}
+
+// Todas las variantes disponibles, para la lista de /shuu-example.
+export function etiquetaVariantes(tipos) {
+  const labels = { sub: 'Subtitulado', lat: 'Latino', cas: 'Castellano' }
+  return tipos.map((t) => labels[t]).filter(Boolean).join(' · ') || 'Subtitulado'
+}
+
+// Último evento de cada anime reciente, para elegir en /shuu-example.
+// En tandas de 5 para no esperar 10 peticiones en serie.
+async function fetchEventosRecientesEjemplo(limit = 10) {
+  const recientes = await fetchRecientes()
+  const seleccion = []
+  for (let i = 0; i < recientes.length && seleccion.length < limit; i += 5) {
+    const tanda = recientes.slice(i, i + 5)
+    const resultados = await Promise.allSettled(tanda.map(async (anime) => {
+      const episodios = await fetchEpisodios(anime.id)
+      const eventos = episodios.flatMap((ep) => eventosDeEpisodio(anime, ep))
+      return eventos.length ? eventos[eventos.length - 1] : null
+    }))
+    for (const r of resultados) {
+      if (r.status === 'fulfilled' && r.value && seleccion.length < limit) seleccion.push(r.value)
+    }
+  }
+  return seleccion
 }
 
 // Caption limpia como jl-notify: solo título + episodio, `>` en cada
@@ -1188,41 +1213,76 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 
   if (command === 'shuu-example') {
-    const cantidad = Math.min(Math.max(parseInt(text?.trim(), 10) || 1, 1), 10)
-    await m.reply(`🔍 Obteniendo los *${cantidad}* episodio(s) más reciente(s) de *Shuu*...`)
-    let recientes
+    const raw = text?.trim() || ''
+    const num = parseInt(raw, 10)
+
+    let lista
     try {
-      recientes = await fetchRecientes()
+      lista = await fetchEventosRecientesEjemplo(10)
     } catch (err) {
       return m.reply(`❌ Error: ${err.message}`)
     }
-    if (!recientes.length) return m.reply('❌ Sin episodios disponibles.')
-    const seleccion = []
-    for (const anime of recientes) {
-      if (seleccion.length >= cantidad) break
-      try {
-        const episodios = await fetchEpisodios(anime.id)
-        const eventos = episodios.flatMap((ep) => eventosDeEpisodio(anime, ep))
-        if (eventos.length) seleccion.push(eventos[eventos.length - 1])
-      } catch (_) {}
-    }
-    if (!seleccion.length) return m.reply('❌ Sin episodios disponibles.')
-    if (seleccion.length > 1) {
-      await m.reply(
-        `📋 *${seleccion.length} episodios seleccionados (${SOURCE_LABEL}):*\n\n`
-        + seleccion.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} · ${etiquetaEvento(e.tipos)}`).join('\n')
-        + '\n\n⏳ _Se enviarán de uno en uno..._',
-      )
-    }
-    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
-    for (const ep of seleccion) {
-      const key = `${m.chat}:${ep.id}`
-      if (!global.shuuQueuedIds.has(key)) {
-        global.shuuEpisodeQueue.push({ chatId: m.chat, ep, requeues: 0, manual: true, recipients })
-        global.shuuQueuedIds.add(key)
+    if (!lista.length) return m.reply('❌ Sin episodios disponibles.')
+
+    // Sin número: lista de los 10 más recientes para elegir episodio y
+    // variante (con botones en móvil, como tioexample/dbsexample).
+    if (!raw) {
+      const top = lista.slice(0, 10)
+      const textoLista = `📋 *${top.length} episodios más recientes (Shuu):*\n\n`
+        + top.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} · ${etiquetaVariantes(e.tipos)}`).join('\n')
+        + `\n\n👉 Para enviar uno, usa *${usedPrefix}shuu-example <número>*\nEj: *${usedPrefix}shuu-example 3* envía el #3 de la lista.`
+      let isMobile = true
+      try { const device = getDevice(m.key.id); isMobile = device !== 'desktop' && device !== 'web' } catch { /* por defecto botones */ }
+      if (isMobile) {
+        try {
+          const interactiveMessage = {
+            body: { text: `📋 *${top.length} episodios más recientes (Shuu):*\n\nToca un episodio para enviarlo.` },
+            footer: { text: `${global.wm || 'Rikka-TakaradaMD'}` },
+            header: { title: '*Shuu*', hasMediaAttachment: false },
+            nativeFlowMessage: {
+              buttons: [{
+                name: 'single_select',
+                buttonParamsJson: JSON.stringify({
+                  title: 'Elegir episodio',
+                  sections: [{
+                    title: 'Más recientes',
+                    highlight_label: '',
+                    rows: top.map((e, i) => ({
+                      header: `${e.titulo}`.substring(0, 60),
+                      title: `Episodio ${zeroPad(e.epNum)} · ${etiquetaVariantes(e.tipos)}`,
+                      description: 'Toca para enviar este episodio',
+                      id: `${usedPrefix}shuu-example ${i + 1}`,
+                    })),
+                  }],
+                }),
+              }],
+              messageParamsJson: '',
+            },
+          }
+          const msg = generateWAMessageFromContent(
+            m.chat,
+            { viewOnceMessage: { message: { messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 }, interactiveMessage } } },
+            { userJid: conn.user?.id, quoted: m },
+          )
+          await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+          return
+        } catch (err) { console.error(`[shuu-notify] Error al enviar lista con botones: ${err.message}`) }
       }
+      return m.reply(textoLista)
     }
-    procesarCola().catch(() => {})
+
+    // Con número (o al tocar un botón): envía solo ese episodio.
+    if (!Number.isInteger(num) || num < 1 || num > 10) return m.reply(`❌ Usa un número del *1* al *10*.\nEj: *${usedPrefix}shuu-example 3*`)
+    const ep = lista[num - 1]
+    if (!ep) return m.reply(`❌ No hay episodio #${num} en la lista de los 10 más recientes.`)
+    const key = `${m.chat}:${ep.id}`
+    if (global.shuuQueuedIds.has(key)) return m.reply(`⏳ *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} ya está en cola.`)
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
+    global.shuuEpisodeQueue.push({ chatId: m.chat, ep, requeues: 0, manual: true, recipients })
+    global.shuuQueuedIds.add(key)
+    await m.reply(`📤 Enviando *${ep.titulo}* — Ep ${zeroPad(ep.epNum)} · ${etiquetaVariantes(ep.tipos)}...`)
+    procesarCola().catch((err) => console.error(`[shuu-notify] Error en shuu-example: ${err.message}`))
+    return
   }
 }
 
@@ -1237,7 +1297,7 @@ handler.help = [
   'shuu-flush',
   'shuu-unblock',
   'shuu-interval <min>',
-  'shuu-example [N]',
+  'shuu-example [número]',
 ]
 handler.before = async (_m, { conn }) => {
   if (conn) global.shuuConn = conn
