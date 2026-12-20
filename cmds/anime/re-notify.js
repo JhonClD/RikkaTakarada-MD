@@ -139,7 +139,7 @@ function buildFileName(titulo, epNum, slug = '') {
   const season = getSeasonNumber(titulo, slug)
   const seasonLabel = season > 1 ? `T${season} ` : ''
   const title = cleanTitle(titulo || slug.replace(/[-_]+/g, ' '), epNum)
-  return `${zeroPad(epNum)} ${seasonLabel}${safeFile(title)} [[𝗖𝗜𝗗]].mkv`
+  return `${zeroPad(epNum)} ${seasonLabel}${safeFile(title)} (1080p) [[𝗖𝗜𝗗]].mkv`
 }
 
 // Socket vivo + envío con reintentos (mismo criterio que jk-notify: el conn
