@@ -2000,6 +2000,22 @@ async function getAniListCover(titulo, slug = '', epNum = 0) {
   const cached = getCachedCover(key)
   if (cached !== undefined) return cached
 
+  // MAL oficial primero (orden de CID), AniList de respaldo
+  try {
+    const clientId = fs.readFileSync(path.join(process.cwd(), 'tmp/cr-notify/mal-client-id.txt'), 'utf8').trim()
+    if (clientId) {
+      for (const search of candidates) {
+        const res = await httpRequest(`https://api.myanimelist.net/v2/anime?q=${encodeURIComponent(search)}&limit=5&fields=title,main_picture`, {
+          headers: { accept: 'application/json', 'x-mal-client-id': clientId },
+          timeout: 10_000, retries: 1, responseType: 'json', disableDefaultHeaders: true,
+        })
+        const pic = res.data?.data?.[0]?.node?.main_picture
+        const cover = pic?.large || pic?.medium
+        if (cover) { setCachedCover(key, cover); return cover }
+      }
+    }
+  } catch (_) {}
+
   const query = 'query ($search: String) { Page(perPage: 3) { media(search: $search, type: ANIME) { coverImage { extraLarge large medium } } } }'
   for (const search of candidates) {
     try {
