@@ -1162,8 +1162,10 @@ if (!IS_TEST_RUN) {
 
 // ─── Handler de comandos ──────────────────────────────────────────────────────
 
-// JID de grupo como argumento: /re-start 120363407005218117@g.us activa
-// ese grupo desde cualquier chat. Sin argumento, el grupo actual.
+// JID de grupo como argumento: /re-start 120363407005218117@g.us solo
+// activa el grupo central (el primero) desde cualquier chat. Si ya hay
+// central, con JID no se agregan más grupos: los demás se activan con
+// /re-start dentro del grupo. Sin argumento, el grupo actual.
 export function parseGroupJidArg(text) {
   const match = String(text || '').match(/\b(\d{10,})@g\.us\b/)
   return match ? `${match[1]}@g.us` : null
@@ -1173,9 +1175,16 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (conn) global.reConn = conn
 
   if (command === 're-start') {
-    const targetChat = parseGroupJidArg(text) || m.chat
+    const jidArg = parseGroupJidArg(text)
+    const targetChat = jidArg || m.chat
     if (!targetChat.endsWith('@g.us')) {
-      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo o con el JID del grupo: *${usedPrefix}re-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
+      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo o con el JID del grupo central: *${usedPrefix}re-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
+    }
+    // Con JID solo se activa el central: si ya hay central y el JID es otro
+    // grupo, no se agrega; los demás se activan dentro del grupo.
+    const centralPrevio = getCentralChatId()
+    if (jidArg && centralPrevio && jidArg !== centralPrevio) {
+      return m.reply(`⚠️ Con JID solo se activa el grupo central, y ya hay uno: \`${centralPrevio}\`.\nPara agregar otro grupo, usa *${usedPrefix}re-start* dentro de ese grupo.`)
     }
     const min = parseInt(String(text || '').replace(/\d+@g\.us/g, '').trim(), 10)
     const intervalArg = (!Number.isNaN(min) && min >= 5 && min <= 60) ? min : null
