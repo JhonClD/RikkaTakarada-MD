@@ -31,6 +31,8 @@ import fsp from 'node:fs/promises'
 import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
 import { execFile } from 'node:child_process'
+import googleTranslatePkg from '@vitalets/google-translate-api'
+const { translate: googleTranslate } = googleTranslatePkg
 
 const RE_URL = 'https://reanime.cz'
 const ANILIST_URL = 'https://graphql.anilist.co'
@@ -432,6 +434,40 @@ export function subsLabel(subs) {
   }
   if (labels.length) return labels.join(' · ')
   return (subs || []).some((l) => /english/i.test(l)) ? 'inglés' : ''
+}
+
+// Nombre del capítulo en español (orden de CID): mismo traductor que
+// search-animeinfo.js (@vitalets/google-translate-api, gratis), con
+// MyMemory de respaldo y el original si todo falla. Caché en memoria.
+const episodeTitleEsCache = new Map()
+export async function traducirTituloCapitulo(title) {
+  const original = String(title || '').trim()
+  if (!original) return null
+  if (episodeTitleEsCache.has(original)) return episodeTitleEsCache.get(original)
+  let resultado = null
+  try {
+    const res = await googleTranslate(original, { to: 'es', from: 'auto' })
+    resultado = String(res?.text || '').trim() || null
+  } catch (err) {
+    console.warn(`[re-notify] Google Translate falló para «${original}»: ${err.message}`)
+  }
+  if (!resultado) {
+    try {
+      const data = await httpGet(
+        `https://api.mymemory.translated.net/get?q=${encodeURIComponent(original)}&langpair=en|es`,
+        { headers: { accept: 'application/json' }, responseType: 'json', timeout: 8000 },
+      )
+      if (data?.responseStatus === 200 && data?.responseData?.translatedText) {
+        resultado = String(data.responseData.translatedText).trim() || null
+      }
+    } catch (err) {
+      console.warn(`[re-notify] MyMemory falló para «${original}»: ${err.message}`)
+    }
+  }
+  resultado = resultado || original
+  if (episodeTitleEsCache.size >= 300) episodeTitleEsCache.delete(episodeTitleEsCache.keys().next().value)
+  episodeTitleEsCache.set(original, resultado)
+  return resultado
 }
 
 // Caption de la tarjeta, formato de CID (2026-12-20). Sin nombre de
@@ -849,7 +885,8 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     console.warn(`[re-notify] No se pudo obtener la imagen de ${titulo}: ${err.message}`)
   }
 
-  const caption = buildCaption({ titulo, epNum, episodeTitle, animeFormat, audio, subs })
+  const episodeTitleEs = episodeTitle ? await traducirTituloCapitulo(episodeTitle).catch(() => episodeTitle) : null
+  const caption = buildCaption({ titulo, epNum, episodeTitle: episodeTitleEs, animeFormat, audio, subs })
   const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
   guardarEstado()
