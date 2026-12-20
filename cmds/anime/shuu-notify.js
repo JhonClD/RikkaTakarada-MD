@@ -450,14 +450,69 @@ function run(cmd, args, timeout = DL_TIMEOUT_MS) {
   })
 }
 
-export function mapasFfmpeg(langs, subsLangs = []) {
-  const has = (l) => langs.includes(l)
-  const audios = ['ja', 'es-419', 'es-es'].filter(has)
-  if (!audios.length && has('en')) audios.push('en')
-  const subs = ['es-419', 'es-es'].filter((l) => subsLangs.includes(l))
-  const args = ['-map', '0:v:0']
-  for (const l of audios) args.push('-map', `0:a:m:language:${l === 'es-es' ? 'es-ES' : l}`)
-  for (const l of subs) args.push('-map', `0:s:m:language:${l === 'es-es' ? 'es-ES' : l}`)
+const normLang = (l) => String(l || '').trim().toLowerCase().replace(/_/g, '-')
+
+// Parsea el master HLS: pistas AUDIO/SUBTITLES con su LANGUAGE exacto y
+// variantes de video en orden. La API puede declarar subs/audios que el
+// manifiesto de ese episodio no trae (en vivo: ffmpeg murió con
+// "Stream map '0:s:m:language:es-419' matches no streams"), así que solo
+// se mapea lo que el manifiesto confirma.
+export function parseManifiestoShuu(texto) {
+  const audios = []
+  const subs = []
+  const variantes = []
+  const lineas = String(texto || '').split(/\r?\n/)
+  for (let i = 0; i < lineas.length; i++) {
+    const linea = lineas[i].trim()
+    if (linea.startsWith('#EXT-X-MEDIA:')) {
+      const tipo = linea.match(/TYPE=([A-Z]+)/)?.[1]
+      const idioma = linea.match(/LANGUAGE="([^"]+)"/)?.[1]
+      if (!idioma) continue
+      if (tipo === 'AUDIO') audios.push(idioma)
+      else if (tipo === 'SUBTITLES') subs.push(idioma)
+    } else if (linea.startsWith('#EXT-X-STREAM-INF:')) {
+      const res = linea.match(/RESOLUTION=(\d+)x(\d+)/)
+      const bw = linea.match(/BANDWIDTH=(\d+)/)
+      variantes.push({
+        ancho: res ? Number(res[1]) : 0,
+        alto: res ? Number(res[2]) : 0,
+        bandwidth: bw ? Number(bw[1]) : 0,
+      })
+    }
+  }
+  return { audios, subs, variantes }
+}
+
+export function mapasFfmpeg(langs, subsLangs = [], manifiesto = null) {
+  // Con manifiesto: solo pistas que existen en él, con el LANGUAGE
+  // exacto que declara. Sin manifiesto: lo que declara la API.
+  const enManifiesto = (lista, deseado) => lista.find((l) => normLang(l) === deseado)
+  const audiosDisp = manifiesto ? manifiesto.audios : langs
+  const subsDisp = manifiesto ? manifiesto.subs : subsLangs
+  const audios = ['ja', 'es-419', 'es-es']
+    .map((d) => enManifiesto(audiosDisp, d))
+    .filter(Boolean)
+  if (!audios.length) {
+    const en = enManifiesto(audiosDisp, 'en')
+    if (en) audios.push(en)
+  }
+  const subs = ['es-419', 'es-es']
+    .map((d) => enManifiesto(subsDisp, d))
+    .filter(Boolean)
+  // Video: la variante de mayor resolución según el orden del manifiesto.
+  let videoIdx = 0
+  if (manifiesto?.variantes?.length) {
+    manifiesto.variantes.forEach((v, i) => {
+      const mejor = manifiesto.variantes[videoIdx]
+      if (v.alto > mejor.alto || (v.alto === mejor.alto && v.bandwidth > mejor.bandwidth)) videoIdx = i
+    })
+  }
+  const args = ['-map', `0:v:${videoIdx}`]
+  // `?` = mapeo opcional: si ffmpeg no expone esa pista aunque el
+  // manifiesto la declare, no mata la descarga entera.
+  for (const l of audios) args.push('-map', `0:a:m:language:${l}?`)
+  if (!audios.length && manifiesto?.audios?.length) args.push('-map', '0:a:0?')
+  for (const l of subs) args.push('-map', `0:s:m:language:${l}?`)
   return { args, audios, subs }
 }
 
@@ -474,7 +529,20 @@ async function descargarEpisodio(ep, destPath) {
   })
   const signedUrl = token?.signedUrl
   if (!signedUrl) throw new Error('Shuu no devolvió signedUrl')
-  const { args: maps } = mapasFfmpeg(ep.langs, ep.subsLangs)
+  // Manifiesto real del episodio: solo se mapean pistas que existan ahí.
+  let manifiesto = null
+  try {
+    const texto = await httpGet(signedUrl, {
+      headers: { referer: `${SHUU_URL}/` },
+      timeout: 30_000,
+    })
+    manifiesto = parseManifiestoShuu(texto)
+    if (!manifiesto.variantes.length && !manifiesto.audios.length) manifiesto = null
+  } catch (err) {
+    console.warn(`[shuu-notify] No se pudo leer el manifiesto HLS (${err.message}); mapeo opcional según API`)
+  }
+  const { args: maps, audios, subs } = mapasFfmpeg(ep.langs, ep.subsLangs, manifiesto)
+  console.log(`[shuu-notify] Descargando ${ep.titulo} ep ${ep.epNum}: audios [${audios.join(', ') || 'ninguno'}], subs [${subs.join(', ') || 'ninguno'}]${manifiesto ? '' : ' (sin manifiesto)'}`)
   const args = ['-y', '-v', 'error']
   const proxy = process.env.https_proxy || process.env.HTTPS_PROXY
   if (proxy) args.push('-http_proxy', proxy)
@@ -486,9 +554,17 @@ async function descargarEpisodio(ep, destPath) {
     '-c', 'copy',
     destPath,
   )
-  await run('ffmpeg', args)
-  const stat = await fsp.stat(destPath)
-  if (stat.size < MIN_VALID_BYTES) throw new Error(`Archivo demasiado pequeño (${stat.size} bytes)`)
+  try {
+    await run('ffmpeg', args)
+  } catch (err) {
+    const detalle = String(err.stderr || err.message || '')
+      .split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(' | ')
+    throw new Error(`ffmpeg falló descargando de Shuu: ${detalle || err.message}`)
+  }
+  const stat = await fsp.stat(destPath).catch(() => null)
+  if (!stat || stat.size < MIN_VALID_BYTES) {
+    throw new Error(`Descarga de Shuu inválida: archivo de ${stat?.size ?? 0} bytes, no se envía`)
+  }
   return { sizeBytes: stat.size }
 }
 
@@ -547,8 +623,11 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   try {
     const fileName = buildFileName(ep.titulo, ep.epNum, ep.slug, ep.season)
     const videoPath = path.join(tmpDir, fileName)
-    await descargarEpisodio(ep, videoPath)
-    sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
+    const { sizeBytes } = await descargarEpisodio(ep, videoPath)
+    if (!sizeBytes || sizeBytes < MIN_VALID_BYTES) {
+      throw new Error(`Descarga de Shuu inválida: archivo de ${sizeBytes || 0} bytes, no se envía`)
+    }
+    sizeMB = Number((sizeBytes / 1024 / 1024).toFixed(1))
     let jpegThumbnail
     try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
     fallidos.push(...await entregarParte(recipients, {
@@ -559,11 +638,18 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     }, estadoDocumento))
     guardarEstado()
   } catch (err) {
-    console.warn(`[shuu-notify] Descarga falló para ${ep.titulo} ep ${ep.epNum}: ${err.message}`)
+    // Nunca dar por enviado un episodio sin documento (antes quedaba
+    // "Enviado ... 0 MB" y se marcaba visto): error claro para que la
+    // cola reintente o avise, sin duplicar la tarjeta ya entregada.
+    guardarEstado()
+    throw new Error(`No se envió el documento de ${ep.titulo} ep ${zeroPad(ep.epNum)}: ${err.message}`)
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
   guardarEstado()
+  if (!sizeMB || !estadoDocumento.entregados.size) {
+    throw new Error(`No se envió el documento de ${ep.titulo} ep ${zeroPad(ep.epNum)}: descarga de ${sizeMB} MB sin entregar`)
+  }
   if (fallidos.length) {
     const detalle = fallidos.map((f) => `${f.chatId}: ${f.err.message}`).join('; ')
     throw new Error(`Entrega parcial (${recipients.length - new Set(fallidos.map((f) => f.chatId)).size}/${recipients.length} grupos): ${detalle}`)
