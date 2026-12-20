@@ -42,7 +42,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 const HTTP_TIMEOUT_MS = 18_000
 const DL_TIMEOUT_MS = 3 * 60 * 60 * 1000
-const CHECK_INTERVAL_DEFAULT = 10 // minutos
+const CHECK_INTERVAL_DEFAULT = 3 // minutos
 const QUEUE_DELAY_MS = 90_000
 const MAX_SEEN_PER_CHAT = 500
 const MAX_REQUEUES = 2
@@ -603,7 +603,7 @@ function getCentralChatId(state = loadState()) {
 function getIntervalMin(state = loadState()) {
   const central = getCentralChatId(state)
   const configured = Number(state.__config?.intervalMin ?? state[central]?.intervalMin)
-  return Number.isFinite(configured) && configured >= 5 && configured <= 60
+  return Number.isFinite(configured) && configured >= 1 && configured <= 60
     ? configured : CHECK_INTERVAL_DEFAULT
 }
 // La base de vistos vive bajo el central. Al cambiar el central se unen los
@@ -1187,7 +1187,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       return m.reply(`⚠️ Con JID solo se activa el grupo central, y ya hay uno: \`${centralPrevio}\`.\nPara agregar otro grupo, usa *${usedPrefix}re-start* dentro de ese grupo.`)
     }
     const min = parseInt(String(text || '').replace(/\d+@g\.us/g, '').trim(), 10)
-    const intervalArg = (!Number.isNaN(min) && min >= 5 && min <= 60) ? min : null
+    const intervalArg = (!Number.isNaN(min) && min >= 1 && min <= 60) ? min : null
     const yaHabiaCentral = Boolean(getCentralChatId())
     iniciarNotificador(targetChat, conn, intervalArg)
     const centralChatId = getCentralChatId()
@@ -1308,8 +1308,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   if (command === 're-interval') {
     const min = parseInt(text?.trim(), 10)
-    if (Number.isNaN(min) || min < 5 || min > 60) {
-      return m.reply(`❌ Número entre *5* y *60*.\nEj: ${usedPrefix}re-interval 15`)
+    if (Number.isNaN(min) || min < 1 || min > 60) {
+      return m.reply(`❌ Número entre *1* y *60*.\nEj: ${usedPrefix}re-interval 15`)
     }
     if (!getRecipientChatIds().includes(m.chat)) return m.reply(`⚠️ Usa *${usedPrefix}re-start* primero.`)
     iniciarNotificador(m.chat, conn, min)
