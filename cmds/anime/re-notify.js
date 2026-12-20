@@ -21,8 +21,6 @@
 // - Central dinámico como tioanime-notify: el primer grupo activado con
 //   /re-start es el central; se descarga y publica solo ahí y la tarjeta y
 //   el documento se reenvían a los demás grupos activados.
-// - Thumbnail del documento: frame del propio MKV (ffmpeg, ~10% de la
-//   duración, 1280 px, JPG); si ffmpeg falla, respaldo portada MAL.
 
 import * as cheerio from 'cheerio'
 import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
@@ -645,51 +643,6 @@ export async function remuxSeleccionado(inputPath, outputPath) {
   return 'ffmpeg'
 }
 
-// ─── Thumbnail del documento: frame del capítulo ─────────────────────────────
-// Frame del propio MKV con ffmpeg al ~10% de la duración (evita el opening
-// que saldría al segundo 1), 1280 px de ancho, JPG. Si ffmpeg/ffprobe
-// fallan o el frame no es válido, devuelve null y el llamador usa la
-// portada MAL como respaldo.
-
-export async function extraerFrameThumbnail(videoPath, outputPath) {
-  let duration = 0
-  try {
-    const out = await run('ffprobe', [
-      '-v', 'error', '-show_entries', 'format=duration',
-      '-of', 'default=noprint_wrappers=1:nokey=1', videoPath,
-    ], 30_000)
-    duration = parseFloat(String(out).trim()) || 0
-  } catch (_) {}
-
-  const principal = duration > 0
-    ? Math.min(Math.max(duration * 0.1, 1), Math.max(duration - 1, 0))
-    : 60
-  const seeks = [...new Set([principal, 60, 10, 1, 0]
-    .map((s) => Math.round(s * 10) / 10)
-    .filter((s) => duration <= 0 || s < duration || s === 0))]
-
-  for (const seek of seeks) {
-    try {
-      await run('ffmpeg', [
-        '-y', '-hide_banner', '-loglevel', 'error',
-        '-ss', String(seek),
-        '-i', videoPath,
-        '-map', '0:V:0',
-        '-frames:v', '1',
-        '-vf', "scale='min(1280,iw)':-2",
-        '-q:v', '3',
-        outputPath,
-      ], 60_000)
-      const buf = await fsp.readFile(outputPath)
-      // JPG válido: magic FF D8 y tamaño mínimo razonable.
-      if (buf.length > 1024 && buf[0] === 0xff && buf[1] === 0xd8) return buf
-    } catch (err) {
-      if (err.code === 'ENOENT') return null // sin ffmpeg: directo al respaldo
-    }
-  }
-  return null
-}
-
 // ─── Envío de episodios y cola ────────────────────────────────────────────────
 // Tarjeta con portada MAL + documento MKV descargado de flixcloud;
 // si la descarga falla, queda solo la tarjeta con enlace.
@@ -772,21 +725,13 @@ async function enviarEpisodio(recipients, ep, item = {}) {
         console.warn(`[re-notify] Remux falló, se envía original: ${err.message}`)
       }
       sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
-      // Thumbnail = frame del capítulo; si ffmpeg falla, portada MAL.
-      let jpegThumbnail = await extraerFrameThumbnail(videoPath, path.join(tmpDir, 'frame.jpg'))
-        .catch(() => null)
-      if (jpegThumbnail) {
-        console.log(`[re-notify] Thumbnail frame del capítulo OK: ${titulo} ep ${epNum}`)
-      } else if (coverBuffer) {
-        jpegThumbnail = await jpegThumbnailLibrary.convertImageToJpeg(coverBuffer, { maxWidth: 1280 })
-          .catch(() => null)
-        if (jpegThumbnail) console.warn(`[re-notify] Frame falló, thumbnail con portada MAL: ${titulo} ep ${epNum}`)
-      }
+      let jpegThumbnail
+      try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
       fallidos.push(...await entregarParte(recipients, {
         document: { url: videoPath },
         fileName,
         mimetype: 'video/x-matroska',
-        ...(jpegThumbnail ? { jpegThumbnail } : {}),
+        jpegThumbnail,
         caption: `> *${titulo}*\n> Episodio ${zeroPad(epNum)} · ${sizeMB} MB`,
       }, estadoDocumento))
       guardarEstado()
