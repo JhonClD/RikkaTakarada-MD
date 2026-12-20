@@ -622,12 +622,13 @@ async function descargarFlix(embedUrl, destPath) {
   return { sizeBytes: stat.size, filename: dl.filename }
 }
 
-// ─── Remux: solo audios jpn/spa y subs spa (orden de CID) ────────────────────
+// ─── Remux: audios jpn/spa/zho/eng y subs spa/eng (orden de CID) ─────────────
 // mkvmerge -J identifica pistas; sin mkvmerge, ffprobe+ffmpeg -map.
+// Si no hay ninguno de esos audios, se conserva el primero.
 // Si el remux falla, se envía el original.
 
-const KEEP_AUDIO_LANGS = new Set(['jpn', 'spa', 'es', 'ja'])
-const KEEP_SUB_LANGS = new Set(['spa', 'es'])
+const KEEP_AUDIO_LANGS = new Set(['jpn', 'ja', 'spa', 'es', 'zho', 'chi', 'zh', 'eng', 'en'])
+const KEEP_SUB_LANGS = new Set(['spa', 'es', 'eng', 'en'])
 
 export function selectTracks(tracks) {
   const norm = (l) => String(l || '').trim().toLowerCase()
