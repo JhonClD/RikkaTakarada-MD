@@ -46,8 +46,8 @@ const IS_TEST_RUN = process.env.JL_NOTIFY_TEST === '1'
 
 // Orden de intento de servidores de embed (mp4upload verificado primero).
 const SERVER_PRIORITY = [
-  'mp4upload',
   'voe',
+  'mp4upload',
   'uqload',
   'burstcloud',
   'savefiles',
