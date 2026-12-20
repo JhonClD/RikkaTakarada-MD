@@ -25,6 +25,7 @@ import path from 'node:path'
 import fsp from 'node:fs/promises'
 import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
+import { execFile } from 'node:child_process'
 
 const RE_URL = 'https://reanime.cz'
 const ANILIST_URL = 'https://graphql.anilist.co'
@@ -481,6 +482,65 @@ async function descargarFlix(embedUrl, destPath) {
   return { sizeBytes: stat.size, filename: dl.filename }
 }
 
+// ─── Remux: solo audios jpn/spa y subs spa (orden de CID) ────────────────────
+// mkvmerge -J identifica pistas; sin mkvmerge, ffprobe+ffmpeg -map.
+// Si el remux falla, se envía el original.
+
+const KEEP_AUDIO_LANGS = new Set(['jpn', 'spa', 'es', 'ja'])
+const KEEP_SUB_LANGS = new Set(['spa', 'es'])
+
+export function selectTracks(tracks) {
+  const norm = (l) => String(l || '').trim().toLowerCase()
+  const audio = tracks.filter(t => t.type === 'audio' && KEEP_AUDIO_LANGS.has(norm(t.language)))
+  const subs = tracks.filter(t => t.type === 'subtitles' && KEEP_SUB_LANGS.has(norm(t.language)))
+  return {
+    audioIds: (audio.length ? audio : tracks.filter(t => t.type === 'audio').slice(0, 1)).map(t => t.id),
+    subIds: subs.map(t => t.id),
+  }
+}
+
+function run(cmd, args, timeout = 30 * 60_000) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err) } else resolve(stdout)
+    })
+  })
+}
+
+export async function remuxSeleccionado(inputPath, outputPath) {
+  // mkvmerge primero
+  try {
+    const info = JSON.parse(await run('mkvmerge', ['-J', inputPath], 60_000))
+    const tracks = (info.tracks || []).map(t => ({
+      id: t.id, type: t.type, language: t.properties?.language || t.properties?.language_ietf || '',
+    }))
+    const { audioIds, subIds } = selectTracks(tracks)
+    const args = ['-o', outputPath]
+    if (audioIds.length) args.push('--audio-tracks', audioIds.join(','))
+    args.push(subIds.length ? '--subtitle-tracks' : '--no-subtitles', ...(subIds.length ? [subIds.join(',')] : []), inputPath)
+    await run('mkvmerge', args)
+    return 'mkvmerge'
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+  }
+  // Respaldo ffmpeg
+  const probe = JSON.parse(await run('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', inputPath], 60_000))
+  const streams = probe.streams || []
+  const tracks = streams.map(s => ({
+    id: s.index,
+    type: s.codec_type === 'subtitle' ? 'subtitles' : s.codec_type,
+    language: s.tags?.language || '',
+  }))
+  const { audioIds, subIds } = selectTracks(tracks)
+  const video = streams.find(s => s.codec_type === 'video')
+  const args = ['-y', '-i', inputPath]
+  if (video) args.push('-map', `0:${video.index}`)
+  for (const id of [...audioIds, ...subIds]) args.push('-map', `0:${id}`)
+  args.push('-c', 'copy', outputPath)
+  await run('ffmpeg', args)
+  return 'ffmpeg'
+}
+
 // ─── Envío de episodios y cola ────────────────────────────────────────────────
 // Tarjeta con portada MAL + documento MKV descargado de flixcloud;
 // si la descarga falla, queda solo la tarjeta con enlace.
@@ -529,7 +589,18 @@ async function enviarEpisodio(chatId, ep) {
       const fileName = buildFileName(titulo, epNum, slug)
       const videoPath = path.join(tmpDir, fileName)
       const dl = await descargarFlix(embed, videoPath)
-      sizeMB = Number((dl.sizeBytes / 1024 / 1024).toFixed(1))
+      try {
+        const remuxPath = path.join(tmpDir, `remux-${fileName}`)
+        const via = await remuxSeleccionado(videoPath, remuxPath)
+        const st = await fsp.stat(remuxPath)
+        if (st.size >= MIN_VALID_BYTES) {
+          await fsp.rename(remuxPath, videoPath)
+          console.log(`[re-notify] Remux ${via} OK: ${titulo} ep ${epNum}`)
+        }
+      } catch (err) {
+        console.warn(`[re-notify] Remux falló, se envía original: ${err.message}`)
+      }
+      sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
       let jpegThumbnail
       try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
       await enviarConReintento(chatId, {
