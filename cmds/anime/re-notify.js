@@ -354,6 +354,100 @@ export function parseWatchIds(html) {
   return { anilist, mal, currentEpisode }
 }
 
+// Nombre del capítulo: viene en la lista de episodios embebida en la
+// página watch (verificado 2026-12-20, Ace of the Diamond ep 11:
+// episode_number:11,...,title:"Your Fighting Song"). Respaldo: el <h3>
+// «ep-title» de esa misma lista («11. Your Fighting Song»).
+export function parseEpisodeTitle(html, epNum) {
+  const text = String(html || '')
+  const target = Number(epNum)
+  if (!target) return null
+  // Título genérico («Episode 11») no aporta: queda solo el número.
+  const util = (title) => (title && !/^(?:episode|episodio|cap[ií]tulo|ep)\.?\s*\d+$/i.test(title) ? title : null)
+  for (const m of text.matchAll(/episode_number:(\d+),[^{}]*?title:"((?:\\.|[^"\\])*)"/g)) {
+    if (Number(m[1]) !== target) continue
+    try {
+      const title = JSON.parse(`"${m[2]}"`).trim()
+      if (util(title)) return util(title)
+    } catch (_) {}
+  }
+  const $ = cheerio.load(text)
+  let found = null
+  $('h3.ep-title').each((_, el) => {
+    if (found) return
+    const num = Number($(el).find('.ep-title-num').text().replace(/\D/g, ''))
+    if (num !== target) return
+    const title = $(el).clone().find('.ep-title-num').remove().end().text().trim()
+    if (util(title)) found = util(title)
+  })
+  return found
+}
+
+// Tipo (TV/TV Short/ONA…): el objeto anime embebido en la página watch
+// trae el formato de AniList (type:"ANIME",format:"TV"). Si no viene,
+// se pide a la API de AniList por ID; sin dato, la línea se omite.
+const FORMAT_LABELS = {
+  TV: 'TV', TV_SHORT: 'TV Short', ONA: 'ONA', OVA: 'OVA',
+  MOVIE: 'Movie', SPECIAL: 'Special', MUSIC: 'Music',
+}
+
+export function formatLabel(format) {
+  return FORMAT_LABELS[String(format || '').trim().toUpperCase()] || null
+}
+
+export function parseAnimeFormat(html) {
+  return formatLabel(String(html || '').match(/type:"ANIME",format:"([A-Z_]+)"/)?.[1])
+}
+
+async function fetchAnimeFormat(anilist, html) {
+  const embedded = parseAnimeFormat(html)
+  if (embedded || !anilist) return embedded
+  try {
+    const res = await fetch(ANILIST_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': UA },
+      body: JSON.stringify({
+        query: 'query ($id: Int) { Media(id: $id, type: ANIME) { format } }',
+        variables: { id: anilist },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    return formatLabel(data?.data?.Media?.format)
+  } catch (_) {
+    return null
+  }
+}
+
+// Subs en español con nombre corto para la caption de CID.
+export function subsLabel(subs) {
+  const labels = []
+  for (const lang of subs || []) {
+    let label = null
+    if (/spanish.*(?:latin|latino)/i.test(lang)) label = 'español latino'
+    else if (/spanish.*(?:european|castilian|spain)/i.test(lang)) label = 'español castellano'
+    else if (/spanish/i.test(lang)) label = 'español'
+    if (label && !labels.includes(label)) labels.push(label)
+  }
+  if (labels.length) return labels.join(' · ')
+  return (subs || []).some((l) => /english/i.test(l)) ? 'inglés' : ''
+}
+
+// Caption de la tarjeta, formato de CID (2026-12-20). Sin nombre de
+// capítulo queda solo el número; sin tipo/audios/subs se omite la línea.
+export function buildCaption({ titulo, epNum, episodeTitle, animeFormat, audio, subs }) {
+  const subsText = subsLabel(subs)
+  return [
+    `> ❀ ᴛíᴛᴜʟᴏ » ${titulo}`,
+    `> ✰ ᴄᴀᴘɪᴛᴜʟᴏ » ${Number(epNum)}${episodeTitle ? ` | ${episodeTitle}` : ''}`,
+    animeFormat ? `> ᗢ ᴛɪᴘᴏ » ${animeFormat}` : null,
+    '> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *1080p*',
+    audio ? `> ❍ ᴀᴜᴅɪᴏs » ${audio}` : null,
+    subsText ? `> ⊞ sᴜʙs » ${subsText}` : null,
+  ].filter(Boolean).join('\n')
+}
+
 // Imagen del episodio (orden de CID: prioridad sobre portada MAL/AniList):
 // el cliente de la página watch pide /api/thumbnails/<anilistId>?mal=<malId>
 // y recibe { success, thumbnails: { "<ep>": url } } con frames 1920x1080
@@ -401,16 +495,19 @@ async function scrapeServidoresEImagenRE(ep) {
   if (!anilist && !mal) throw new Error('Sin ID AniList/MAL en la página del episodio')
   const params = new URLSearchParams()
   if (mal) params.set('mal', String(mal))
-  const [data, episodeImageUrl] = await Promise.all([
+  const [data, episodeImageUrl, animeFormat] = await Promise.all([
     httpGet(
       `${RE_URL}/api/flix/${anilist || 0}/${epNum}${params.toString() ? `?${params}` : ''}`,
       { headers: { accept: 'application/json', referer: ep.epUrl }, responseType: 'json' },
     ),
     fetchEpisodeThumbnail(anilist, mal, epNum, ep.epUrl),
+    fetchAnimeFormat(anilist, html),
   ])
   const servers = Array.isArray(data?.servers) ? data.servers : []
   return {
     episodeImageUrl,
+    episodeTitle: parseEpisodeTitle(html, epNum),
+    animeFormat,
     servers: ordenarServidores(servers.map((s) => ({
       nombre: s.serverName || 'HD',
       url: s.dataLink,
@@ -721,9 +818,9 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   const fallidos = []
   const { titulo, epNum, epUrl, imgUrl, slug = '' } = ep
 
-  const { servers: srvs, episodeImageUrl } = await scrapeServidoresEImagenRE(ep).catch((err) => {
+  const { servers: srvs, episodeImageUrl, episodeTitle, animeFormat } = await scrapeServidoresEImagenRE(ep).catch((err) => {
     console.warn(`[re-notify] Servidores no disponibles para ${titulo} ep ${epNum}: ${err.message}`)
-    return { servers: [], episodeImageUrl: null }
+    return { servers: [], episodeImageUrl: null, episodeTitle: null, animeFormat: null }
   })
   const haySub = srvs.some((s) => s.kind === 'sub')
   const hayDub = srvs.some((s) => s.kind === 'dub')
@@ -749,13 +846,7 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     console.warn(`[re-notify] No se pudo obtener la imagen de ${titulo}: ${err.message}`)
   }
 
-  const caption = [
-    `> ⌬ *${titulo}*`,
-    `> ⍟ Episodio ${zeroPad(epNum)}`,
-    audio ? `> ⎔ Audio: ${audio}` : null,
-    subsEs.length ? `> ⌗ Subs: ${subsEs.join(' · ')}` : (subs.length ? '> ⌗ Subs: inglés' : null),
-    `> ⏣ ${epUrl}`,
-  ].filter(Boolean).join('\n')
+  const caption = buildCaption({ titulo, epNum, episodeTitle, animeFormat, audio, subs })
   const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
   guardarEstado()
