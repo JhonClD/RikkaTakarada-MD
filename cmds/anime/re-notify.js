@@ -622,20 +622,34 @@ async function descargarFlix(embedUrl, destPath) {
   return { sizeBytes: stat.size, filename: dl.filename }
 }
 
-// ─── Remux: audios jpn/spa/zho/eng y subs spa/eng (orden de CID) ─────────────
+// ─── Remux: audios base jpn+spa, subs base spa (orden de CID) ───────────────
+// Inglés/chino solo entran si no hay ningún audio base; entre ellos manda el
+// chino (solo chino+inglés → solo chino; solo inglés → inglés).
+// Subs: inglés solo si no hay spa. Sin nada: primer audio, sin subs.
 // mkvmerge -J identifica pistas; sin mkvmerge, ffprobe+ffmpeg -map.
-// Si no hay ninguno de esos audios, se conserva el primero.
 // Si el remux falla, se envía el original.
 
-const KEEP_AUDIO_LANGS = new Set(['jpn', 'ja', 'spa', 'es', 'zho', 'chi', 'zh', 'eng', 'en'])
-const KEEP_SUB_LANGS = new Set(['spa', 'es', 'eng', 'en'])
+const BASE_AUDIO_LANGS = new Set(['jpn', 'ja', 'spa', 'es'])
+const CHINESE_LANGS = new Set(['zho', 'chi', 'zh'])
+const ENGLISH_LANGS = new Set(['eng', 'en'])
+const BASE_SUB_LANGS = new Set(['spa', 'es'])
 
 export function selectTracks(tracks) {
   const norm = (l) => String(l || '').trim().toLowerCase()
-  const audio = tracks.filter(t => t.type === 'audio' && KEEP_AUDIO_LANGS.has(norm(t.language)))
-  const subs = tracks.filter(t => t.type === 'subtitles' && KEEP_SUB_LANGS.has(norm(t.language)))
+  const audios = tracks.filter(t => t.type === 'audio')
+  const pick = (list, langs) => list.filter(t => langs.has(norm(t.language)))
+
+  let audio = pick(audios, BASE_AUDIO_LANGS)
+  if (!audio.length) audio = pick(audios, CHINESE_LANGS)
+  if (!audio.length) audio = pick(audios, ENGLISH_LANGS)
+  if (!audio.length) audio = audios.slice(0, 1)
+
+  const subtitles = tracks.filter(t => t.type === 'subtitles')
+  let subs = pick(subtitles, BASE_SUB_LANGS)
+  if (!subs.length) subs = pick(subtitles, ENGLISH_LANGS)
+
   return {
-    audioIds: (audio.length ? audio : tracks.filter(t => t.type === 'audio').slice(0, 1)).map(t => t.id),
+    audioIds: audio.map(t => t.id),
     subIds: subs.map(t => t.id),
   }
 }
