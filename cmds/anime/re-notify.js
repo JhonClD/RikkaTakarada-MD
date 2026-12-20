@@ -1,6 +1,7 @@
 // cmds/anime/re-notify.js — Notificador de nuevos episodios (Re:ANIME)
-// Molde: jl-notify.js (comandos re-*, cola, vistos, portada MAL primero,
-// captions limpias con `>`, orden viejo→nuevo, intervalo x3 de madrugada,
+// Molde: jl-notify.js (comandos re-*, cola, vistos, imagen del episodio
+// primero y portada MAL/AniList segunda, captions limpias con `>`,
+// orden viejo→nuevo, intervalo x3 de madrugada,
 // aviso al owner tras 5 revisiones fallidas).
 //
 // Re:ANIME (verificado 2026-12-20): https://reanime.cz/home responde 200,
@@ -353,6 +354,30 @@ export function parseWatchIds(html) {
   return { anilist, mal, currentEpisode }
 }
 
+// Imagen del episodio (orden de CID: prioridad sobre portada MAL/AniList):
+// el cliente de la página watch pide /api/thumbnails/<anilistId>?mal=<malId>
+// y recibe { success, thumbnails: { "<ep>": url } } con frames 1920x1080
+// servidos por flixcloud (verificado 2026-12-20, Ace of the Diamond ep 11).
+export function parseEpisodeThumbnail(data, epNum) {
+  const url = data?.success ? data?.thumbnails?.[String(epNum)] : null
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null
+}
+
+async function fetchEpisodeThumbnail(anilist, mal, epNum, referer) {
+  if (!anilist && !mal) return null
+  try {
+    const params = new URLSearchParams()
+    if (mal) params.set('mal', String(mal))
+    const data = await httpGet(
+      `${RE_URL}/api/thumbnails/${anilist || 0}${params.toString() ? `?${params}` : ''}`,
+      { headers: { accept: 'application/json', referer }, responseType: 'json', timeout: 12_000 },
+    )
+    return parseEpisodeThumbnail(data, epNum)
+  } catch (_) {
+    return null
+  }
+}
+
 // Servidores HD-1/HD-2 (flixcloud) vía API pública; sub=japonés, dub=inglés.
 export function ordenarServidores(srvs) {
   const rank = (nombre) => {
@@ -363,22 +388,35 @@ export function ordenarServidores(srvs) {
 }
 
 async function scrapeServidoresRE(ep) {
+  const { servers } = await scrapeServidoresEImagenRE(ep)
+  return servers
+}
+
+// Igual que scrapeServidoresRE pero aprovecha los IDs de la página watch
+// para traer también la imagen del episodio sin otra descarga de la página.
+async function scrapeServidoresEImagenRE(ep) {
   const html = await httpGet(ep.epUrl, { headers: { referer: `${RE_URL}/home` } })
   const { anilist, mal, currentEpisode } = parseWatchIds(html)
   const epNum = ep.epNum || currentEpisode
   if (!anilist && !mal) throw new Error('Sin ID AniList/MAL en la página del episodio')
   const params = new URLSearchParams()
   if (mal) params.set('mal', String(mal))
-  const data = await httpGet(
-    `${RE_URL}/api/flix/${anilist || 0}/${epNum}${params.toString() ? `?${params}` : ''}`,
-    { headers: { accept: 'application/json', referer: ep.epUrl }, responseType: 'json' },
-  )
+  const [data, episodeImageUrl] = await Promise.all([
+    httpGet(
+      `${RE_URL}/api/flix/${anilist || 0}/${epNum}${params.toString() ? `?${params}` : ''}`,
+      { headers: { accept: 'application/json', referer: ep.epUrl }, responseType: 'json' },
+    ),
+    fetchEpisodeThumbnail(anilist, mal, epNum, ep.epUrl),
+  ])
   const servers = Array.isArray(data?.servers) ? data.servers : []
-  return ordenarServidores(servers.map((s) => ({
-    nombre: s.serverName || 'HD',
-    url: s.dataLink,
-    kind: s.dataType || 'sub', // sub = audio japonés, dub = audio inglés
-  })).filter((s) => s.url))
+  return {
+    episodeImageUrl,
+    servers: ordenarServidores(servers.map((s) => ({
+      nombre: s.serverName || 'HD',
+      url: s.dataLink,
+      kind: s.dataType || 'sub', // sub = audio japonés, dub = audio inglés
+    })).filter((s) => s.url)),
+  }
 }
 
 // Idiomas de subtítulos .ass del embed (incluye español latino/europeo si hay).
@@ -668,9 +706,9 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   const fallidos = []
   const { titulo, epNum, epUrl, imgUrl, slug = '' } = ep
 
-  const srvs = await scrapeServidoresRE(ep).catch((err) => {
+  const { servers: srvs, episodeImageUrl } = await scrapeServidoresEImagenRE(ep).catch((err) => {
     console.warn(`[re-notify] Servidores no disponibles para ${titulo} ep ${epNum}: ${err.message}`)
-    return []
+    return { servers: [], episodeImageUrl: null }
   })
   const haySub = srvs.some((s) => s.kind === 'sub')
   const hayDub = srvs.some((s) => s.kind === 'dub')
@@ -678,15 +716,22 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   const subs = srvs.length ? await fetchSubtitleLanguages(srvs[0].url, epUrl) : []
   const subsEs = subs.filter((l) => /spanish/i.test(l))
 
+  // Imagen de la tarjeta (orden de CID): primero la imagen del episodio de
+  // Re:ANIME (frame 1920x1080), segunda portada MAL/AniList, luego la del sitio.
   let coverBuffer = null
+  const descargarImagen = async (url) => {
+    if (!url) return null
+    const buf = await httpGet(url, { responseType: 'buffer', timeout: 10_000 })
+    return Buffer.isBuffer(buf) && buf.length > 512 ? buf : null
+  }
   try {
-    const coverUrl = await getCover(titulo, slug, epNum) || imgUrl
-    if (coverUrl) {
-      const buf = await httpGet(coverUrl, { responseType: 'buffer', timeout: 10_000 })
-      if (Buffer.isBuffer(buf) && buf.length > 512) coverBuffer = buf
+    coverBuffer = await descargarImagen(episodeImageUrl).catch(() => null)
+    if (!coverBuffer) {
+      const coverUrl = await getCover(titulo, slug, epNum) || imgUrl
+      coverBuffer = await descargarImagen(coverUrl)
     }
   } catch (err) {
-    console.warn(`[re-notify] No se pudo obtener la portada de ${titulo}: ${err.message}`)
+    console.warn(`[re-notify] No se pudo obtener la imagen de ${titulo}: ${err.message}`)
   }
 
   const caption = [
@@ -696,7 +741,7 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     subsEs.length ? `> Subs: ${subsEs.join(' · ')}` : (subs.length ? '> Subs: inglés' : null),
     `> ${epUrl}`,
   ].filter(Boolean).join('\n')
-  const tarjeta = coverBuffer ? { image: coverBuffer, caption } : { text: caption }
+  const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
   guardarEstado()
   if (fallidos.some((f) => f.chatId === centralChatId)) {
