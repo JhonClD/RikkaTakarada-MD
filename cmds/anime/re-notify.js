@@ -792,7 +792,6 @@ async function enviarEpisodio(recipients, ep, item = {}) {
         fileName,
         mimetype: 'video/x-matroska',
         jpegThumbnail,
-        caption: `> *${titulo}*\n> Episodio ${zeroPad(epNum)} · ${sizeMB} MB`,
       }, estadoDocumento))
       guardarEstado()
     } catch (err) {
