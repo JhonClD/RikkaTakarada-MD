@@ -606,14 +606,14 @@ const scraperRuntime = {
       levels: 1,
       forwardHeaders: false,
       method: 'POST',
-      buildBody: (provider, url) => JSON.stringify({ url, formats: ['html'], onlyMainContent: false }),
+      buildBody: (provider, url) => JSON.stringify({ url, formats: ['rawHtml'], onlyMainContent: false }),
       extract: (text) => {
         let json
         try { json = JSON.parse(text) } catch (_) { return text }
         if (json && json.success === false) {
           throw new Error(String(json?.error || 'Firecrawl: scrape fallido'))
         }
-        const html = json?.data?.html
+        const html = json?.data?.rawHtml || json?.data?.html
         if (typeof html === 'string' && html.trim()) return html
         throw new Error('Firecrawl: sin HTML en la respuesta')
       },
