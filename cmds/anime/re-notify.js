@@ -18,8 +18,12 @@
 //   (SSE) prepara el archivo y /download/<fileId>?token= entrega el MKV
 //   1080p dual JP/EN (Blue Box S2 ep 11: 767 MB, range 206 OK).
 //   Se manda como documento; si la descarga falla, tarjeta con enlace.
+// - Central dinámico como tioanime-notify: el primer grupo activado con
+//   /re-start es el central; se descarga y publica solo ahí y la tarjeta y
+//   el documento se reenvían a los demás grupos activados.
 
 import * as cheerio from 'cheerio'
+import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
 import fs from 'node:fs'
 import path from 'node:path'
 import fsp from 'node:fs/promises'
@@ -61,6 +65,8 @@ global.reQueueRunning = global.reQueueRunning || false
 global.reConn = global.reConn || null
 global.reQueuedIds = global.reQueuedIds || new Set()
 global.reCheckingChats = global.reCheckingChats || new Set()
+global.reCentralTimer = global.reCentralTimer || null
+global.reCentralTimerInterval = global.reCentralTimerInterval || 0
 global.reCoverCache = global.reCoverCache || new Map()
 global.reCoverNegTime = global.reCoverNegTime || new Map()
 global.reCurrentJob = global.reCurrentJob || null
@@ -173,6 +179,76 @@ async function enviarConReintento(chatId, contenido, opts) {
     }
   }
   throw ultimoError || new Error('Connection Closed')
+}
+
+// Reenvío manual del mensaje ya publicado en el central, como
+// tioanime-notify/Crunchy-automatic: copyNForward del fork falla al preparar
+// medios, así que se genera el contenido con generateForwardMessageContent
+// (false = sin marca «Reenviado») y se entrega con relayMessage, sin volver
+// a subir el archivo.
+async function reenviarConReintento(chatId, mensajeCentral) {
+  if (!mensajeCentral) throw new Error('No hay mensaje central para reenviar')
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    if (typeof live.relayMessage !== 'function') throw new Error('FORWARD_UNAVAILABLE')
+    try {
+      const forwarded = generateForwardMessageContent(mensajeCentral, false)
+      const userJid = live.user?.jid || live.user?.id
+      if (!userJid) throw new Error('FORWARD_UNAVAILABLE')
+      const waMsg = generateWAMessageFromContent(chatId, forwarded, { userJid })
+      await live.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id })
+      return waMsg
+    } catch (err) {
+      ultimoError = err instanceof Error ? err : new Error(String(err))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
+// Entrega una parte (tarjeta/documento) a todos los destinatarios: envío
+// directo solo al central (recipients[0]) y reenvío manual a los demás. Si
+// el reenvío falla por algo que no sea conexión, respaldo como
+// Crunchy-automatic: envío directo de esa parte a ese grupo.
+// `entregados` (Set de chatId) y `centralMsg` viven en el ítem de la cola
+// para que un reintento no duplique lo que ya llegó.
+async function entregarParte(recipients, contenido, estadoParte) {
+  const centralChatId = recipients[0]
+  const fallidos = []
+  for (const chatId of recipients) {
+    if (estadoParte.entregados.has(chatId)) continue
+    try {
+      if (chatId === centralChatId) {
+        if (!estadoParte.centralMsg) {
+          estadoParte.centralMsg = await enviarConReintento(chatId, contenido)
+        }
+      } else if (estadoParte.centralMsg) {
+        try {
+          await reenviarConReintento(chatId, estadoParte.centralMsg)
+        } catch (err) {
+          if (ES_ERROR_CONEXION.test(err.message)) throw err
+          console.warn(`[re-notify] Reenvío central no disponible para ${chatId}; envío directo: ${err.message}`)
+          await enviarConReintento(chatId, contenido)
+        }
+      } else {
+        // Reintento parcial sin mensaje central guardado: directo para completar.
+        await enviarConReintento(chatId, contenido)
+      }
+      estadoParte.entregados.add(chatId)
+    } catch (err) {
+      fallidos.push({ chatId, err })
+      // Sin publicación en el central no se sube directo a los demás:
+      // se reintenta la parte entera desde la cola.
+      if (chatId === centralChatId) break
+    }
+  }
+  return fallidos
 }
 
 // ─── HTTP ─────────────────────────────────────────────────────────────────────
@@ -340,6 +416,32 @@ const loadSeen = () => loadJson(SEEN_FILE)
 const saveSeen = (d) => saveJsonAtomic(SEEN_FILE, d)
 const loadState = () => loadJson(STATE_FILE)
 const saveState = (d) => saveJsonAtomic(STATE_FILE, d)
+
+// Central dinámico, como tioanime-notify: el orden de claves del estado es
+// el orden de activación; el primer grupo es el central. Detenerlo lo borra
+// del estado y el siguiente grupo pasa a central; reactivarlo queda al final.
+function getRecipientChatIds(state = loadState()) {
+  return Object.keys(state).filter((chatId) => chatId !== '__config' && chatId.endsWith('@g.us'))
+}
+function getCentralChatId(state = loadState()) {
+  return getRecipientChatIds(state)[0] || null
+}
+function getIntervalMin(state = loadState()) {
+  const central = getCentralChatId(state)
+  const configured = Number(state.__config?.intervalMin ?? state[central]?.intervalMin)
+  return Number.isFinite(configured) && configured >= 5 && configured <= 60
+    ? configured : CHECK_INTERVAL_DEFAULT
+}
+// La base de vistos vive bajo el central. Al cambiar el central se unen los
+// vistos de los demás grupos para no reenviar episodios ya publicados.
+function seenDelCentral(centralChatId) {
+  const seen = loadSeen()
+  const merged = new Set(Array.isArray(seen[centralChatId]) ? seen[centralChatId] : [])
+  for (const [chatId, ids] of Object.entries(seen)) {
+    if (chatId.endsWith('@g.us') && Array.isArray(ids)) for (const id of ids) merged.add(id)
+  }
+  return { seen, ids: [...merged].slice(-MAX_SEEN_PER_CHAT) }
+}
 
 // ─── Portada: MAL oficial primero, AniList de respaldo (orden de CID) ────────
 
@@ -545,7 +647,25 @@ export async function remuxSeleccionado(inputPath, outputPath) {
 // Tarjeta con portada MAL + documento MKV descargado de flixcloud;
 // si la descarga falla, queda solo la tarjeta con enlace.
 
-async function enviarEpisodio(chatId, ep) {
+async function enviarEpisodio(recipients, ep, item = {}) {
+  const centralChatId = recipients[0]
+  item.centralMessages ||= { tarjeta: null, documento: null }
+  item.entregados ||= { tarjeta: [], documento: [] }
+  const estadoTarjeta = {
+    centralMsg: item.centralMessages.tarjeta,
+    entregados: new Set(item.entregados.tarjeta),
+  }
+  const estadoDocumento = {
+    centralMsg: item.centralMessages.documento,
+    entregados: new Set(item.entregados.documento),
+  }
+  const guardarEstado = () => {
+    item.centralMessages.tarjeta = estadoTarjeta.centralMsg
+    item.centralMessages.documento = estadoDocumento.centralMsg
+    item.entregados.tarjeta = [...estadoTarjeta.entregados]
+    item.entregados.documento = [...estadoDocumento.entregados]
+  }
+  const fallidos = []
   const { titulo, epNum, epUrl, imgUrl, slug = '' } = ep
 
   const srvs = await scrapeServidoresRE(ep).catch((err) => {
@@ -576,8 +696,12 @@ async function enviarEpisodio(chatId, ep) {
     subsEs.length ? `> Subs: ${subsEs.join(' · ')}` : (subs.length ? '> Subs: inglés' : null),
     `> ${epUrl}`,
   ].filter(Boolean).join('\n')
-  if (coverBuffer) await enviarConReintento(chatId, { image: coverBuffer, caption })
-  else await enviarConReintento(chatId, { text: caption })
+  const tarjeta = coverBuffer ? { image: coverBuffer, caption } : { text: caption }
+  fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
+  guardarEstado()
+  if (fallidos.some((f) => f.chatId === centralChatId)) {
+    throw fallidos.find((f) => f.chatId === centralChatId).err
+  }
 
   let sizeMB = 0
   const embed = srvs[0]?.url
@@ -603,27 +727,39 @@ async function enviarEpisodio(chatId, ep) {
       sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
       let jpegThumbnail
       try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
-      await enviarConReintento(chatId, {
+      fallidos.push(...await entregarParte(recipients, {
         document: { url: videoPath },
         fileName,
         mimetype: 'video/x-matroska',
         jpegThumbnail,
         caption: `> *${titulo}*\n> Episodio ${zeroPad(epNum)} · ${sizeMB} MB`,
-      })
+      }, estadoDocumento))
+      guardarEstado()
     } catch (err) {
       console.warn(`[re-notify] Descarga falló para ${titulo} ep ${epNum}: ${err.message}`)
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     }
   }
-  global.reLastSent = { titulo, epNum, at: Date.now(), sizeMB }
-  console.log(`[re-notify] 🚀 Enviado: ${titulo} ep ${epNum} (${sizeMB} MB, audio: ${audio || '?'}, subs ES: ${subsEs.length})`)
+  guardarEstado()
+  if (fallidos.length) {
+    const detalle = fallidos.map((f) => `${f.chatId}: ${f.err.message}`).join('; ')
+    throw new Error(`Entrega parcial (${recipients.length - new Set(fallidos.map((f) => f.chatId)).size}/${recipients.length} grupos): ${detalle}`)
+  }
+  global.reLastSent = { titulo, epNum, at: Date.now(), sizeMB, recipientsCount: recipients.length }
+  console.log(`[re-notify] 🚀 Enviado: ${titulo} ep ${epNum} (${sizeMB} MB, audio: ${audio || '?'}, subs ES: ${subsEs.length}, central: ${centralChatId}, grupos: ${recipients.length})`)
+}
+
+function queueKey(item) {
+  // Automáticos: una sola cola central, la clave es el episodio.
+  // Manuales (/re-example fuera del central): clave por chat.
+  return item.manual ? `${item.chatId}:${item.ep.id}` : item.ep.id
 }
 
 function removeQueueItem(item) {
   const idx = global.reEpisodeQueue.indexOf(item)
   if (idx !== -1) global.reEpisodeQueue.splice(idx, 1)
-  global.reQueuedIds.delete(`${item.chatId}:${item.ep.id}`)
+  global.reQueuedIds.delete(queueKey(item))
 }
 
 async function procesarCola() {
@@ -632,8 +768,17 @@ async function procesarCola() {
   try {
     while (global.reEpisodeQueue.length) {
       const item = global.reEpisodeQueue[0]
-      const { chatId, ep } = item
-      global.reCurrentJob = { chatId, titulo: ep.titulo, epNum: ep.epNum, startedAt: Date.now() }
+      const { ep } = item
+      // Automáticos: destinatarios en vivo (un grupo detenido no recibe
+      // aunque ya estuviera encolado; el central es recipients[0]).
+      // Manuales: respetan su lista original.
+      const recipients = item.manual ? (item.recipients ?? [item.chatId]) : getRecipientChatIds()
+      if (!recipients.length) { removeQueueItem(item); continue }
+      item.chatId = recipients[0]
+      global.reCurrentJob = {
+        chatId: recipients[0], titulo: ep.titulo, epNum: ep.epNum,
+        recipientsCount: recipients.length, startedAt: Date.now(),
+      }
 
       let finished = false
       for (let intento = 1; intento <= 3 && !finished; intento += 1) {
@@ -642,16 +787,20 @@ async function procesarCola() {
           continue
         }
         try {
-          await enviarEpisodio(chatId, ep)
+          await enviarEpisodio(recipients, ep, item)
           finished = true
           removeQueueItem(item)
           global.reLastError = null
 
-          const seen = loadSeen()
-          if (!Array.isArray(seen[chatId])) seen[chatId] = []
-          if (!seen[chatId].includes(ep.id)) seen[chatId].push(ep.id)
-          if (seen[chatId].length > MAX_SEEN_PER_CHAT) seen[chatId] = seen[chatId].slice(-MAX_SEEN_PER_CHAT)
-          saveSeen(seen)
+          // Vistos bajo el central; los manuales (/re-example) no marcan,
+          // como en tio-notify.
+          if (!item.manual) {
+            const seenKey = getCentralChatId() || item.chatId
+            const { seen, ids } = seenDelCentral(seenKey)
+            if (!ids.includes(ep.id)) ids.push(ep.id)
+            seen[seenKey] = ids.slice(-MAX_SEEN_PER_CHAT)
+            saveSeen(seen)
+          }
         } catch (err) {
           global.reLastError = { message: err.message, at: Date.now() }
           const transient = TRANSIENT_SEND_ERROR_RE.test(String(err?.message || ''))
@@ -668,7 +817,8 @@ async function procesarCola() {
             removeQueueItem(item)
             finished = true
             try {
-              await enviarConReintento(chatId, {
+              // El aviso de error va solo al central, como en tio-notify.
+              await enviarConReintento(recipients[0], {
                 text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}`,
               })
             } catch (_) {}
@@ -685,9 +835,12 @@ async function procesarCola() {
   }
 }
 
-async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
-  if (global.reCheckingChats.has(chatId)) return { skipped: true, queued: 0 }
-  global.reCheckingChats.add(chatId)
+// Un solo chequeo central, como tio-notify: no se revisa por grupo.
+async function checkNuevosEpisodios(_chatId, { throwOnError = false } = {}) {
+  const centralChatId = getCentralChatId()
+  if (!centralChatId) return { skipped: true, queued: 0, noCentral: true }
+  if (global.reCheckingChats.has(centralChatId)) return { skipped: true, queued: 0 }
+  global.reCheckingChats.add(centralChatId)
   try {
     let lista = []
     try {
@@ -695,7 +848,7 @@ async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
       global.reLastCheckAt = Date.now()
       global.reLastError = null
       global.reFailStreak = 0
-      console.log(`[re-notify] Revisión OK: ${lista.length} episodios en portada`)
+      console.log(`[re-notify] Revisión OK: ${lista.length} episodios en portada (central: ${centralChatId})`)
     } catch (err) {
       global.reLastCheckAt = Date.now()
       global.reLastError = { message: err.message, at: Date.now() }
@@ -710,74 +863,105 @@ async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
 
     if (!lista.length) return { skipped: false, queued: 0 }
 
-    const seen = loadSeen()
-    if (!Array.isArray(seen[chatId])) seen[chatId] = []
-    const seenSet = new Set(seen[chatId])
+    const { seen, ids } = seenDelCentral(centralChatId)
+    if (!Array.isArray(seen[centralChatId]) && !ids.length) {
+      // Primer central sin base: registrar la portada y no enviar nada viejo.
+      seen[centralChatId] = lista.map((e) => e.id).slice(-MAX_SEEN_PER_CHAT)
+      saveSeen(seen)
+      return { skipped: false, queued: 0 }
+    }
+    const seenSet = new Set(ids)
     // Portada viene nuevo→viejo; se encola viejo→nuevo como en jk.
-    const nuevos = lista.filter((e) => !seenSet.has(e.id) && !global.reQueuedIds.has(`${chatId}:${e.id}`)).reverse()
+    const nuevos = lista.filter((e) => !seenSet.has(e.id) && !global.reQueuedIds.has(e.id)).reverse()
     if (!nuevos.length) return { skipped: false, queued: 0 }
 
     if (nuevos.length > 1) {
       try {
-        await enviarConReintento(chatId, {
+        // El resumen va solo al central, como en tio-notify.
+        await enviarConReintento(centralChatId, {
           text: `📋 *${nuevos.length} episodios nuevos detectados*\n\n`
             + nuevos.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} [${SOURCE_LABEL}]`).join('\n')
-            + '\n\n⏳ _Se enviarán de uno en uno..._',
+            + '\n\n⏳ _Se descargarán una sola vez desde el grupo central..._',
         })
       } catch (_) {}
     }
 
     for (const ep of nuevos) {
-      global.reEpisodeQueue.push({ chatId, ep, requeues: 0 })
-      global.reQueuedIds.add(`${chatId}:${ep.id}`)
+      global.reEpisodeQueue.push({ chatId: centralChatId, ep, requeues: 0 })
+      global.reQueuedIds.add(ep.id)
     }
     procesarCola().catch(() => {})
     return { skipped: false, queued: nuevos.length }
   } finally {
-    global.reCheckingChats.delete(chatId)
+    global.reCheckingChats.delete(centralChatId)
   }
 }
 
 // ─── Programador y watchdog ───────────────────────────────────────────────────
+// Un solo sondeo central, como tio-notify: no hay timer por grupo.
 
-function iniciarNotificador(chatId, conn, intervalMin = CHECK_INTERVAL_DEFAULT) {
+function iniciarSondeoCentral(conn, intervalMin = getIntervalMin()) {
   if (conn) global.reConn = conn
-  if (global.reActiveChats.has(chatId)) clearTimeout(global.reActiveChats.get(chatId).timer)
+  if (!getCentralChatId()) return
+  if (global.reCentralTimer && global.reCentralTimerInterval === intervalMin) return
+  if (global.reCentralTimer) clearTimeout(global.reCentralTimer)
+  global.reCentralTimerInterval = intervalMin
   const tick = () => {
-    if (global.reConn) checkNuevosEpisodios(chatId).catch(() => {})
+    if (socketVivo()) checkNuevosEpisodios().catch(() => {})
     const hora = new Date().getHours()
     const factor = (hora >= 1 && hora < 7) ? 3 : 1
-    const t = setTimeout(tick, intervalMin * factor * 60 * 1000)
-    t.unref?.()
-    const entry = global.reActiveChats.get(chatId)
-    if (entry) entry.timer = t
+    global.reCentralTimer = setTimeout(tick, intervalMin * factor * 60 * 1000)
+    global.reCentralTimer.unref?.()
   }
-  const timer = setTimeout(tick, intervalMin * 60 * 1000)
-  timer.unref?.()
-  global.reActiveChats.set(chatId, { timer, intervalMin, startedAt: Date.now() })
+  global.reCentralTimer = setTimeout(tick, intervalMin * 60 * 1000)
+  global.reCentralTimer.unref?.()
+}
+
+function detenerSondeoCentral() {
+  if (global.reCentralTimer) clearTimeout(global.reCentralTimer)
+  global.reCentralTimer = null
+  global.reCentralTimerInterval = 0
+}
+
+// Registra el grupo en el estado (el orden de claves es el orden de
+// activación: el primero es el central) y asegura el sondeo central.
+function iniciarNotificador(chatId, conn, intervalMin = null) {
+  if (conn) global.reConn = conn
   const state = loadState()
-  state[chatId] = { intervalMin, startedAt: Date.now() }
+  if (intervalMin) state.__config = { ...(state.__config || {}), intervalMin }
+  const startedAt = state[chatId]?.startedAt || Date.now()
+  state[chatId] = { intervalMin: getIntervalMin(state), startedAt }
   saveState(state)
+  global.reActiveChats.set(chatId, { intervalMin: getIntervalMin(state), startedAt })
+  iniciarSondeoCentral(conn, getIntervalMin(state))
 }
 
 function detenerNotificador(chatId) {
-  const entry = global.reActiveChats.get(chatId)
-  if (entry) {
-    clearTimeout(entry.timer)
-    global.reActiveChats.delete(chatId)
-  }
+  global.reActiveChats.delete(chatId)
   const state = loadState()
   delete state[chatId]
   saveState(state)
+  // Ítems manuales de ese chat fuera; los automáticos siguen hacia el
+  // nuevo central (destinatarios en vivo al procesar).
+  for (const item of [...global.reEpisodeQueue]) {
+    if (item.manual && item.chatId === chatId) removeQueueItem(item)
+    else if (Array.isArray(item.recipients)) item.recipients = item.recipients.filter((id) => id !== chatId)
+  }
+  if (!getCentralChatId(state)) detenerSondeoCentral()
 }
 
 function restaurarNotificadores(conn) {
   if (!conn) return
-  for (const [chatId, cfg] of Object.entries(loadState())) {
+  const state = loadState()
+  for (const chatId of getRecipientChatIds(state)) {
     if (!global.reActiveChats.has(chatId)) {
-      iniciarNotificador(chatId, conn, cfg?.intervalMin || CHECK_INTERVAL_DEFAULT)
+      global.reActiveChats.set(chatId, {
+        intervalMin: getIntervalMin(state),
+        startedAt: state[chatId]?.startedAt || Date.now(),
+      })
     }
   }
+  iniciarSondeoCentral(conn, getIntervalMin(state))
 }
 
 if (!IS_TEST_RUN) {
@@ -792,55 +976,67 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (conn) global.reConn = conn
 
   if (command === 're-start') {
+    if (!m.chat.endsWith('@g.us')) {
+      return m.reply(`⚠️ Usa *${usedPrefix}re-start* en un grupo: el primer grupo activado es el central.`)
+    }
     const min = parseInt(text?.trim(), 10)
-    const intervalMin = (!Number.isNaN(min) && min >= 5 && min <= 60) ? min : CHECK_INTERVAL_DEFAULT
-    iniciarNotificador(m.chat, conn, intervalMin)
+    const intervalArg = (!Number.isNaN(min) && min >= 5 && min <= 60) ? min : null
+    const yaHabiaCentral = Boolean(getCentralChatId())
+    iniciarNotificador(m.chat, conn, intervalArg)
+    const centralChatId = getCentralChatId()
+    const esCentral = m.chat === centralChatId
     await conn.sendMessage(m.chat, {
-      text: `✅ *Notificador Re:ANIME activado*\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${intervalMin} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ 💬 Chat registrado\n╰━━━━━━━━━━━━━━━━━━\n\n_Usa ${usedPrefix}re-stop para detener._`,
+      text: `✅ *Notificador Re:ANIME activado*\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL}\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Este grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━\n\n_Usa ${usedPrefix}re-stop para detener._`,
     }, { quoted: m })
 
-    try {
-      const lista = await fetchLatestEpisodesRE()
-      const seen = loadSeen()
-      if (!Array.isArray(seen[m.chat])) seen[m.chat] = []
-      const seenSet = new Set(seen[m.chat])
-      for (const ep of lista) {
-        if (!seenSet.has(ep.id)) {
-          seen[m.chat].push(ep.id)
-          seenSet.add(ep.id)
+    // Base de vistos solo al crear el primer central; si ya había central,
+    // un grupo nuevo no debe marcar la portada actual como vista.
+    if (!yaHabiaCentral) {
+      try {
+        const lista = await fetchLatestEpisodesRE()
+        const { seen, ids } = seenDelCentral(centralChatId)
+        const seenSet = new Set(ids)
+        for (const ep of lista) {
+          if (!seenSet.has(ep.id)) { ids.push(ep.id); seenSet.add(ep.id) }
         }
+        seen[centralChatId] = ids.slice(-MAX_SEEN_PER_CHAT)
+        saveSeen(seen)
+        await conn.sendMessage(m.chat, {
+          text: `📋 *${lista.length}* episodios de Re:ANIME registrados como base.\n_Solo los nuevos se enviarán._`,
+        }, { quoted: m })
+      } catch (err) {
+        await conn.sendMessage(m.chat, { text: `⚠️ Chequeo inicial falló: ${err.message}` }, { quoted: m })
       }
-      seen[m.chat] = seen[m.chat].slice(-MAX_SEEN_PER_CHAT)
-      saveSeen(seen)
-      await conn.sendMessage(m.chat, {
-        text: `📋 *${lista.length}* episodios de Re:ANIME registrados como base.\n_Solo los nuevos se enviarán._`,
-      }, { quoted: m })
-    } catch (err) {
-      await conn.sendMessage(m.chat, { text: `⚠️ Chequeo inicial falló: ${err.message}` }, { quoted: m })
     }
     return
   }
 
   if (command === 're-stop') {
-    if (!global.reActiveChats.has(m.chat)) return m.reply('ℹ️ El notificador no estaba activo.')
+    if (!getRecipientChatIds().includes(m.chat)) return m.reply('ℹ️ El notificador no estaba activo en este grupo.')
+    const eraCentral = m.chat === getCentralChatId()
     detenerNotificador(m.chat)
-    return m.reply(`🛑 *Notificador detenido.*\n_Usa ${usedPrefix}re-start para reactivar._`)
+    const nuevoCentral = getCentralChatId()
+    return m.reply(`🛑 *Notificador detenido en este grupo.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}re-start para reactivar._`)
   }
 
   if (command === 're-status') {
-    const active = global.reActiveChats.has(m.chat)
-    const entry = global.reActiveChats.get(m.chat)
-    const cola = global.reEpisodeQueue.filter((i) => i.chatId === m.chat)
-    const vistos = (loadSeen()[m.chat] || []).length
+    const recipients = getRecipientChatIds()
+    const centralChatId = recipients[0] || null
+    const active = recipients.includes(m.chat)
+    const vistos = centralChatId ? seenDelCentral(centralChatId).ids.length : 0
     const job = global.reCurrentJob
     const lines = [
       '📡 *Estado Re:ANIME*',
       '',
-      active ? `✅ *Activo* — cada ${entry.intervalMin} min` : '🔴 *Inactivo*',
+      active
+        ? `✅ *Activo* — cada ${getIntervalMin()} min${m.chat === centralChatId ? ' · 🎯 *este grupo es el central*' : ' · 📨 recibe reenviado del central'}`
+        : '🔴 *Inactivo en este grupo*',
+      centralChatId ? `🎯 Central: \`${centralChatId}\`` : '🎯 Central: *ninguno*',
+      `👥 Grupos activados: *${recipients.length}*`,
       '🌐 Cliente HTTP: *fetch nativo (directo, sin proxy)*',
-      `📋 Cola: *${cola.length}* pendiente(s)`,
+      `📋 Cola: *${global.reEpisodeQueue.length}* pendiente(s)`,
       `🔵 Procesando: *${global.reQueueRunning ? 'Sí' : 'No'}*${job ? ` (${job.titulo} ep ${zeroPad(job.epNum)})` : ''}`,
-      `👁️ Vistos: *${vistos}*`,
+      `👁️ Vistos (central): *${vistos}*`,
       global.reLastCheckAt ? `🕒 Último chequeo: *${formatClock(global.reLastCheckAt)}*` : null,
       global.reLastSent ? `🚀 Último envío: *${global.reLastSent.titulo}* ep ${zeroPad(global.reLastSent.epNum)}` : null,
       global.reLastError ? `⚠️ Último error: _${global.reLastError.message.slice(0, 180)}_` : null,
@@ -851,17 +1047,15 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (command === 're-queue') {
     if (!global.reEpisodeQueue.length) return m.reply('✅ Cola vacía.')
     const lines = global.reEpisodeQueue.map((item, idx) =>
-      `${idx + 1}. *${item.ep.titulo}* ep ${zeroPad(item.ep.epNum)}${item.chatId === m.chat ? ' ← este chat' : ''}`,
+      `${idx + 1}. *${item.ep.titulo}* ep ${zeroPad(item.ep.epNum)}${item.manual ? ' (manual)' : ''}${item.chatId === m.chat ? ' ← central' : ''}`,
     )
     return m.reply(`📋 *Cola (${global.reEpisodeQueue.length}):*\n\n${lines.join('\n')}`)
   }
 
   if (command === 're-flush') {
-    const removed = global.reEpisodeQueue.filter((i) => i.chatId === m.chat)
-    global.reEpisodeQueue = global.reEpisodeQueue.filter((i) => i.chatId !== m.chat)
-    for (const item of removed) {
-      global.reQueuedIds.delete(`${item.chatId}:${item.ep.id}`)
-    }
+    // Cola automática central + manuales de este chat.
+    const removed = global.reEpisodeQueue.filter((i) => !i.manual || i.chatId === m.chat)
+    for (const item of removed) removeQueueItem(item)
     return m.reply(`🗑️ *${removed.length}* episodio(s) eliminado(s) de la cola.`)
   }
 
@@ -895,7 +1089,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     await m.reply('🔍 Chequeando Re:ANIME...')
     try {
       const result = await checkNuevosEpisodios(m.chat, { throwOnError: true })
-      if (result.skipped) return m.reply('⏳ Ya hay un chequeo en curso para este chat.')
+      if (result.noCentral) return m.reply(`⚠️ No hay grupo central: usa *${usedPrefix}re-start* en un grupo primero.`)
+      if (result.skipped) return m.reply('⏳ Ya hay un chequeo en curso.')
       if (!result.queued) return m.reply('✅ Sin episodios nuevos.')
     } catch (err) {
       return m.reply(`❌ Error al chequear Re:ANIME:\n${err.message}`)
@@ -908,9 +1103,9 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if (Number.isNaN(min) || min < 5 || min > 60) {
       return m.reply(`❌ Número entre *5* y *60*.\nEj: ${usedPrefix}re-interval 15`)
     }
-    if (!global.reActiveChats.has(m.chat)) return m.reply(`⚠️ Usa *${usedPrefix}re-start* primero.`)
+    if (!getRecipientChatIds().includes(m.chat)) return m.reply(`⚠️ Usa *${usedPrefix}re-start* primero.`)
     iniciarNotificador(m.chat, conn, min)
-    return m.reply(`⏱️ Intervalo actualizado a *${min} minutos*.`)
+    return m.reply(`⏱️ Intervalo del sondeo central actualizado a *${min} minutos*.`)
   }
 
   if (command === 're-example') {
@@ -931,10 +1126,13 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
         + '\n\n⏳ _Se enviarán de uno en uno..._',
       )
     }
+    // Como tioexample: desde el central se reparte a todos los grupos;
+    // desde otro chat, solo a ese chat.
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
     for (const ep of seleccion) {
       const key = `${m.chat}:${ep.id}`
       if (!global.reQueuedIds.has(key)) {
-        global.reEpisodeQueue.push({ chatId: m.chat, ep, requeues: 0 })
+        global.reEpisodeQueue.push({ chatId: m.chat, ep, requeues: 0, manual: true, recipients })
         global.reQueuedIds.add(key)
       }
     }
