@@ -1,0 +1,1043 @@
+// cmds/anime/shuu-notify.js — Notificador de nuevos episodios (Shuu)
+// Molde: re-notify.js / jl-notify.js (comandos shuu-*, cola, vistos,
+// central dinámico con reenvío como tio-notify, portada MAL primero con
+// AniList de respaldo, caption limpia con `>` en cada línea y sin emojis,
+// documento MKV renombrado [[𝗖𝗜𝗗]] con (1080p), orden viejo→nuevo,
+// intervalo x3 de madrugada, aviso al owner tras 5 revisiones fallidas).
+//
+// Shuu (verificado 2026-12-20): https://api.shuu.tv
+// - GET /api/anime/recently-added?status=releasing&days=14 → animes en
+//   emisión con actividad reciente: id, slug, title, anilist_id,
+//   latest_episode, last_added_at, latest_thumbnail.
+// - GET /api/anime/<id>/episodes → episodios con versions[] por idioma de
+//   audio (ja, es-419, es-ES, en, …), subtitles (es_419, es_es, …),
+//   thumbnail y title del capítulo. El subtitulado llega al día y el
+//   audio latino/castellano semanas después: son eventos distintos.
+// - POST /api/stream/token {versionId, animeId} → token anónimo y
+//   signedUrl HLS multi-pista sin cifrar (stream.shuu.tv): video
+//   1080/720/480, audios por idioma y subs VTT por idioma.
+// - Descarga: ffmpeg copia el 1080p + audios japonés/latino/castellano
+//   (inglés solo si no hay ninguno de esos) + subs es-419/es-ES a MKV.
+// - Central dinámico como tioanime-notify: el primer grupo activado con
+//   /shuu-start es el central; se descarga y publica solo ahí y la
+//   tarjeta y el documento se reenvían a los demás grupos activados.
+//   Con JID, /shuu-start solo activa el central (regla de CID): si aún
+//   no hay central, ese JID pasa a serlo; los demás grupos se activan
+//   escribiendo el comando dentro de cada grupo.
+
+import { generateForwardMessageContent, generateWAMessageFromContent } from 'baileys'
+import fs from 'node:fs'
+import path from 'node:path'
+import fsp from 'node:fs/promises'
+import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
+import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
+import { execFile } from 'node:child_process'
+
+const SHUU_URL = 'https://api.shuu.tv'
+const ANILIST_URL = 'https://graphql.anilist.co'
+const SOURCE_LABEL = 'Shuu'
+const OWNER_JID = '51925092348@s.whatsapp.net'
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
+
+const HTTP_TIMEOUT_MS = 18_000
+const DL_TIMEOUT_MS = 3 * 60 * 60 * 1000
+const CHECK_INTERVAL_DEFAULT = 5 // minutos
+const QUEUE_DELAY_MS = 90_000
+const MAX_SEEN_PER_CHAT = 2000
+const MAX_REQUEUES = 2
+const MIN_VALID_BYTES = 256 * 1024
+const COVER_CACHE_MAX = 300
+const COVER_NEGATIVE_TTL_MS = 6 * 60 * 60 * 1000
+const TRANSIENT_SEND_ERROR_RE = /connection closed|stream errored|timed out|econnreset|socket hang up|precondition required|etimedout|epipe/i
+const IS_TEST_RUN = process.env.SHUU_NOTIFY_TEST === '1'
+
+const DB_DIR = DATA_DIR
+if (!IS_TEST_RUN && !fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true })
+const SEEN_FILE = path.join(DB_DIR, 'shuu_seen.json')
+const STATE_FILE = path.join(DB_DIR, 'shuu_state.json')
+
+// ─── Estado global persistente entre recargas ─────────────────────────────────
+
+global.shuuActiveChats = global.shuuActiveChats || new Map()
+global.shuuEpisodeQueue = global.shuuEpisodeQueue || []
+global.shuuQueueRunning = global.shuuQueueRunning || false
+global.shuuConn = global.shuuConn || null
+global.shuuQueuedIds = global.shuuQueuedIds || new Set()
+global.shuuCheckingChats = global.shuuCheckingChats || new Set()
+global.shuuCentralTimer = global.shuuCentralTimer || null
+global.shuuCentralTimerInterval = global.shuuCentralTimerInterval || 0
+global.shuuCoverCache = global.shuuCoverCache || new Map()
+global.shuuCoverNegTime = global.shuuCoverNegTime || new Map()
+global.shuuCurrentJob = global.shuuCurrentJob || null
+global.shuuLastCheckAt = global.shuuLastCheckAt || 0
+global.shuuLastSent = global.shuuLastSent || null
+global.shuuLastError = global.shuuLastError || null
+global.shuuFailStreak = global.shuuFailStreak || 0
+
+// ─── Utilidades base ──────────────────────────────────────────────────────────
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const zeroPad = (n) => String(Number(n) || 0).padStart(2, '0')
+
+function formatClock(timestamp = Date.now()) {
+  try {
+    return new Intl.DateTimeFormat('es-PE', {
+      timeZone: 'America/Lima', day: '2-digit', month: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(new Date(timestamp))
+  } catch (_) {
+    return new Date(timestamp).toISOString()
+  }
+}
+
+function safeFile(value) {
+  return String(value || 'video')
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120) || 'video'
+}
+
+const ROMAN_SEASONS = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 }
+
+function getSeasonNumber(...values) {
+  for (const value of values) {
+    const text = String(value || '')
+    const m = text.match(/(?:temporada|season)\s*[-_: ]*\s*(\d+|VIII|VII|VI|IX|IV|V|III|II|X|I)\b/i)
+      || text.match(/\b(?:S|T)\s*(\d+)\b/i)
+    if (m) {
+      const n = /^\d+$/.test(m[1]) ? Number(m[1]) : ROMAN_SEASONS[m[1].toUpperCase()]
+      if (n > 0) return n
+    }
+  }
+  return 1
+}
+
+function cleanTitle(titulo, epNum) {
+  return String(titulo || '')
+    .replace(new RegExp(`^\\s*(?:episodio|cap[ií]tulo|capitulo)\\s*0?${Number(epNum)}\\s*[-–—:]?\\s*`, 'i'), '')
+    .replace(/\s*(?:(?:\d+|VIII|VII|VI|IX|IV|V|III|II|X|I)(?:st|nd|rd|th|ª|º)?\s*)?(?:temporada|season)\s*[-_: ]*\s*(?:\d+|VIII|VII|VI|IX|IV|V|III|II|X|I)?/ig, '')
+    .replace(/\s*\b(?:S|T)\s*(?:\d+|VIII|VII|VI|IX|IV|V|III|II|X|I)\b/ig, '')
+    .replace(/\s*\(\s*(?:720p|1080p|sin censura)\s*\)/ig, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function buildFileName(titulo, epNum, slug = '', season = 1) {
+  const seasonNum = Number(season) > 1 ? Number(season) : getSeasonNumber(titulo, slug)
+  const seasonLabel = seasonNum > 1 ? `T${seasonNum} ` : ''
+  const title = cleanTitle(titulo || slug.replace(/[-_]+/g, ' '), epNum)
+  return `${zeroPad(epNum)} ${seasonLabel}${safeFile(title)} (1080p) [[𝗖𝗜𝗗]].mkv`
+}
+
+// Socket vivo + envío con reintentos (mismo criterio que re-notify).
+function socketSirve(sock) {
+  if (!sock || typeof sock.sendMessage !== 'function') return false
+  const ws = sock.ws
+  if (ws) {
+    if (typeof ws.isOpen === 'boolean') return ws.isOpen
+    if (typeof ws.readyState === 'number') return ws.readyState === 1
+  }
+  return true
+}
+
+function socketVivo() {
+  if (socketSirve(global.conn)) return global.conn
+  if (socketSirve(global.shuuConn)) return global.shuuConn
+  return null
+}
+
+const ES_ERROR_CONEXION = /connection closed|stream errored|timed out|econnreset|econnrefused|socket hang up|precondition required|connection lost|websocket.*closed|not connected/i
+const REINTENTO_ESPERAS_MS = [0, 10_000, 30_000, 60_000]
+
+async function enviarConReintento(chatId, contenido, opts) {
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    try {
+      return await live.sendMessage(chatId, contenido, opts)
+    } catch (e) {
+      ultimoError = e instanceof Error ? e : new Error(String(e))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
+// Reenvío manual del mensaje ya publicado en el central, como
+// tioanime-notify/re-notify: generateForwardMessageContent (false = sin
+// marca «Reenviado») + relayMessage, sin volver a subir el archivo.
+async function reenviarConReintento(chatId, mensajeCentral) {
+  if (!mensajeCentral) throw new Error('No hay mensaje central para reenviar')
+  let ultimoError = null
+  for (let i = 0; i < REINTENTO_ESPERAS_MS.length; i++) {
+    if (i > 0) await sleep(REINTENTO_ESPERAS_MS[i])
+    const live = socketVivo()
+    if (!live) {
+      ultimoError = new Error('Connection Closed')
+      continue
+    }
+    if (typeof live.relayMessage !== 'function') throw new Error('FORWARD_UNAVAILABLE')
+    try {
+      const forwarded = generateForwardMessageContent(mensajeCentral, false)
+      const userJid = live.user?.jid || live.user?.id
+      if (!userJid) throw new Error('FORWARD_UNAVAILABLE')
+      const waMsg = generateWAMessageFromContent(chatId, forwarded, { userJid })
+      await live.relayMessage(chatId, waMsg.message, { messageId: waMsg.key.id })
+      return waMsg
+    } catch (err) {
+      ultimoError = err instanceof Error ? err : new Error(String(err))
+      if (!ES_ERROR_CONEXION.test(ultimoError.message)) throw ultimoError
+    }
+  }
+  throw ultimoError || new Error('Connection Closed')
+}
+
+// Entrega una parte (tarjeta/documento): envío directo solo al central
+// (recipients[0]) y reenvío manual a los demás, como re-notify.
+async function entregarParte(recipients, contenido, estadoParte) {
+  const centralChatId = recipients[0]
+  const fallidos = []
+  for (const chatId of recipients) {
+    if (estadoParte.entregados.has(chatId)) continue
+    try {
+      if (chatId === centralChatId) {
+        if (!estadoParte.centralMsg) {
+          estadoParte.centralMsg = await enviarConReintento(chatId, contenido)
+        }
+      } else if (estadoParte.centralMsg) {
+        try {
+          await reenviarConReintento(chatId, estadoParte.centralMsg)
+        } catch (err) {
+          if (ES_ERROR_CONEXION.test(err.message)) throw err
+          console.warn(`[shuu-notify] Reenvío central no disponible para ${chatId}; envío directo: ${err.message}`)
+          await enviarConReintento(chatId, contenido)
+        }
+      } else {
+        await enviarConReintento(chatId, contenido)
+      }
+      estadoParte.entregados.add(chatId)
+    } catch (err) {
+      fallidos.push({ chatId, err })
+      if (chatId === centralChatId) break
+    }
+  }
+  return fallidos
+}
+
+// ─── HTTP ─────────────────────────────────────────────────────────────────────
+
+async function httpGet(url, { timeout = HTTP_TIMEOUT_MS, responseType = 'text', headers = {}, method = 'GET', body = null } = {}) {
+  const res = await fetch(url, {
+    method,
+    headers: {
+      'user-agent': UA,
+      'accept-language': 'es-419,es;q=0.9,en;q=0.8',
+      ...headers,
+    },
+    body,
+    signal: AbortSignal.timeout(timeout),
+    redirect: 'follow',
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status} en ${url}`)
+  if (responseType === 'buffer') return Buffer.from(await res.arrayBuffer())
+  if (responseType === 'json') return res.json()
+  return res.text()
+}
+
+// ─── Estado y vistos ──────────────────────────────────────────────────────────
+// state: { __config: {intervalMin}, __anime: {id: last_added_at}, chatId: {...} }
+// El orden de claves de los chats es el orden de activación: el primer
+// grupo @g.us es el central, como en tio-notify/re-notify.
+
+function loadJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch (_) { return fallback }
+}
+
+function saveJson(file, data) {
+  try {
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(data))
+    fs.renameSync(tmp, file)
+  } catch (_) {}
+}
+
+const loadSeen = () => loadJson(SEEN_FILE, {})
+const saveSeen = (seen) => saveJson(SEEN_FILE, seen)
+const loadState = () => loadJson(STATE_FILE, {})
+const saveState = (state) => saveJson(STATE_FILE, state)
+
+function getRecipientChatIds(state = loadState()) {
+  return Object.keys(state).filter((id) => id.endsWith('@g.us'))
+}
+
+function getCentralChatId(state = loadState()) {
+  return getRecipientChatIds(state)[0] || null
+}
+
+function getIntervalMin(state = loadState()) {
+  const fromConfig = Number(state.__config?.intervalMin)
+  if (Number.isFinite(fromConfig) && fromConfig >= 1 && fromConfig <= 60) return fromConfig
+  const central = getCentralChatId(state)
+  const fromCentral = Number(state[central]?.intervalMin)
+  if (Number.isFinite(fromCentral) && fromCentral >= 1 && fromCentral <= 60) return fromCentral
+  return CHECK_INTERVAL_DEFAULT
+}
+
+// Vistos bajo el central, fusionando los de otros grupos al cambiar.
+function seenDelCentral(centralChatId) {
+  const seen = loadSeen()
+  const ids = [...new Set([
+    ...(Array.isArray(seen[centralChatId]) ? seen[centralChatId] : []),
+    ...Object.entries(seen)
+      .filter(([id]) => id !== centralChatId && id.endsWith('@g.us') && Array.isArray(seen[id]))
+      .flatMap(([, list]) => list),
+  ])]
+  return { seen, ids }
+}
+
+// ─── API de Shuu ──────────────────────────────────────────────────────────────
+
+async function fetchRecientes() {
+  const data = await httpGet(`${SHUU_URL}/api/anime/recently-added?status=releasing&days=14`, {
+    headers: { accept: 'application/json' },
+    responseType: 'json',
+  })
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+async function fetchEpisodios(animeId) {
+  const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(animeId)}/episodes`, {
+    headers: { accept: 'application/json' },
+    responseType: 'json',
+  })
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+// Eventos por episodio: subtitulado (japonés + subs en español), latino
+// (es-419) y castellano (es-ES) llegan en momentos distintos y cada uno
+// se avisa/descarga una sola vez. Si varios aparecen en la misma
+// revisión, se fusionan en un solo evento para no descargar dos veces.
+export function eventosDeEpisodio(anime, ep) {
+  const versions = Array.isArray(ep?.versions) ? ep.versions : []
+  const langs = new Set(versions.map((v) => String(v.language || '').toLowerCase()))
+  const subsCsv = versions.map((v) => String(v.subtitles || '')).join(',')
+  const haySubsEs = /(?:^|,)(?:es_419|es_es)(?:,|$)/i.test(subsCsv)
+  const tipos = []
+  if (langs.has('ja') && haySubsEs) tipos.push('sub')
+  if (langs.has('es-419')) tipos.push('lat')
+  if (langs.has('es-es')) tipos.push('cas')
+  if (!tipos.length) return []
+  const base = `shuu:${anime.id}:${ep.season || 1}:${ep.number}`
+  return [{
+    id: `${base}:${tipos.join('+')}`,
+    ids: tipos.map((t) => `${base}:${t}`),
+    tipos,
+    animeId: anime.id,
+    slug: anime.slug || '',
+    titulo: anime.title || anime.title_english || anime.slug || 'Anime',
+    anilistId: anime.anilist_id || anime.anilistId || null,
+    coverImage: anime.cover_image || anime.coverImage || null,
+    season: ep.season || 1,
+    epNum: ep.number,
+    episodeTitle: ep.title || null,
+    thumbnail: ep.thumbnail || anime.latest_thumbnail || null,
+    versions,
+    langs: [...langs],
+    subsLangs: ['es-419', 'es-es'].filter((l) => new RegExp(`(?:^|,)${l.replace('-', '_')}(?:,|$)`, 'i').test(subsCsv)),
+  }]
+}
+
+export function etiquetaEvento(tipos) {
+  const has = (t) => tipos.includes(t)
+  if (has('lat') && has('cas')) return 'Latino · Castellano'
+  if (has('lat')) return 'Latino'
+  if (has('cas')) return 'Castellano'
+  return 'Subtitulado'
+}
+
+// Caption limpia como jl-notify: solo título + episodio, `>` en cada
+// línea y sin emojis. La variante (Subtitulado/Latino/Castellano) va en
+// la línea del episodio para distinguir el evento.
+export function buildCaption(ep) {
+  return `> *${cleanTitle(ep.titulo, ep.epNum) || ep.titulo}*\n> Episodio ${zeroPad(ep.epNum)} · ${etiquetaEvento(ep.tipos)}`
+}
+
+// ─── Portada: MAL primero, AniList de respaldo ────────────────────────────────
+
+function getCachedCover(key) {
+  if (!key || !global.shuuCoverCache.has(key)) return undefined
+  const value = global.shuuCoverCache.get(key)
+  if (value === null) {
+    const negAt = global.shuuCoverNegTime.get(key) || 0
+    if (Date.now() - negAt >= COVER_NEGATIVE_TTL_MS) {
+      global.shuuCoverCache.delete(key)
+      global.shuuCoverNegTime.delete(key)
+      return undefined
+    }
+  }
+  return value
+}
+
+function setCachedCover(key, cover) {
+  if (!key) return
+  while (global.shuuCoverCache.size >= COVER_CACHE_MAX) {
+    const oldest = global.shuuCoverCache.keys().next().value
+    if (oldest === undefined) break
+    global.shuuCoverCache.delete(oldest)
+    global.shuuCoverNegTime.delete(oldest)
+  }
+  global.shuuCoverCache.set(key, cover)
+  if (cover === null) global.shuuCoverNegTime.set(key, Date.now())
+  else global.shuuCoverNegTime.delete(key)
+}
+
+async function getCover(ep) {
+  const titulo = cleanTitle(ep.titulo, ep.epNum) || ep.titulo
+  const key = String(ep.anilistId || titulo).toLowerCase()
+  const cached = getCachedCover(key)
+  if (cached !== undefined) return cached
+  try {
+    const clientId = fs.readFileSync(path.join(process.cwd(), 'tmp/cr-notify/mal-client-id.txt'), 'utf8').trim()
+    if (clientId) {
+      const data = await httpGet(
+        `https://api.myanimelist.net/v2/anime?q=${encodeURIComponent(titulo)}&limit=5&fields=title,main_picture`,
+        { headers: { accept: 'application/json', 'x-mal-client-id': clientId }, timeout: 10_000, responseType: 'json' },
+      )
+      const pic = data?.data?.[0]?.node?.main_picture
+      const cover = pic?.large || pic?.medium
+      if (cover) { setCachedCover(key, cover); return cover }
+    }
+  } catch (_) {}
+  try {
+    const query = ep.anilistId
+      ? 'query ($id: Int) { Media(id: $id, type: ANIME) { coverImage { extraLarge large medium } } }'
+      : 'query ($search: String) { Page(perPage: 3) { media(search: $search, type: ANIME) { coverImage { extraLarge large medium } } } }'
+    const variables = ep.anilistId ? { id: Number(ep.anilistId) } : { search: titulo }
+    const res = await fetch(ANILIST_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': UA },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      const media = data?.data?.Media || data?.data?.Page?.media?.[0]
+      const cover = media?.coverImage?.extraLarge || media?.coverImage?.large || media?.coverImage?.medium
+      if (cover) { setCachedCover(key, cover); return cover }
+    }
+  } catch (_) {}
+  setCachedCover(key, null)
+  return null
+}
+
+// ─── Descarga HLS → MKV multi-audio con subs ──────────────────────────────────
+// Token anónimo por versión; el master firmado trae video 1080/720/480,
+// audios y subs VTT separados por idioma. ffmpeg copia sin recodificar:
+// 1080p + japonés/latino/castellano (inglés solo de respaldo) + subs
+// es-419/es-ES. Si ffmpeg falla, queda solo la tarjeta.
+
+function run(cmd, args, timeout = DL_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err) } else resolve(stdout)
+    })
+  })
+}
+
+export function mapasFfmpeg(langs, subsLangs = []) {
+  const has = (l) => langs.includes(l)
+  const audios = ['ja', 'es-419', 'es-es'].filter(has)
+  if (!audios.length && has('en')) audios.push('en')
+  const subs = ['es-419', 'es-es'].filter((l) => subsLangs.includes(l))
+  const args = ['-map', '0:v:0']
+  for (const l of audios) args.push('-map', `0:a:m:language:${l === 'es-es' ? 'es-ES' : l}`)
+  for (const l of subs) args.push('-map', `0:s:m:language:${l === 'es-es' ? 'es-ES' : l}`)
+  return { args, audios, subs }
+}
+
+async function descargarEpisodio(ep, destPath) {
+  const version = ep.versions.find((v) => String(v.language).toLowerCase() === 'ja') || ep.versions[0]
+  if (!version) throw new Error('Episodio sin versiones')
+  const versionId = version.id ?? version.versionId
+  const token = await httpGet(`${SHUU_URL}/api/stream/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ versionId, animeId: ep.animeId }),
+    responseType: 'json',
+    timeout: 30_000,
+  })
+  const signedUrl = token?.signedUrl
+  if (!signedUrl) throw new Error('Shuu no devolvió signedUrl')
+  const { args: maps } = mapasFfmpeg(ep.langs, ep.subsLangs)
+  const args = ['-y', '-v', 'error']
+  const proxy = process.env.https_proxy || process.env.HTTPS_PROXY
+  if (proxy) args.push('-http_proxy', proxy)
+  args.push(
+    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+    '-headers', `User-Agent: ${UA}\r\nReferer: ${SHUU_URL}/\r\n`,
+    '-i', signedUrl,
+    ...maps,
+    '-c', 'copy',
+    destPath,
+  )
+  await run('ffmpeg', args)
+  const stat = await fsp.stat(destPath)
+  if (stat.size < MIN_VALID_BYTES) throw new Error(`Archivo demasiado pequeño (${stat.size} bytes)`)
+  return { sizeBytes: stat.size }
+}
+
+// ─── Envío de episodios y cola ────────────────────────────────────────────────
+
+async function enviarEpisodio(recipients, ep, item = {}) {
+  const centralChatId = recipients[0]
+  item.centralMessages ||= { tarjeta: null, documento: null }
+  item.entregados ||= { tarjeta: [], documento: [] }
+  const estadoTarjeta = {
+    centralMsg: item.centralMessages.tarjeta,
+    entregados: new Set(item.entregados.tarjeta),
+  }
+  const estadoDocumento = {
+    centralMsg: item.centralMessages.documento,
+    entregados: new Set(item.entregados.documento),
+  }
+  const guardarEstado = () => {
+    item.centralMessages.tarjeta = estadoTarjeta.centralMsg
+    item.centralMessages.documento = estadoDocumento.centralMsg
+    item.entregados.tarjeta = [...estadoTarjeta.entregados]
+    item.entregados.documento = [...estadoDocumento.entregados]
+  }
+  const fallidos = []
+
+  // Portada MAL primero, AniList de respaldo; luego la de Shuu y la
+  // miniatura del episodio.
+  let coverBuffer = null
+  const descargarImagen = async (url) => {
+    if (!url) return null
+    const buf = await httpGet(url, { responseType: 'buffer', timeout: 10_000 })
+    return Buffer.isBuffer(buf) && buf.length > 512 ? buf : null
+  }
+  try {
+    const coverUrl = await getCover(ep) || ep.coverImage || ep.thumbnail
+    coverBuffer = await descargarImagen(coverUrl).catch(() => null)
+    if (!coverBuffer && ep.thumbnail && ep.thumbnail !== coverUrl) {
+      coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
+    }
+  } catch (err) {
+    console.warn(`[shuu-notify] No se pudo obtener la imagen de ${ep.titulo}: ${err.message}`)
+  }
+
+  const caption = buildCaption(ep)
+  const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
+  fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
+  guardarEstado()
+  if (fallidos.some((f) => f.chatId === centralChatId)) {
+    throw fallidos.find((f) => f.chatId === centralChatId).err
+  }
+
+  let sizeMB = 0
+  await fsp.mkdir(TEMP_VIDEOS_DIR, { recursive: true })
+  const tmpDir = path.join(TEMP_VIDEOS_DIR, `shuu_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
+  await fsp.mkdir(tmpDir, { recursive: true })
+  try {
+    const fileName = buildFileName(ep.titulo, ep.epNum, ep.slug, ep.season)
+    const videoPath = path.join(tmpDir, fileName)
+    await descargarEpisodio(ep, videoPath)
+    sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
+    let jpegThumbnail
+    try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
+    fallidos.push(...await entregarParte(recipients, {
+      document: { url: videoPath },
+      fileName,
+      mimetype: 'video/x-matroska',
+      jpegThumbnail,
+    }, estadoDocumento))
+    guardarEstado()
+  } catch (err) {
+    console.warn(`[shuu-notify] Descarga falló para ${ep.titulo} ep ${ep.epNum}: ${err.message}`)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+  guardarEstado()
+  if (fallidos.length) {
+    const detalle = fallidos.map((f) => `${f.chatId}: ${f.err.message}`).join('; ')
+    throw new Error(`Entrega parcial (${recipients.length - new Set(fallidos.map((f) => f.chatId)).size}/${recipients.length} grupos): ${detalle}`)
+  }
+  global.shuuLastSent = { titulo: ep.titulo, epNum: ep.epNum, at: Date.now(), sizeMB, recipientsCount: recipients.length }
+  console.log(`[shuu-notify] 🚀 Enviado: ${ep.titulo} ep ${ep.epNum} (${etiquetaEvento(ep.tipos)}, ${sizeMB} MB, central: ${centralChatId}, grupos: ${recipients.length})`)
+}
+
+function queueKey(item) {
+  return item.manual ? `${item.chatId}:${item.ep.id}` : item.ep.id
+}
+
+function removeQueueItem(item) {
+  const idx = global.shuuEpisodeQueue.indexOf(item)
+  if (idx !== -1) global.shuuEpisodeQueue.splice(idx, 1)
+  global.shuuQueuedIds.delete(queueKey(item))
+}
+
+async function procesarCola() {
+  if (global.shuuQueueRunning || !global.shuuEpisodeQueue.length) return
+  global.shuuQueueRunning = true
+  try {
+    while (global.shuuEpisodeQueue.length) {
+      const item = global.shuuEpisodeQueue[0]
+      const { ep } = item
+      const recipients = item.manual ? (item.recipients ?? [item.chatId]) : getRecipientChatIds()
+      if (!recipients.length) { removeQueueItem(item); continue }
+      item.chatId = recipients[0]
+      global.shuuCurrentJob = {
+        chatId: recipients[0], titulo: ep.titulo, epNum: ep.epNum,
+        recipientsCount: recipients.length, startedAt: Date.now(),
+      }
+      let finished = false
+      for (let intento = 1; intento <= 3 && !finished; intento += 1) {
+        if (!socketVivo()) {
+          await sleep(180_000)
+          continue
+        }
+        try {
+          await enviarEpisodio(recipients, ep, item)
+          finished = true
+          removeQueueItem(item)
+          global.shuuLastError = null
+          if (!item.manual) {
+            const seenKey = getCentralChatId() || item.chatId
+            const { seen, ids } = seenDelCentral(seenKey)
+            for (const id of ep.ids) if (!ids.includes(id)) ids.push(id)
+            seen[seenKey] = ids.slice(-MAX_SEEN_PER_CHAT)
+            saveSeen(seen)
+          }
+        } catch (err) {
+          global.shuuLastError = { message: err.message, at: Date.now() }
+          const transient = TRANSIENT_SEND_ERROR_RE.test(String(err?.message || ''))
+          if (transient && intento < 3) {
+            await sleep(intento * 120_000)
+          } else if (transient && (item.requeues || 0) < MAX_REQUEUES) {
+            item.requeues = (item.requeues || 0) + 1
+            const idx = global.shuuEpisodeQueue.indexOf(item)
+            if (idx !== -1) global.shuuEpisodeQueue.splice(idx, 1)
+            global.shuuEpisodeQueue.push(item)
+            finished = true
+            await sleep(180_000)
+          } else {
+            removeQueueItem(item)
+            finished = true
+            try {
+              await enviarConReintento(recipients[0], {
+                text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}`,
+              })
+            } catch (_) {}
+          }
+        }
+      }
+      global.shuuCurrentJob = null
+      if (global.shuuEpisodeQueue.length) await sleep(QUEUE_DELAY_MS)
+    }
+  } finally {
+    global.shuuCurrentJob = null
+    global.shuuQueueRunning = false
+  }
+}
+
+// ─── Revisión: recientes en emisión → eventos nuevos ─────────────────────────
+// Solo se piden episodios de animes cuyo last_added_at cambió desde la
+// última revisión (registro por revisión en __anime), para no golpear la
+// API con ~47 fichas cada pocos minutos.
+
+async function recolectarEventos({ registrarBase = false } = {}) {
+  const recientes = await fetchRecientes()
+  const state = loadState()
+  const conocidos = state.__anime || {}
+  const eventos = []
+  const vistosAnime = { ...conocidos }
+  for (const anime of recientes) {
+    const marca = `${anime.last_added_at || ''}|${anime.latest_episode || ''}`
+    if (!registrarBase && conocidos[anime.id] === marca) continue
+    vistosAnime[anime.id] = marca
+    let episodios = []
+    try {
+      episodios = await fetchEpisodios(anime.id)
+    } catch (err) {
+      console.warn(`[shuu-notify] Episodios de ${anime.slug} fallaron: ${err.message}`)
+      continue
+    }
+    for (const ep of episodios) eventos.push(...eventosDeEpisodio(anime, ep))
+  }
+  state.__anime = vistosAnime
+  saveState(state)
+  // Orden viejo→nuevo: por anime y número de episodio ascendente.
+  eventos.sort((a, b) => (a.animeId - b.animeId) || (a.season - b.season) || (a.epNum - b.epNum))
+  return { recientes, eventos }
+}
+
+async function checkNuevosEpisodios(_chatId, { throwOnError = false } = {}) {
+  const centralChatId = getCentralChatId()
+  if (!centralChatId) return { skipped: true, queued: 0, noCentral: true }
+  if (global.shuuCheckingChats.has(centralChatId)) return { skipped: true, queued: 0 }
+  global.shuuCheckingChats.add(centralChatId)
+  try {
+    let eventos = []
+    try {
+      ;({ eventos } = await recolectarEventos())
+      global.shuuLastCheckAt = Date.now()
+      global.shuuLastError = null
+      global.shuuFailStreak = 0
+      console.log(`[shuu-notify] Revisión OK: ${eventos.length} eventos candidatos (central: ${centralChatId})`)
+    } catch (err) {
+      global.shuuLastCheckAt = Date.now()
+      global.shuuLastError = { message: err.message, at: Date.now() }
+      global.shuuFailStreak = (global.shuuFailStreak || 0) + 1
+      console.warn(`[shuu-notify] Chequeo falló (${global.shuuFailStreak} seguidos): ${err.message}`)
+      if (global.shuuFailStreak === 5 && global.shuuConn) {
+        try { await global.shuuConn.sendMessage(OWNER_JID, { text: `⚠️ shuu-notify lleva 5 revisiones fallando seguidas.\n> ${err.message}` }) } catch (_) {}
+      }
+      if (throwOnError) throw err
+      return { skipped: false, queued: 0 }
+    }
+
+    if (!eventos.length) return { skipped: false, queued: 0 }
+    const { seen, ids } = seenDelCentral(centralChatId)
+    if (!Array.isArray(seen[centralChatId]) && !ids.length) {
+      // Primer central sin base: registrar todo y no enviar nada viejo.
+      seen[centralChatId] = eventos.flatMap((e) => e.ids).slice(-MAX_SEEN_PER_CHAT)
+      saveSeen(seen)
+      return { skipped: false, queued: 0 }
+    }
+    const seenSet = new Set(ids)
+    const nuevos = []
+    for (const ev of eventos) {
+      // Tipos aún no vistos de este episodio: si el subtitulado ya se
+      // envió y ahora llegó el latino, el evento nuevo es solo el latino.
+      const tiposNuevos = ev.tipos.filter((t) => !seenSet.has(`shuu:${ev.animeId}:${ev.season}:${ev.epNum}:${t}`))
+      if (!tiposNuevos.length) continue
+      const item = {
+        ...ev,
+        tipos: tiposNuevos,
+        id: `shuu:${ev.animeId}:${ev.season}:${ev.epNum}:${tiposNuevos.join('+')}`,
+        ids: tiposNuevos.map((t) => `shuu:${ev.animeId}:${ev.season}:${ev.epNum}:${t}`),
+      }
+      if (global.shuuQueuedIds.has(item.id)) continue
+      nuevos.push(item)
+    }
+    if (!nuevos.length) return { skipped: false, queued: 0 }
+
+    if (nuevos.length > 1) {
+      try {
+        await enviarConReintento(centralChatId, {
+          text: `📋 *${nuevos.length} episodios nuevos detectados*\n\n`
+            + nuevos.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} · ${etiquetaEvento(e.tipos)} [${SOURCE_LABEL}]`).join('\n')
+            + '\n\n⏳ _Se descargarán una sola vez desde el grupo central..._',
+        })
+      } catch (_) {}
+    }
+    for (const ep of nuevos) {
+      global.shuuEpisodeQueue.push({ chatId: centralChatId, ep, requeues: 0 })
+      global.shuuQueuedIds.add(ep.id)
+    }
+    procesarCola().catch(() => {})
+    return { skipped: false, queued: nuevos.length }
+  } finally {
+    global.shuuCheckingChats.delete(centralChatId)
+  }
+}
+
+// ─── Programador y watchdog ───────────────────────────────────────────────────
+
+function iniciarSondeoCentral(conn, intervalMin = getIntervalMin()) {
+  if (conn) global.shuuConn = conn
+  if (!getCentralChatId()) return
+  if (global.shuuCentralTimer && global.shuuCentralTimerInterval === intervalMin) return
+  if (global.shuuCentralTimer) clearTimeout(global.shuuCentralTimer)
+  global.shuuCentralTimerInterval = intervalMin
+  const tick = () => {
+    if (socketVivo()) checkNuevosEpisodios().catch(() => {})
+    const hora = new Date().getHours()
+    const factor = (hora >= 1 && hora < 7) ? 3 : 1
+    global.shuuCentralTimer = setTimeout(tick, intervalMin * factor * 60 * 1000)
+    global.shuuCentralTimer.unref?.()
+  }
+  global.shuuCentralTimer = setTimeout(tick, intervalMin * 60 * 1000)
+  global.shuuCentralTimer.unref?.()
+}
+
+function detenerSondeoCentral() {
+  if (global.shuuCentralTimer) clearTimeout(global.shuuCentralTimer)
+  global.shuuCentralTimer = null
+  global.shuuCentralTimerInterval = 0
+}
+
+function iniciarNotificador(chatId, conn, intervalMin = null) {
+  if (conn) global.shuuConn = conn
+  const state = loadState()
+  if (intervalMin) state.__config = { ...(state.__config || {}), intervalMin }
+  const startedAt = state[chatId]?.startedAt || Date.now()
+  state[chatId] = { intervalMin: getIntervalMin(state), startedAt }
+  saveState(state)
+  global.shuuActiveChats.set(chatId, { intervalMin: getIntervalMin(state), startedAt })
+  iniciarSondeoCentral(conn, getIntervalMin(state))
+}
+
+function detenerNotificador(chatId) {
+  global.shuuActiveChats.delete(chatId)
+  const state = loadState()
+  delete state[chatId]
+  saveState(state)
+  for (const item of [...global.shuuEpisodeQueue]) {
+    if (item.manual && item.chatId === chatId) removeQueueItem(item)
+    else if (Array.isArray(item.recipients)) item.recipients = item.recipients.filter((id) => id !== chatId)
+  }
+  if (!getCentralChatId(state)) detenerSondeoCentral()
+}
+
+function restaurarNotificadores(conn) {
+  if (!conn) return
+  const state = loadState()
+  for (const chatId of getRecipientChatIds(state)) {
+    if (!global.shuuActiveChats.has(chatId)) {
+      global.shuuActiveChats.set(chatId, {
+        intervalMin: getIntervalMin(state),
+        startedAt: state[chatId]?.startedAt || Date.now(),
+      })
+    }
+  }
+  iniciarSondeoCentral(conn, getIntervalMin(state))
+}
+
+if (!IS_TEST_RUN) {
+  if (global.shuuWatchdog) clearInterval(global.shuuWatchdog)
+  global.shuuWatchdog = setInterval(() => restaurarNotificadores(global.shuuConn), 2 * 60 * 1000)
+  global.shuuWatchdog.unref?.()
+}
+
+// ─── Handler de comandos ──────────────────────────────────────────────────────
+
+function parseGroupTargetId(rawToken) {
+  const cleaned = String(rawToken || '').trim().replace(/^[`'"<>]+|[`'"<>.,;]+$/g, '')
+  if (!cleaned) return null
+  if (/^[0-9]+(?:-[0-9]+)?@g\.us$/i.test(cleaned)) return cleaned.toLowerCase()
+  if (/^[0-9]{8,}-[0-9]{6,}$/.test(cleaned)) return `${cleaned}@g.us`
+  if (/^[0-9]{12,}$/.test(cleaned)) return `${cleaned}@g.us`
+  return null
+}
+
+function parseStartArgs(rawText) {
+  const tokens = String(rawText || '').trim().split(/\s+/).filter(Boolean)
+  let targetGroupId = null
+  let minutesArg = null
+  let invalidToken = null
+  for (const token of tokens) {
+    const groupId = parseGroupTargetId(token)
+    if (groupId && !targetGroupId) { targetGroupId = groupId; continue }
+    if (/^\d+$/.test(token) && minutesArg === null) { minutesArg = Number.parseInt(token, 10); continue }
+    invalidToken = token
+  }
+  return { targetGroupId, minutesArg, invalidToken }
+}
+
+export function parseGroupJidArg(text) {
+  return parseStartArgs(text).targetGroupId
+}
+
+const handler = async (m, { conn, text, usedPrefix, command }) => {
+  if (conn) global.shuuConn = conn
+
+  if (command === 'shuu-start') {
+    const { targetGroupId, minutesArg, invalidToken } = parseStartArgs(text)
+    if (invalidToken) {
+      return m.reply(`❌ ID de grupo no válido: \`${invalidToken}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}shuu-start 120363407005218117@g.us\`).`)
+    }
+    const centralActual = getCentralChatId()
+    // Regla de CID: con JID solo se activa el central. Si aún no hay
+    // central, ese JID pasa a serlo; si ya hay, los demás grupos se
+    // activan escribiendo el comando dentro de cada grupo.
+    if (targetGroupId && centralActual && targetGroupId !== centralActual) {
+      return m.reply(`⚠️ Con JID solo se activa el grupo central (\`${centralActual}\`).\nPara sumar otro grupo, escribe *${usedPrefix}shuu-start* dentro de ese grupo: recibirá reenviado lo del central.`)
+    }
+    const targetChat = targetGroupId || m.chat
+    if (!targetChat.endsWith('@g.us')) {
+      return m.reply(`⚠️ Usa *${usedPrefix}shuu-start* en un grupo o con el JID del grupo central: *${usedPrefix}shuu-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
+    }
+    const intervalArg = (Number.isInteger(minutesArg) && minutesArg >= 1 && minutesArg <= 60) ? minutesArg : null
+    iniciarNotificador(targetChat, conn, intervalArg)
+    const centralChatId = getCentralChatId()
+    const esCentral = targetChat === centralChatId
+    const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
+
+    let baseLine = ''
+    if (centralChatId && !loadSeen()[centralChatId]) {
+      try {
+        const { eventos } = await recolectarEventos({ registrarBase: true })
+        const { seen, ids } = seenDelCentral(centralChatId)
+        const seenSet = new Set(ids)
+        for (const ev of eventos) {
+          for (const id of ev.ids) if (!seenSet.has(id)) { ids.push(id); seenSet.add(id) }
+        }
+        seen[centralChatId] = ids.slice(-MAX_SEEN_PER_CHAT)
+        saveSeen(seen)
+        baseLine = `\n📋 *${eventos.length}* episodios de Shuu registrados como base.\n> Solo los nuevos se enviarán.`
+      } catch (err) {
+        baseLine = `\n⚠️ Chequeo inicial falló: ${err.message}`
+      }
+    }
+
+    await conn.sendMessage(responseChatId, {
+      text: `✅ *Notificador Shuu activado*${targetChat !== responseChatId ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL} · subtitulado al día, latino/castellano al llegar\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Este grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━${baseLine}\n\n_Usa ${usedPrefix}shuu-stop para detener._`,
+    }, quoteOpt)
+    return
+  }
+
+  if (command === 'shuu-stop') {
+    const rawArg = String(text || '').trim()
+    const targetGroupId = rawArg ? parseGroupTargetId(rawArg) : null
+    if (rawArg && !targetGroupId) {
+      return m.reply(`❌ ID de grupo no válido: \`${rawArg}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}shuu-stop 120363407005218117@g.us\`).`)
+    }
+    const targetChat = targetGroupId || m.chat
+    if (!getRecipientChatIds().includes(targetChat)) return m.reply(`ℹ️ El notificador no estaba activo en ${targetChat === m.chat ? 'este grupo' : `\`${targetChat}\``}.`)
+    const eraCentral = targetChat === getCentralChatId()
+    detenerNotificador(targetChat)
+    const nuevoCentral = getCentralChatId()
+    const responseChatId = targetGroupId ? (nuevoCentral || m.chat) : m.chat
+    const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
+    await conn.sendMessage(responseChatId, {
+      text: `🛑 *Notificador detenido en ${targetChat === responseChatId ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}\n_Usa ${usedPrefix}shuu-start para reactivar._`,
+    }, quoteOpt)
+    return
+  }
+
+  if (command === 'shuu-status') {
+    const recipients = getRecipientChatIds()
+    const centralChatId = recipients[0] || null
+    const active = recipients.includes(m.chat)
+    const vistos = centralChatId ? seenDelCentral(centralChatId).ids.length : 0
+    const job = global.shuuCurrentJob
+    const lines = [
+      '📡 *Estado Shuu*',
+      '',
+      active
+        ? `✅ *Activo* — cada ${getIntervalMin()} min${m.chat === centralChatId ? ' · 🎯 *este grupo es el central*' : ' · 📨 recibe reenviado del central'}`
+        : '🔴 *Inactivo en este grupo*',
+      centralChatId ? `🎯 Central: \`${centralChatId}\`` : '🎯 Central: *ninguno*',
+      `👥 Grupos activados: *${recipients.length}*`,
+      '🌐 Cliente HTTP: *fetch nativo (directo, sin proxy)*',
+      `📋 Cola: *${global.shuuEpisodeQueue.length}* pendiente(s)`,
+      `🔵 Procesando: *${global.shuuQueueRunning ? 'Sí' : 'No'}*${job ? ` (${job.titulo} ep ${zeroPad(job.epNum)})` : ''}`,
+      `👁️ Vistos (central): *${vistos}*`,
+      global.shuuLastCheckAt ? `🕒 Último chequeo: *${formatClock(global.shuuLastCheckAt)}*` : null,
+      global.shuuLastSent ? `🚀 Último envío: *${global.shuuLastSent.titulo}* ep ${zeroPad(global.shuuLastSent.epNum)}` : null,
+      global.shuuLastError ? `⚠️ Último error: _${global.shuuLastError.message.slice(0, 180)}_` : null,
+    ].filter((line) => line !== null)
+    return m.reply(lines.join('\n'))
+  }
+
+  if (command === 'shuu-queue') {
+    if (!global.shuuEpisodeQueue.length) return m.reply('✅ Cola vacía.')
+    const lines = global.shuuEpisodeQueue.map((item, idx) =>
+      `${idx + 1}. *${item.ep.titulo}* ep ${zeroPad(item.ep.epNum)} · ${etiquetaEvento(item.ep.tipos)}${item.manual ? ' (manual)' : ''}${item.chatId === m.chat ? ' ← central' : ''}`,
+    )
+    return m.reply(`📋 *Cola (${global.shuuEpisodeQueue.length}):*\n\n${lines.join('\n')}`)
+  }
+
+  if (command === 'shuu-flush') {
+    const removed = global.shuuEpisodeQueue.filter((i) => !i.manual || i.chatId === m.chat)
+    for (const item of removed) removeQueueItem(item)
+    return m.reply(`🗑️ *${removed.length}* episodio(s) eliminado(s) de la cola.`)
+  }
+
+  if (command === 'shuu-unblock') {
+    const estaba = global.shuuQueueRunning
+    global.shuuQueueRunning = false
+    global.shuuCurrentJob = null
+    procesarCola().catch(() => {})
+    return m.reply(`🔓 Cola desbloqueada${estaba ? ' (estaba trabada)' : ''}.`)
+  }
+
+  if (command === 'shuu-check') {
+    await m.reply('🔍 Chequeando Shuu...')
+    try {
+      const result = await checkNuevosEpisodios(m.chat, { throwOnError: true })
+      if (result.noCentral) return m.reply(`⚠️ No hay grupo central: usa *${usedPrefix}shuu-start* en un grupo primero.`)
+      if (result.skipped) return m.reply('⏳ Ya hay un chequeo en curso.')
+      if (!result.queued) return m.reply('✅ Sin episodios nuevos.')
+    } catch (err) {
+      return m.reply(`❌ Error al chequear Shuu:\n${err.message}`)
+    }
+    return
+  }
+
+  if (command === 'shuu-interval') {
+    const min = parseInt(text?.trim(), 10)
+    if (Number.isNaN(min) || min < 1 || min > 60) {
+      return m.reply(`❌ Número entre *1* y *60*.\nEj: ${usedPrefix}shuu-interval 5`)
+    }
+    if (!getRecipientChatIds().includes(m.chat)) return m.reply(`⚠️ Usa *${usedPrefix}shuu-start* primero.`)
+    iniciarNotificador(m.chat, conn, min)
+    return m.reply(`⏱️ Intervalo del sondeo central actualizado a *${min} minutos*.`)
+  }
+
+  if (command === 'shuu-example') {
+    const cantidad = Math.min(Math.max(parseInt(text?.trim(), 10) || 1, 1), 10)
+    await m.reply(`🔍 Obteniendo los *${cantidad}* episodio(s) más reciente(s) de *Shuu*...`)
+    let recientes
+    try {
+      recientes = await fetchRecientes()
+    } catch (err) {
+      return m.reply(`❌ Error: ${err.message}`)
+    }
+    if (!recientes.length) return m.reply('❌ Sin episodios disponibles.')
+    const seleccion = []
+    for (const anime of recientes) {
+      if (seleccion.length >= cantidad) break
+      try {
+        const episodios = await fetchEpisodios(anime.id)
+        const eventos = episodios.flatMap((ep) => eventosDeEpisodio(anime, ep))
+        if (eventos.length) seleccion.push(eventos[eventos.length - 1])
+      } catch (_) {}
+    }
+    if (!seleccion.length) return m.reply('❌ Sin episodios disponibles.')
+    if (seleccion.length > 1) {
+      await m.reply(
+        `📋 *${seleccion.length} episodios seleccionados (${SOURCE_LABEL}):*\n\n`
+        + seleccion.map((e, i) => `${i + 1}. *${e.titulo}* — Ep ${zeroPad(e.epNum)} · ${etiquetaEvento(e.tipos)}`).join('\n')
+        + '\n\n⏳ _Se enviarán de uno en uno..._',
+      )
+    }
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
+    for (const ep of seleccion) {
+      const key = `${m.chat}:${ep.id}`
+      if (!global.shuuQueuedIds.has(key)) {
+        global.shuuEpisodeQueue.push({ chatId: m.chat, ep, requeues: 0, manual: true, recipients })
+        global.shuuQueuedIds.add(key)
+      }
+    }
+    procesarCola().catch(() => {})
+  }
+}
+
+handler.command = /^(shuu-start|shuu-stop|shuu-status|shuu-check|shuu-queue|shuu-flush|shuu-unblock|shuu-interval|shuu-example)$/i
+handler.tags = ['anime', 'notificaciones']
+handler.help = [
+  'shuu-start [min|JID grupo central]',
+  'shuu-stop [JID grupo]',
+  'shuu-status',
+  'shuu-check',
+  'shuu-queue',
+  'shuu-flush',
+  'shuu-unblock',
+  'shuu-interval <min>',
+  'shuu-example [N]',
+]
+handler.before = async (_m, { conn }) => {
+  if (conn) global.shuuConn = conn
+  restaurarNotificadores(conn)
+}
+
+export default handler
