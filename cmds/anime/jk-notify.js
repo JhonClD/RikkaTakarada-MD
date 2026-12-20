@@ -2179,10 +2179,16 @@ async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
       lista = await fetchLatestEpisodesJK()
       global.jkLastCheckAt = Date.now()
       global.jkLastError = null
+      global.jkFailStreak = 0
+      console.log(`[jk-notify] Revisión OK: ${lista.length} episodios en portada`)
     } catch (err) {
       global.jkLastCheckAt = Date.now()
       global.jkLastError = { message: err.message, at: Date.now() }
-      console.warn(`[jk-notify] Chequeo falló: ${err.message}`)
+      global.jkFailStreak = (global.jkFailStreak || 0) + 1
+      console.warn(`[jk-notify] Chequeo falló (${global.jkFailStreak} seguidos): ${err.message}`)
+      if (global.jkFailStreak === 5 && global.jkConn) {
+        try { await global.jkConn.sendMessage('51925092348@s.whatsapp.net', { text: `⚠️ jk-notify lleva 5 revisiones fallando seguidas.\n> ${err.message}` }) } catch (_) {}
+      }
       if (throwOnError) throw err
       return { skipped: false, queued: 0 }
     }
@@ -2192,7 +2198,7 @@ async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
     const seen = loadSeen()
     if (!Array.isArray(seen[chatId])) seen[chatId] = []
     const seenSet = new Set(seen[chatId])
-    const nuevos = lista.filter(e => !seenSet.has(e.id) && !global.jkQueuedIds.has(`${chatId}:${e.id}`))
+    const nuevos = lista.filter(e => !seenSet.has(e.id) && !global.jkQueuedIds.has(`${chatId}:${e.id}`)).reverse()
     if (!nuevos.length) return { skipped: false, queued: 0 }
 
     if (nuevos.length > 1) {
@@ -2221,10 +2227,17 @@ async function checkNuevosEpisodios(chatId, { throwOnError = false } = {}) {
 function iniciarNotificador(chatId, conn, intervalMin = CHECK_INTERVAL_DEFAULT) {
   if (conn) global.jkConn = conn
   if (global.jkActiveChats.has(chatId)) clearInterval(global.jkActiveChats.get(chatId).timer)
-  const timer = setInterval(() => {
+  const tick = () => {
     const c = global.jkConn
     if (c) checkNuevosEpisodios(chatId).catch(() => {})
-  }, intervalMin * 60 * 1000)
+    const hora = new Date().getHours()
+    const factor = (hora >= 1 && hora < 7) ? 3 : 1
+    const t = setTimeout(tick, intervalMin * factor * 60 * 1000)
+    t.unref?.()
+    const entry = global.jkActiveChats.get(chatId)
+    if (entry) entry.timer = t
+  }
+  const timer = setTimeout(tick, intervalMin * 60 * 1000)
   timer.unref?.()
   global.jkActiveChats.set(chatId, { timer, intervalMin, startedAt: Date.now() })
   const state = loadState()
