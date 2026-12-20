@@ -750,11 +750,11 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   }
 
   const caption = [
-    `> *${titulo}*`,
-    `> Episodio ${zeroPad(epNum)}`,
-    audio ? `> Audio: ${audio}` : null,
-    subsEs.length ? `> Subs: ${subsEs.join(' · ')}` : (subs.length ? '> Subs: inglés' : null),
-    `> ${epUrl}`,
+    `> ⌬ *${titulo}*`,
+    `> ⍟ Episodio ${zeroPad(epNum)}`,
+    audio ? `> ⎔ Audio: ${audio}` : null,
+    subsEs.length ? `> ⌗ Subs: ${subsEs.join(' · ')}` : (subs.length ? '> ⌗ Subs: inglés' : null),
+    `> ⏣ ${epUrl}`,
   ].filter(Boolean).join('\n')
   const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
