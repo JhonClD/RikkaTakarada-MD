@@ -456,7 +456,10 @@ const normLang = (l) => String(l || '').trim().toLowerCase().replace(/_/g, '-')
 // variantes de video en orden. La API puede declarar subs/audios que el
 // manifiesto de ese episodio no trae (en vivo: ffmpeg murió con
 // "Stream map '0:s:m:language:es-419' matches no streams"), así que solo
-// se mapea lo que el manifiesto confirma.
+// se mapea lo que el manifiesto confirma. Los subs guardan además su
+// URI: el ffmpeg del host rechaza mapearlos desde el HLS
+// ("Failed to set value '0:s:0' for option 'map': Invalid argument"),
+// así que el VTT se descarga aparte y entra como input extra.
 export function parseManifiestoShuu(texto) {
   const audios = []
   const subs = []
@@ -469,7 +472,13 @@ export function parseManifiestoShuu(texto) {
       const idioma = linea.match(/LANGUAGE="([^"]+)"/)?.[1]
       if (!idioma) continue
       if (tipo === 'AUDIO') audios.push(idioma)
-      else if (tipo === 'SUBTITLES') subs.push(idioma)
+      else if (tipo === 'SUBTITLES') {
+        subs.push({
+          lang: idioma,
+          uri: linea.match(/URI="([^"]+)"/)?.[1] || null,
+          name: linea.match(/NAME="([^"]+)"/)?.[1] || idioma,
+        })
+      }
     } else if (linea.startsWith('#EXT-X-STREAM-INF:')) {
       const res = linea.match(/RESOLUTION=(\d+)x(\d+)/)
       const bw = linea.match(/BANDWIDTH=(\d+)/)
@@ -484,13 +493,17 @@ export function parseManifiestoShuu(texto) {
 }
 
 export function mapasFfmpeg(langs, subsLangs = [], manifiesto = null) {
-  // Con manifiesto: solo pistas que existen en él, mapeadas por índice
+  // Con manifiesto: solo audios que existen en él, mapeados por índice
   // de stream de su tipo (ffmpeg rechaza `m:language:<lang>?`: el `?`
   // opcional no va tras un selector de metadata). Sin manifiesto: lo
-  // que declara la API, por metadata y sin `?`.
+  // que declara la API, por metadata y sin `?`. Los subs NUNCA se
+  // mapean desde el HLS (el ffmpeg del host rechaza `0:s:0`): se
+  // devuelven en subsPistas con su URI para bajar el VTT aparte; sin
+  // manifiesto no hay URI y los subs se omiten sin matar la descarga.
+  const langDe = (e) => (typeof e === 'string' ? e : e?.lang)
   const buscar = (lista, deseado) => {
-    const idx = lista.findIndex((l) => normLang(l) === deseado)
-    return idx < 0 ? null : { lang: lista[idx], idx }
+    const idx = lista.findIndex((l) => normLang(langDe(l)) === deseado)
+    return idx < 0 ? null : { lang: langDe(lista[idx]), idx, entry: lista[idx] }
   }
   const audiosDisp = manifiesto ? manifiesto.audios : langs
   const subsDisp = manifiesto ? manifiesto.subs : subsLangs
@@ -519,10 +532,73 @@ export function mapasFfmpeg(langs, subsLangs = [], manifiesto = null) {
     args.push('-map', manifiesto ? `0:a:${s.idx}` : `0:a:m:language:${s.lang}`)
   }
   if (!audiosSel.length && audiosDisp.length) args.push('-map', '0:a:0?')
-  for (const s of subsSel) {
-    args.push('-map', manifiesto ? `0:s:${s.idx}` : `0:s:m:language:${s.lang}`)
+  const subsPistas = subsSel.map((s) => ({
+    lang: s.lang,
+    uri: manifiesto ? (s.entry?.uri || null) : null,
+    name: s.entry?.name || s.lang,
+  }))
+  return { args, audios, subs, subsPistas }
+}
+
+// Segmentos de una playlist HLS de subs (líneas que no son tags).
+export function segmentosPlaylistHls(texto) {
+  return String(texto || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+}
+
+// Une segmentos WebVTT en un solo archivo: un header y los cues de cada
+// segmento sin su header ni X-TIMESTAMP-MAP. En Shuu es un solo VTT
+// completo por idioma; esto cubre el caso de varios segmentos.
+export function unirVtt(textos) {
+  const cuerpos = textos.map((t) => {
+    const limpio = String(t || '').replace(/^\uFEFF/, '')
+    const corte = limpio.indexOf('\n\n')
+    const cuerpo = corte >= 0 ? limpio.slice(corte + 2) : limpio.replace(/^WEBVTT[^\n]*\n?/, '')
+    return cuerpo
+      .split(/\r?\n/)
+      .filter((l) => !l.startsWith('X-TIMESTAMP-MAP'))
+      .join('\n')
+      .trim()
+  }).filter(Boolean)
+  return `WEBVTT\n\n${cuerpos.join('\n\n')}\n`
+}
+
+// Baja el VTT de una pista de subs (playlist .m3u8 → segmento(s) .vtt, o
+// .vtt directo) y lo deja como archivo local para input extra de ffmpeg.
+// Devuelve { lang, name, path } o null si no se pudo: ese sub se omite
+// y la descarga sigue sin él.
+export async function descargarSubsVtt(pista, signedUrl, destDir) {
+  if (!pista?.uri) return null
+  try {
+    const playlistUrl = new URL(pista.uri, signedUrl).href
+    const headers = { referer: `${SHUU_URL}/` }
+    let vtt = null
+    if (/\.vtt(?:\?|$)/i.test(playlistUrl)) {
+      vtt = await httpGet(playlistUrl, { headers, timeout: 30_000 })
+    } else {
+      const playlist = await httpGet(playlistUrl, { headers, timeout: 30_000 })
+      if (/^\uFEFF?WEBVTT/.test(playlist.trimStart())) {
+        vtt = playlist
+      } else {
+        const segmentos = segmentosPlaylistHls(playlist)
+        if (!segmentos.length) throw new Error('playlist de subs sin segmentos')
+        const textos = []
+        for (const seg of segmentos) {
+          textos.push(await httpGet(new URL(seg, playlistUrl).href, { headers, timeout: 30_000 }))
+        }
+        vtt = unirVtt(textos)
+      }
+    }
+    if (!/^\uFEFF?WEBVTT/.test(String(vtt).trimStart())) throw new Error('el archivo de subs no es WebVTT')
+    const file = path.join(destDir, `shuu_subs_${normLang(pista.lang).replace(/[^a-z0-9]+/g, '_')}.vtt`)
+    await fsp.writeFile(file, vtt, 'utf8')
+    return { lang: pista.lang, name: pista.name || pista.lang, path: file }
+  } catch (err) {
+    console.warn(`[shuu-notify] Subs ${pista.lang} omitidos (${err.message}); la descarga sigue sin ellos`)
+    return null
   }
-  return { args, audios, subs }
 }
 
 async function descargarEpisodio(ep, destPath) {
@@ -550,25 +626,58 @@ async function descargarEpisodio(ep, destPath) {
   } catch (err) {
     console.warn(`[shuu-notify] No se pudo leer el manifiesto HLS (${err.message}); mapeo según API`)
   }
-  const { args: maps, audios, subs } = mapasFfmpeg(ep.langs, ep.subsLangs, manifiesto)
-  console.log(`[shuu-notify] Descargando ${ep.titulo} ep ${ep.epNum}: audios [${audios.join(', ') || 'ninguno'}], subs [${subs.join(', ') || 'ninguno'}]${manifiesto ? '' : ' (sin manifiesto)'}`)
-  const args = ['-y', '-v', 'error']
+  const { args: maps, audios, subsPistas } = mapasFfmpeg(ep.langs, ep.subsLangs, manifiesto)
+  // Subs VTT aparte como inputs extra (nunca -map 0:s del HLS). Si un
+  // VTT no baja, ese sub se omite y la descarga sigue.
+  const destDir = path.dirname(destPath)
+  const subsFiles = []
+  for (const pista of subsPistas) {
+    const bajado = await descargarSubsVtt(pista, signedUrl, destDir)
+    if (bajado) subsFiles.push(bajado)
+  }
+  const subsOk = subsFiles.map((s) => s.lang)
+  console.log(`[shuu-notify] Descargando ${ep.titulo} ep ${ep.epNum}: audios [${audios.join(', ') || 'ninguno'}], subs [${subsOk.join(', ') || 'ninguno'}]${manifiesto ? '' : ' (sin manifiesto, subs omitidos)'}`)
   const proxy = process.env.https_proxy || process.env.HTTPS_PROXY
-  if (proxy) args.push('-http_proxy', proxy)
-  args.push(
-    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
-    '-headers', `User-Agent: ${UA}\r\nReferer: ${SHUU_URL}/\r\n`,
-    '-i', signedUrl,
-    ...maps,
-    '-c', 'copy',
-    destPath,
-  )
+  const argsFfmpeg = (conSubs) => {
+    const args = ['-y', '-v', 'error']
+    if (proxy) args.push('-http_proxy', proxy)
+    args.push(
+      '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+      '-headers', `User-Agent: ${UA}\r\nReferer: ${SHUU_URL}/\r\n`,
+      '-i', signedUrl,
+    )
+    const lista = conSubs ? subsFiles : []
+    for (const s of lista) args.push('-i', s.path)
+    args.push(...maps)
+    lista.forEach((s, i) => {
+      args.push('-map', `${i + 1}:0`)
+    })
+    args.push('-c', 'copy')
+    lista.forEach((s, i) => {
+      args.push(
+        `-metadata:s:s:${i}`, `language=${s.lang}`,
+        `-metadata:s:s:${i}`, `title=${s.name}`,
+      )
+    })
+    args.push(destPath)
+    return args
+  }
+  const detalleError = (err) => String(err.stderr || err.message || '')
+    .split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(' | ')
   try {
-    await run('ffmpeg', args)
+    try {
+      await run('ffmpeg', argsFfmpeg(true))
+    } catch (err) {
+      // Si ffmpeg se queja de los subs, reintenta sin ellos: los subs
+      // nunca matan la descarga del episodio.
+      if (!subsFiles.length || !/map|subtitle|webvtt|invalid argument/i.test(String(err.stderr || err.message || ''))) throw err
+      console.warn(`[shuu-notify] ffmpeg rechazó los subs (${detalleError(err)}); reintento sin subs`)
+      await run('ffmpeg', argsFfmpeg(false))
+    }
   } catch (err) {
-    const detalle = String(err.stderr || err.message || '')
-      .split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(' | ')
-    throw new Error(`ffmpeg falló descargando de Shuu: ${detalle || err.message}`)
+    throw new Error(`ffmpeg falló descargando de Shuu: ${detalleError(err) || err.message}`)
+  } finally {
+    for (const s of subsFiles) await fsp.unlink(s.path).catch(() => {})
   }
   const stat = await fsp.stat(destPath).catch(() => null)
   if (!stat || stat.size < MIN_VALID_BYTES) {
