@@ -1626,6 +1626,18 @@ async function resolverImagenAniList(ep) {
       }
     }
   }`
+  try {
+    const clientId = fs.readFileSync(path.join(process.cwd(), 'tmp/cr-notify/mal-client-id.txt'), 'utf8').trim()
+    if (clientId) {
+      for (const search of [...new Set(candidates)]) {
+        const r = await axios.get(`https://api.myanimelist.net/v2/anime?q=${encodeURIComponent(search)}&limit=5&fields=title,main_picture`, {
+          headers: { Accept: 'application/json', 'X-MAL-CLIENT-ID': clientId }, timeout: 10_000,
+        })
+        const pic = r.data?.data?.[0]?.node?.main_picture
+        if (pic?.large || pic?.medium) return pic.large || pic.medium
+      }
+    }
+  } catch (_) {}
   for (const search of [...new Set(candidates)]) {
     try {
       const response = await axios.post(ANILIST_URL, {
@@ -1967,7 +1979,14 @@ async function checkNuevosEpisodiosGlobal(conn, { force = false } = {}) {
     let lista
     try {
       lista = await fetchLatestEpisodesDBS({ force })
+      global.dbsFailStreak = 0
+      console.log(`[dbs-notify] Revisión OK: ${lista.length} episodios`)
     } catch (error) {
+      global.dbsFailStreak = (global.dbsFailStreak || 0) + 1
+      console.warn(`[dbs-notify] Revisión falló (${global.dbsFailStreak} seguidos): ${error.message}`)
+      if (global.dbsFailStreak === 5 && conn) {
+        try { await conn.sendMessage('51925092348@s.whatsapp.net', { text: `⚠️ dbs-notify lleva 5 revisiones fallando seguidas.\n> ${error.message}` }) } catch (_) {}
+      }
       await reportDbsError(conn, 'Consulta AnimeDBS', error)
       return
     }
