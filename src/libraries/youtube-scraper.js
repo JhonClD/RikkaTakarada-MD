@@ -169,7 +169,7 @@ const YTDLP_BIN = process.env.YTDLP_BIN || 'yt-dlp';
 // Firecrawl): NUNCA se sube al repo. Sin el archivo, yt-dlp corre igual
 // que antes, sin --cookies. Se puede sobreescribir con YTDLP_COOKIES.
 export const YTDLP_COOKIES_FILE = process.env.YTDLP_COOKIES
-  || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tmp', 'youtube-cookies.txt');
+  || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tmp', 'youtube-cookies.txt');
 
 export const buildYtDlpArgs = (ytUrl, type, quality, output) => {
     const args = [
@@ -234,11 +234,63 @@ const providerYtDlp = async (ytUrl, type, quality) => {
     }
 };
 
+// ── Provider: API propia (api.botly-rikka.com, yt-dlp en LightVela) ─────────
+// Primera opción si existe la clave en tmp/yt-api-key.txt (solo en el host,
+// nunca en el repo; sobreescribible con YT_API_KEY / YT_API_URL). Si la API
+// falla o tarda, se cae al yt-dlp local de siempre.
+
+const YT_API_URL = process.env.YT_API_URL || 'https://api.botly-rikka.com';
+const YT_API_KEY_FILE = process.env.YT_API_KEY_FILE
+  || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tmp', 'yt-api-key.txt');
+const YT_API_TIMEOUT = 95_000; // Cloudflare corta ~100 s al primer byte
+
+const ytApiKey = () => {
+    if (process.env.YT_API_KEY) return process.env.YT_API_KEY.trim();
+    try {
+        return fs.readFileSync(YT_API_KEY_FILE, 'utf8').trim() || null;
+    } catch {
+        return null;
+    }
+};
+
+export const apiCalidad = (type, quality) => {
+    if (type === 'audio') return 'audio';
+    const height = parseInt(String(quality || '720p').replace(/p$/i, ''), 10) || 720;
+    return height <= 360 ? 360 : height <= 720 ? 720 : 1080;
+};
+
+const providerYtApi = async (ytUrl, type, quality) => {
+    const key = ytApiKey();
+    if (!key) throw new Error('sin clave de API (tmp/yt-api-key.txt)');
+    const calidad = apiCalidad(type, quality);
+    console.log(`[yt-api] pidiendo ${type} (${calidad}) a ${YT_API_URL}`);
+    const res = await fetch(`${YT_API_URL}/download`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': key },
+        body: JSON.stringify({ url: ytUrl, calidad }),
+        signal: AbortSignal.timeout(YT_API_TIMEOUT),
+    });
+    if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`API respondió ${res.status}${detail ? `: ${detail.slice(0, 160)}` : ''}`);
+    }
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length <= 10_000) throw new Error(`API devolvió ${buffer.length} bytes`);
+    return { buffer, provider: 'api.botly-rikka.com' };
+};
+
 // ── Descarga ──────────────────────────────────────────────────────────────────
 
 const downloadViaProviders = async (ytUrl, type, quality) => {
     const fmt = resolveFormat(type, quality);
-    console.log(`[yt-providers] yt-dlp — fmt=${fmt}`);
+    console.log(`[yt-providers] api → yt-dlp — fmt=${fmt}`);
+    try {
+        const result = await providerYtApi(ytUrl, type, quality);
+        console.log(`[yt-providers] ✅ ${(result.buffer.length / 1024 / 1024).toFixed(2)} MB vía api.botly-rikka.com`);
+        return result;
+    } catch (e) {
+        console.warn(`[yt-providers] ⚠️ api: ${e.message} — cayendo a yt-dlp local`);
+    }
     try {
         const result = await providerYtDlp(ytUrl, type, quality);
         const buf = result?.buffer;

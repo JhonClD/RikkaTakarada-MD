@@ -1,0 +1,4 @@
+# Secretos solo en el host, nunca en el repo
+tmp/yt-api-key.txt
+tmp/youtube-cookies.txt
+node_modules/
