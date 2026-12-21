@@ -1308,8 +1308,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       active
         ? `✅ *Activo* — cada ${getIntervalMin()} min${m.chat === centralChatId ? ' · 🎯 *este grupo es el central*' : ' · 📨 recibe reenviado del central'}`
         : '🔴 *Inactivo en este grupo*',
-      centralChatId ? `🎯 Central: \`${centralChatId}\`` : '🎯 Central: *ninguno*',
-      `👥 Grupos activados: *${recipients.length}*`,
+      `👥 Grupos vinculados: *${recipients.length}*`,
+      ...(recipients.length
+        ? recipients.map((jid, idx) => `> ${idx === 0 ? '🎯 Central' : '📨 Receptor'}: \`${jid}\`${jid === m.chat ? ' ← este grupo' : ''}`)
+        : ['> Ninguno: usa /shuu-start en un grupo o con su JID.']),
       '🌐 Cliente HTTP: *fetch nativo (directo, sin proxy)*',
       `📋 Cola: *${global.shuuEpisodeQueue.length}* pendiente(s)`,
       `🔵 Procesando: *${global.shuuQueueRunning ? 'Sí' : 'No'}*${job ? ` (${job.titulo} ep ${zeroPad(job.epNum)})` : ''}`,
