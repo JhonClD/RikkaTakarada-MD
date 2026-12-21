@@ -1,7 +1,8 @@
 // cmds/anime/shuu-notify.js — Notificador de nuevos episodios (Shuu)
 // Molde: re-notify.js / jl-notify.js (comandos shuu-*, cola, vistos,
-// central dinámico con reenvío como tio-notify, portada MAL primero con
-// AniList de respaldo, caption limpia con `>` en cada línea y sin emojis,
+// central dinámico con reenvío como tio-notify, imagen del episodio
+// primero con portada MAL/AniList de respaldo, caption limpia con `>`
+// en cada línea y sin emojis,
 // documento MKV renombrado [[𝗖𝗜𝗗]] con (1080p), orden viejo→nuevo,
 // intervalo x3 de madrugada, aviso al owner tras 5 revisiones fallidas).
 //
@@ -346,7 +347,11 @@ export function eventosDeEpisodio(anime, ep) {
     season: ep.season || 1,
     epNum: ep.number,
     episodeTitle: ep.title || null,
-    thumbnail: ep.thumbnail || anime.latest_thumbnail || null,
+    // Imagen del episodio primero (como re-notify). latest_thumbnail
+    // solo sirve si es de este episodio; si no, sería la de otro.
+    thumbnail: ep.thumbnail
+      || (Number(ep.number) === Number(anime.latest_episode) ? anime.latest_thumbnail : null)
+      || null,
     versions,
     langs: [...langs],
     subsLangs: ['es-419', 'es-es'].filter((l) => new RegExp(`(?:^|,)${l.replace('-', '_')}(?:,|$)`, 'i').test(subsCsv)),
@@ -393,7 +398,14 @@ export function buildCaption(ep) {
   return `> *${cleanTitle(ep.titulo, ep.epNum) || ep.titulo}*\n> Episodio ${zeroPad(ep.epNum)} · ${etiquetaEvento(ep.tipos)}`
 }
 
-// ─── Portada: MAL primero, AniList de respaldo ────────────────────────────────
+// ─── Imagen tarjeta: episodio primero, MAL/AniList de respaldo ──────────────
+
+// Shuu devuelve rutas relativas (/api/uploads/…): sin absolutizar,
+// fetch() las rechaza y la imagen nunca llegaba.
+export function urlAbsolutaShuu(url) {
+  if (!url) return null
+  try { return new URL(url, SHUU_URL).href } catch (_) { return null }
+}
 
 function getCachedCover(key) {
   if (!key || !global.shuuCoverCache.has(key)) return undefined
@@ -733,19 +745,23 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   }
   const fallidos = []
 
-  // Portada MAL primero, AniList de respaldo; luego la de Shuu y la
-  // miniatura del episodio.
+  // Imagen del episodio primero (como re-notify); respaldo portada
+  // MAL/AniList y por último la portada de Shuu.
   let coverBuffer = null
   const descargarImagen = async (url) => {
-    if (!url) return null
-    const buf = await httpGet(url, { responseType: 'buffer', timeout: 10_000 })
+    const absoluta = urlAbsolutaShuu(url)
+    if (!absoluta) return null
+    const buf = await httpGet(absoluta, { responseType: 'buffer', timeout: 10_000 })
     return Buffer.isBuffer(buf) && buf.length > 512 ? buf : null
   }
   try {
-    const coverUrl = await getCover(ep) || ep.coverImage || ep.thumbnail
-    coverBuffer = await descargarImagen(coverUrl).catch(() => null)
-    if (!coverBuffer && ep.thumbnail && ep.thumbnail !== coverUrl) {
-      coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
+    coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
+    if (!coverBuffer) {
+      const coverUrl = await getCover(ep) || ep.coverImage
+      coverBuffer = await descargarImagen(coverUrl).catch(() => null)
+    }
+    if (!coverBuffer && ep.coverImage) {
+      coverBuffer = await descargarImagen(ep.coverImage).catch(() => null)
     }
   } catch (err) {
     console.warn(`[shuu-notify] No se pudo obtener la imagen de ${ep.titulo}: ${err.message}`)
