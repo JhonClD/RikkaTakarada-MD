@@ -45,7 +45,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 const HTTP_TIMEOUT_MS = 18_000
 const DL_TIMEOUT_MS = 3 * 60 * 60 * 1000
-const CHECK_INTERVAL_DEFAULT = 5 // minutos
+const CHECK_INTERVAL_DEFAULT = 3 // minutos
 const QUEUE_DELAY_MS = 90_000
 const MAX_SEEN_PER_CHAT = 2000
 const MAX_REQUEUES = 2
@@ -1352,7 +1352,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   if (command === 'shuu-interval') {
     const min = parseInt(text?.trim(), 10)
     if (Number.isNaN(min) || min < 1 || min > 60) {
-      return m.reply(`❌ Número entre *1* y *60*.\nEj: ${usedPrefix}shuu-interval 5`)
+      return m.reply(`❌ Número entre *1* y *60*.\nEj: ${usedPrefix}shuu-interval 3`)
     }
     if (!getRecipientChatIds().includes(m.chat)) return m.reply(`⚠️ Usa *${usedPrefix}shuu-start* primero.`)
     iniciarNotificador(m.chat, conn, min)
