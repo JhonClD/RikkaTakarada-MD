@@ -50,6 +50,10 @@ const CHECK_INTERVAL_DEFAULT = 3 // minutos
 const QUEUE_DELAY_MS = 90_000
 const MAX_SEEN_PER_CHAT = 2000
 const MAX_REQUEUES = 2
+// Si un episodio detectado falla al descargar/enviar, no se reencola en
+// cada revisión: se reintenta pasadas 6 h (la marca del anime tampoco
+// avanza mientras siga sin enviarse, así no se pierde).
+const FALLO_COOLDOWN_MS = 6 * 60 * 60 * 1000
 const MIN_VALID_BYTES = 256 * 1024
 const COVER_CACHE_MAX = 300
 const COVER_NEGATIVE_TTL_MS = 6 * 60 * 60 * 1000
@@ -278,6 +282,42 @@ const loadSeen = () => loadJson(SEEN_FILE, {})
 const saveSeen = (seen) => saveJson(SEEN_FILE, seen)
 const loadState = () => loadJson(STATE_FILE, {})
 const saveState = (state) => saveJson(STATE_FILE, state)
+
+// Fallos de envío por episodio (state.__fallos: id → {n, at}), para
+// reintentar con enfriamiento en vez de perder el episodio o reencolarlo
+// en cada revisión. Tras 4 tandas fallidas se descarta (pasa a vistos)
+// para no avisar del mismo error para siempre.
+const MAX_FALLOS = 4
+function registrarFallo(ep) {
+  const state = loadState()
+  const fallos = { ...(state.__fallos || {}) }
+  const previo = fallos[ep.id]
+  const n = (typeof previo === 'object' ? Number(previo?.n) || 0 : 0) + 1
+  fallos[ep.id] = { n, at: Date.now() }
+  for (const [id, f] of Object.entries(fallos)) {
+    if (Date.now() - Number(typeof f === 'object' ? f?.at : f) > 7 * 24 * 60 * 60 * 1000) delete fallos[id]
+  }
+  state.__fallos = fallos
+  saveState(state)
+  if (n >= MAX_FALLOS) {
+    const seenKey = getCentralChatId()
+    if (seenKey) {
+      const { seen, ids } = seenDelCentral(seenKey)
+      for (const id of ep.ids) if (!ids.includes(id)) ids.push(id)
+      seen[seenKey] = ids.slice(-MAX_SEEN_PER_CHAT)
+      saveSeen(seen)
+    }
+    limpiarFallo(ep.id)
+    console.warn(`[shuu-notify] ${new Date().toISOString()} Descartado tras ${n} fallos: ${ep.titulo} ep ${ep.epNum}`)
+  }
+}
+
+function limpiarFallo(epId) {
+  const state = loadState()
+  if (!state.__fallos?.[epId]) return
+  delete state.__fallos[epId]
+  saveState(state)
+}
 
 function getRecipientChatIds(state = loadState()) {
   return Object.keys(state).filter((id) => id.endsWith('@g.us'))
@@ -990,6 +1030,7 @@ async function procesarCola() {
             for (const id of ep.ids) if (!ids.includes(id)) ids.push(id)
             seen[seenKey] = ids.slice(-MAX_SEEN_PER_CHAT)
             saveSeen(seen)
+            limpiarFallo(ep.id)
           }
         } catch (err) {
           global.shuuLastError = { message: err.message, at: Date.now() }
@@ -1006,6 +1047,10 @@ async function procesarCola() {
           } else {
             removeQueueItem(item)
             finished = true
+            // Queda pendiente: la marca del anime no avanza hasta que se
+            // envíe y se reintenta tras el enfriamiento, sin perderse si
+            // el bot se reinicia con el episodio en cola.
+            if (!item.manual) registrarFallo(ep)
             try {
               await enviarConReintento(recipients[0], {
                 text: `❌ Error enviando *${ep.titulo}* ep *${zeroPad(ep.epNum)}*:\n${err.message}`,
@@ -1028,24 +1073,56 @@ async function procesarCola() {
 // última revisión (registro por revisión en __anime), para no golpear la
 // API con ~47 fichas cada pocos minutos.
 
+// La marca de un anime solo avanza cuando ya no queda nada pendiente de
+// él: el detalle muestra el episodio más reciente con un tipo elegible
+// (sub/lat/cas) y todo evento elegible ya se envió (está en vistos).
+// Shuu puede anunciar el episodio en recently-added antes de que el
+// detalle traiga la versión o los subs en español; si la marca avanzara
+// en ese momento, el episodio quedaría descartado para siempre (Mahou
+// ep. 12, 2026-12-21). Y si avanzara al detectarlo, un reinicio con el
+// episodio en cola (la cola vive en memoria) o un fallo de descarga lo
+// perdería igual, porque nunca se volvería a revisar ese anime.
+// Pasadas 24 h sin tipo elegible se avanza igual para no revisar el
+// mismo anime en cada ciclo indefinidamente.
+export function marcaDebeAvanzar(anime, episodios, eventos, ahora = Date.now(), seenIds = null) {
+  if (seenIds && eventos.some((e) => e.ids.some((id) => !seenIds.has(id)))) return false
+  const latest = Number(anime?.latest_episode)
+  if (!Number.isFinite(latest) || latest <= 0) return true
+  if (eventos.some((e) => Number(e.epNum) === latest)) return true
+  const agregado = Date.parse(anime?.last_added_at || '')
+  return Number.isFinite(agregado) && ahora - agregado > 24 * 60 * 60 * 1000
+}
+
 async function recolectarEventos({ registrarBase = false } = {}) {
   const recientes = await fetchRecientes()
   const state = loadState()
   const conocidos = state.__anime || {}
+  const centralChatId = getCentralChatId(state)
+  const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : null
   const eventos = []
   const vistosAnime = { ...conocidos }
   for (const anime of recientes) {
     const marca = `${anime.last_added_at || ''}|${anime.latest_episode || ''}`
     if (!registrarBase && conocidos[anime.id] === marca) continue
-    vistosAnime[anime.id] = marca
     let episodios = []
     try {
       episodios = await fetchEpisodios(anime.id)
     } catch (err) {
-      console.warn(`[shuu-notify] Episodios de ${anime.slug} fallaron: ${err.message}`)
+      // Sin detalle no se avanza la marca: se reintenta en el próximo ciclo.
+      console.warn(`[shuu-notify] ${new Date().toISOString()} Episodios de ${anime.slug} fallaron: ${err.message}`)
       continue
     }
-    for (const ep of episodios) eventos.push(...eventosDeEpisodio(anime, ep))
+    const eventosAnime = episodios.flatMap((ep) => eventosDeEpisodio(anime, ep))
+    eventos.push(...eventosAnime)
+    if (registrarBase || marcaDebeAvanzar(anime, episodios, eventosAnime, Date.now(), seenIds)) {
+      vistosAnime[anime.id] = marca
+    } else {
+      const latest = episodios.find((ep) => Number(ep.number) === Number(anime.latest_episode))
+      const detalle = latest
+        ? (latest.versions || []).map((v) => `${v.language}[${v.subtitles || ''}]`).join(' ')
+        : 'sin episodio en el detalle'
+      console.log(`[shuu-notify] ${new Date().toISOString()} Marca sin avanzar (pendiente de enviar o sin tipo elegible), se reintenta: ${anime.title} ep ${anime.latest_episode} (${detalle})`)
+    }
   }
   state.__anime = vistosAnime
   saveState(state)
@@ -1066,7 +1143,7 @@ async function checkNuevosEpisodios(_chatId, { throwOnError = false } = {}) {
       global.shuuLastCheckAt = Date.now()
       global.shuuLastError = null
       global.shuuFailStreak = 0
-      console.log(`[shuu-notify] Revisión OK: ${eventos.length} eventos candidatos (central: ${centralChatId})`)
+      console.log(`[shuu-notify] ${new Date().toISOString()} Revisión OK: ${eventos.length} eventos candidatos (central: ${centralChatId})`)
     } catch (err) {
       global.shuuLastCheckAt = Date.now()
       global.shuuLastError = { message: err.message, at: Date.now() }
@@ -1088,6 +1165,7 @@ async function checkNuevosEpisodios(_chatId, { throwOnError = false } = {}) {
       return { skipped: false, queued: 0 }
     }
     const seenSet = new Set(ids)
+    const fallos = loadState().__fallos || {}
     const nuevos = []
     for (const ev of eventos) {
       // Tipos aún no vistos de este episodio: si el subtitulado ya se
@@ -1101,6 +1179,9 @@ async function checkNuevosEpisodios(_chatId, { throwOnError = false } = {}) {
         ids: tiposNuevos.map((t) => `shuu:${ev.animeId}:${ev.season}:${ev.epNum}:${t}`),
       }
       if (global.shuuQueuedIds.has(item.id)) continue
+      const fallo = fallos[item.id]
+      const falloAt = Number(typeof fallo === 'object' ? fallo?.at : fallo)
+      if (Number.isFinite(falloAt) && Date.now() - falloAt < FALLO_COOLDOWN_MS) continue
       nuevos.push(item)
     }
     if (!nuevos.length) return { skipped: false, queued: 0 }
