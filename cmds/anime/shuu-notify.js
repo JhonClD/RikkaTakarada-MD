@@ -23,9 +23,10 @@
 // - Central dinámico como tioanime-notify: el primer grupo activado con
 //   /shuu-start es el central; se descarga y publica solo ahí y la
 //   tarjeta y el documento se reenvían a los demás grupos activados.
-//   Con JID, /shuu-start solo activa el central (regla de CID): si aún
-//   no hay central, ese JID pasa a serlo; los demás grupos se activan
-//   escribiendo el comando dentro de cada grupo.
+//   Con JID, /shuu-start <id_grupo> activa ese grupo desde cualquier
+//   chat, como tio-notify: el primero es el central y los siguientes
+//   reciben reenviado; la confirmación va solo al central. Igual
+//   /shuu-stop <id_grupo>.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
 import fs from 'node:fs'
@@ -1194,6 +1195,12 @@ if (!IS_TEST_RUN) {
 
 // ─── Handler de comandos ──────────────────────────────────────────────────────
 
+// Activación con JID igual que tio-notify (tiostart <id_grupo>): el JID
+// activa ese grupo desde cualquier chat; el primer grupo activado es el
+// central y los siguientes reciben reenviado. La confirmación se manda
+// solo al grupo central, no al chat donde se escribió el comando.
+// Sin argumento, se activa el grupo actual. El ID se acepta con o sin
+// @g.us, con guion y con puntuación pegada.
 function parseGroupTargetId(rawToken) {
   const cleaned = String(rawToken || '').trim().replace(/^[`'"<>]+|[`'"<>.,;]+$/g, '')
   if (!cleaned) return null
@@ -1229,24 +1236,22 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if (invalidToken) {
       return m.reply(`❌ ID de grupo no válido: \`${invalidToken}\`\nUsa un ID de grupo terminado en \`@g.us\` (ej: \`${usedPrefix}shuu-start 120363407005218117@g.us\`).`)
     }
-    const centralActual = getCentralChatId()
-    // Regla de CID: con JID solo se activa el central. Si aún no hay
-    // central, ese JID pasa a serlo; si ya hay, los demás grupos se
-    // activan escribiendo el comando dentro de cada grupo.
-    if (targetGroupId && centralActual && targetGroupId !== centralActual) {
-      return m.reply(`⚠️ Con JID solo se activa el grupo central (\`${centralActual}\`).\nPara sumar otro grupo, escribe *${usedPrefix}shuu-start* dentro de ese grupo: recibirá reenviado lo del central.`)
-    }
     const targetChat = targetGroupId || m.chat
     if (!targetChat.endsWith('@g.us')) {
-      return m.reply(`⚠️ Usa *${usedPrefix}shuu-start* en un grupo o con el JID del grupo central: *${usedPrefix}shuu-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
+      return m.reply(`⚠️ Usa *${usedPrefix}shuu-start* en un grupo o con el JID del grupo: *${usedPrefix}shuu-start 120363407005218117@g.us*\nEl primer grupo activado es el central.`)
     }
     const intervalArg = (Number.isInteger(minutesArg) && minutesArg >= 1 && minutesArg <= 60) ? minutesArg : null
     iniciarNotificador(targetChat, conn, intervalArg)
+    // El central se resuelve DESPUÉS de activar: si este es el primer grupo,
+    // él mismo pasa a ser el central. Como en tio-notify, con JID la
+    // confirmación va solo al central, no al chat del comando.
     const centralChatId = getCentralChatId()
     const esCentral = targetChat === centralChatId
     const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
     const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
 
+    // Base de vistos bajo el central si aún no tiene, como en tio-notify;
+    // un grupo nuevo con central ya existente no marca nada como visto.
     let baseLine = ''
     if (centralChatId && !loadSeen()[centralChatId]) {
       try {
@@ -1265,7 +1270,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
 
     await conn.sendMessage(responseChatId, {
-      text: `✅ *Notificador Shuu activado*${targetChat !== responseChatId ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL} · subtitulado al día, latino/castellano al llegar\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Este grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━${baseLine}\n\n_Usa ${usedPrefix}shuu-stop para detener._`,
+      text: `✅ *Notificador Shuu activado*${targetChat !== responseChatId ? `\n👥 Grupo: \`${targetChat}\`` : ''}\n\n╭━━━━━━〔 📡 〕━━━━━━\n┃ ⏱️ Intervalo: *${getIntervalMin()} min*\n┃ 🇯🇵 ${SOURCE_LABEL} · subtitulado al día, latino/castellano al llegar\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada episodio.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}\n╰━━━━━━━━━━━━━━━━━━${baseLine}\n\n_Usa ${usedPrefix}shuu-stop para detener._`,
     }, quoteOpt)
     return
   }
@@ -1281,6 +1286,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     const eraCentral = targetChat === getCentralChatId()
     detenerNotificador(targetChat)
     const nuevoCentral = getCentralChatId()
+    // Como en tio-notify: con JID la confirmación va solo al central
+    // (al nuevo, si el detenido era el central); sin grupos, al chat.
     const responseChatId = targetGroupId ? (nuevoCentral || m.chat) : m.chat
     const quoteOpt = responseChatId === m.chat ? { quoted: m } : {}
     await conn.sendMessage(responseChatId, {
@@ -1436,7 +1443,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 handler.command = /^(shuu-start|shuu-stop|shuu-status|shuu-check|shuu-queue|shuu-flush|shuu-unblock|shuu-interval|shuu-example)$/i
 handler.tags = ['anime', 'notificaciones']
 handler.help = [
-  'shuu-start [min|JID grupo central]',
+  'shuu-start [min|JID grupo]',
   'shuu-stop [JID grupo]',
   'shuu-status',
   'shuu-check',
