@@ -1,8 +1,9 @@
 // cmds/anime/shuu-notify.js — Notificador de nuevos episodios (Shuu)
 // Molde: re-notify.js / jl-notify.js (comandos shuu-*, cola, vistos,
 // central dinámico con reenvío como tio-notify, imagen del episodio
-// primero con portada MAL/AniList de respaldo, caption limpia con `>`
-// en cada línea y sin emojis,
+// primero con portada MAL/AniList de respaldo, caption en el formato
+// de CID (❀ título / ✰ capítulo con nombre en español / ᗢ tipo /
+// ❒ resolución / ❍ audio(s) / ⊞ sub(s), como re-notify),
 // documento MKV renombrado [[𝗖𝗜𝗗]] con (1080p), orden viejo→nuevo,
 // intervalo x3 de madrugada, aviso al owner tras 5 revisiones fallidas).
 //
@@ -33,6 +34,8 @@ import fsp from 'node:fs/promises'
 import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
 import { execFile } from 'node:child_process'
+import googleTranslatePkg from '@vitalets/google-translate-api'
+const { translate: googleTranslate } = googleTranslatePkg
 
 const SHUU_URL = 'https://api.shuu.tv'
 const ANILIST_URL = 'https://graphql.anilist.co'
@@ -74,6 +77,8 @@ global.shuuLastCheckAt = global.shuuLastCheckAt || 0
 global.shuuLastSent = global.shuuLastSent || null
 global.shuuLastError = global.shuuLastError || null
 global.shuuFailStreak = global.shuuFailStreak || 0
+global.shuuFormatCache = global.shuuFormatCache || new Map()
+global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
 
 // ─── Utilidades base ──────────────────────────────────────────────────────────
 
@@ -347,6 +352,7 @@ export function eventosDeEpisodio(anime, ep) {
     season: ep.season || 1,
     epNum: ep.number,
     episodeTitle: ep.title || null,
+    animeFormat: formatLabel(anime.format),
     // Imagen del episodio primero (como re-notify). latest_thumbnail
     // solo sirve si es de este episodio; si no, sería la de otro.
     thumbnail: ep.thumbnail
@@ -391,11 +397,130 @@ async function fetchEventosRecientesEjemplo(limit = 10) {
   return seleccion
 }
 
-// Caption limpia como jl-notify: solo título + episodio, `>` en cada
-// línea y sin emojis. La variante (Subtitulado/Latino/Castellano) va en
-// la línea del episodio para distinguir el evento.
-export function buildCaption(ep) {
-  return `> *${cleanTitle(ep.titulo, ep.epNum) || ep.titulo}*\n> Episodio ${zeroPad(ep.epNum)} · ${etiquetaEvento(ep.tipos)}`
+// Tipo (TV/TV Short/ONA…), como re-notify: la ficha de Shuu
+// (GET /api/anime/<id>) trae el formato de AniList (format:"TV");
+// si no viene, se pide a la API de AniList por ID. Sin dato, la
+// línea se omite. Caché por anime (solo positivos: un fallo
+// transitorio se reintenta en el siguiente episodio).
+const FORMAT_LABELS = {
+  TV: 'TV', TV_SHORT: 'TV Short', ONA: 'ONA', OVA: 'OVA',
+  MOVIE: 'Movie', SPECIAL: 'Special', MUSIC: 'Music',
+}
+
+export function formatLabel(format) {
+  return FORMAT_LABELS[String(format || '').trim().toUpperCase()] || null
+}
+
+async function fetchAnimeFormat(ep) {
+  if (ep.animeFormat) return ep.animeFormat
+  const key = String(ep.animeId || ep.anilistId || '')
+  if (key && global.shuuFormatCache.has(key)) return global.shuuFormatCache.get(key)
+  let label = null
+  if (ep.animeId) {
+    try {
+      const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(ep.animeId)}`, {
+        headers: { accept: 'application/json' },
+        responseType: 'json',
+        timeout: 10_000,
+      })
+      label = formatLabel(data?.format)
+    } catch (_) {}
+  }
+  if (!label && ep.anilistId) {
+    try {
+      const res = await fetch(ANILIST_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': UA },
+        body: JSON.stringify({
+          query: 'query ($id: Int) { Media(id: $id, type: ANIME) { format } }',
+          variables: { id: Number(ep.anilistId) },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        label = formatLabel(data?.data?.Media?.format)
+      }
+    } catch (_) {}
+  }
+  if (label && key) global.shuuFormatCache.set(key, label)
+  return label
+}
+
+// Nombre del capítulo en español (orden de CID), como re-notify:
+// mismo traductor que search-animeinfo.js
+// (@vitalets/google-translate-api, gratis), con MyMemory de respaldo
+// y el original si todo falla. Caché en memoria. El título genérico
+// («Episode 12») se descarta y queda solo el número.
+export function tituloCapituloUtil(title) {
+  const t = String(title || '').trim()
+  if (!t || /^(?:episode|episodio|cap[ií]tulo|capitulo)\s*\d+$/i.test(t)) return null
+  return t
+}
+
+export async function traducirTituloCapitulo(title) {
+  const original = tituloCapituloUtil(title)
+  if (!original) return null
+  const cache = global.shuuEpisodeTitleEsCache
+  if (cache.has(original)) return cache.get(original)
+  let resultado = null
+  try {
+    const res = await googleTranslate(original, { to: 'es', from: 'auto' })
+    resultado = String(res?.text || '').trim() || null
+  } catch (err) {
+    console.warn(`[shuu-notify] Google Translate falló para «${original}»: ${err.message}`)
+  }
+  if (!resultado) {
+    try {
+      const data = await httpGet(
+        `https://api.mymemory.translated.net/get?q=${encodeURIComponent(original)}&langpair=en|es`,
+        { headers: { accept: 'application/json' }, responseType: 'json', timeout: 8000 },
+      )
+      if (data?.responseStatus === 200 && data?.responseData?.translatedText) {
+        resultado = String(data.responseData.translatedText).trim() || null
+      }
+    } catch (err) {
+      console.warn(`[shuu-notify] MyMemory falló para «${original}»: ${err.message}`)
+    }
+  }
+  resultado = resultado || original
+  if (cache.size >= 300) cache.delete(cache.keys().next().value)
+  cache.set(original, resultado)
+  return resultado
+}
+
+// Caption de la tarjeta, formato exacto de CID (como re-notify).
+// Audios/subs son los que lleva el MKV (japonés/latino/castellano,
+// inglés solo si no hay ninguno de esos; subs es-419/es-ES), con
+// singular/plural según cantidad. Sin nombre de capítulo queda solo
+// el número; sin tipo/audios/subs se omite la línea.
+export function buildCaption(ep, { episodeTitle = null, animeFormat = null } = {}) {
+  const titulo = cleanTitle(ep.titulo, ep.epNum) || ep.titulo
+  const nombreCapitulo = tituloCapituloUtil(episodeTitle || ep.episodeTitleEs)
+  const tipo = animeFormat || ep.animeFormat || null
+  const langs = new Set((ep.langs?.length
+    ? ep.langs
+    : (ep.versions || []).map((v) => v.language)
+  ).map((l) => String(l || '').toLowerCase()))
+  const audios = [
+    langs.has('ja') ? 'japonés' : null,
+    langs.has('es-419') ? 'latino' : null,
+    langs.has('es-es') ? 'castellano' : null,
+  ].filter(Boolean)
+  if (!audios.length && langs.has('en')) audios.push('inglés')
+  const subsCsv = (ep.versions || []).map((v) => String(v.subtitles || '')).join(',')
+  const subsLangs = ep.subsLangs?.length
+    ? ep.subsLangs
+    : ['es-419', 'es-es'].filter((l) => new RegExp(`(?:^|,)${l.replace('-', '_')}(?:,|$)`, 'i').test(subsCsv))
+  const subs = subsLangs.map((l) => (String(l).toLowerCase() === 'es-es' ? 'español castellano' : 'español latino'))
+  return [
+    `> ❀ ᴛíᴛᴜʟᴏ » ${titulo}`,
+    `> ✰ ᴄᴀᴘɪᴛᴜʟᴏ » ${Number(ep.epNum)}${nombreCapitulo ? ` | ${nombreCapitulo}` : ''}`,
+    tipo ? `> ᗢ ᴛɪᴘᴏ » ${tipo}` : null,
+    '> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *1080p*',
+    audios.length ? `> ❍ ${audios.length > 1 ? 'ᴀᴜᴅɪᴏs' : 'ᴀᴜᴅɪᴏ'} » ${audios.join(' · ')}` : null,
+    subs.length ? `> ⊞ ${subs.length > 1 ? 'sᴜʙs' : 'sᴜʙ'} » ${subs.join(' · ')}` : null,
+  ].filter(Boolean).join('\n')
 }
 
 // ─── Imagen tarjeta: episodio primero, MAL/AniList de respaldo ──────────────
@@ -767,7 +892,13 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     console.warn(`[shuu-notify] No se pudo obtener la imagen de ${ep.titulo}: ${err.message}`)
   }
 
-  const caption = buildCaption(ep)
+  // Tarjeta en el formato de CID: nombre del capítulo en español y
+  // tipo (TV/TV Short/ONA…) como re-notify, en paralelo y con caché.
+  const [episodeTitleEs, animeFormat] = await Promise.all([
+    traducirTituloCapitulo(ep.episodeTitle).catch(() => tituloCapituloUtil(ep.episodeTitle)),
+    fetchAnimeFormat(ep).catch(() => null),
+  ])
+  const caption = buildCaption(ep, { episodeTitle: episodeTitleEs, animeFormat })
   const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
   guardarEstado()
