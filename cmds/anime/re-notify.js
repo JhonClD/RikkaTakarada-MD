@@ -221,11 +221,8 @@ async function reenviarConReintento(chatId, mensajeCentral) {
 // Crunchy-automatic: envío directo de esa parte a ese grupo.
 // `entregados` (Set de chatId) y `centralMsg` viven en el ítem de la cola
 // para que un reintento no duplique lo que ya llegó.
-async function entregarParte(recipients, contenido, estadoParte) {
-  const centralChatId = recipients[0]
-  const fallidos = []
-  for (const chatId of recipients) {
-    if (estadoParte.entregados.has(chatId)) continue
+async function entregarParteA(centralChatId, chatId, contenido, estadoParte) {
+    if (estadoParte.entregados.has(chatId)) return null
     try {
       if (chatId === centralChatId) {
         if (!estadoParte.centralMsg) {
@@ -244,8 +241,19 @@ async function entregarParte(recipients, contenido, estadoParte) {
         await enviarConReintento(chatId, contenido)
       }
       estadoParte.entregados.add(chatId)
+      return null
     } catch (err) {
-      fallidos.push({ chatId, err })
+      return { chatId, err }
+    }
+}
+
+async function entregarParte(recipients, contenido, estadoParte) {
+  const centralChatId = recipients[0]
+  const fallidos = []
+  for (const chatId of recipients) {
+    const fallo = await entregarParteA(centralChatId, chatId, contenido, estadoParte)
+    if (fallo) {
+      fallidos.push(fallo)
       // Sin publicación en el central no se sube directo a los demás:
       // se reintenta la parte entera desde la cola.
       if (chatId === centralChatId) break
@@ -888,7 +896,9 @@ async function enviarEpisodio(recipients, ep, item = {}) {
   const episodeTitleEs = episodeTitle ? await traducirTituloCapitulo(episodeTitle).catch(() => episodeTitle) : null
   const caption = buildCaption({ titulo, epNum, episodeTitle: episodeTitleEs, animeFormat, audio, subs })
   const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
-  fallidos.push(...await entregarParte(recipients, tarjeta, estadoTarjeta))
+  // Portada como tio-notify: primero solo al central, antes de descargar;
+  // a cada receptor le llega reenviada justo antes de su documento.
+  fallidos.push(...await entregarParte([centralChatId], tarjeta, estadoTarjeta))
   guardarEstado()
   if (fallidos.some((f) => f.chatId === centralChatId)) {
     throw fallidos.find((f) => f.chatId === centralChatId).err
@@ -918,13 +928,24 @@ async function enviarEpisodio(recipients, ep, item = {}) {
       sizeMB = Number(((await fsp.stat(videoPath)).size / 1024 / 1024).toFixed(1))
       let jpegThumbnail
       try { jpegThumbnail = await jpegThumbnailLibrary.createJpegThumbnail(videoPath) } catch (_) {}
-      fallidos.push(...await entregarParte(recipients, {
+      const documento = {
         document: { url: videoPath },
         fileName,
         mimetype: 'video/x-matroska',
         jpegThumbnail,
-      }, estadoDocumento))
-      guardarEstado()
+      }
+      // Grupo por grupo como tio-notify: al receptor primero la portada
+      // reenviada y enseguida el documento reenviado.
+      for (const chatId of recipients) {
+        if (chatId !== centralChatId) {
+          const falloTarjeta = await entregarParteA(centralChatId, chatId, tarjeta, estadoTarjeta)
+          if (falloTarjeta) fallidos.push(falloTarjeta)
+          guardarEstado()
+        }
+        const falloDocumento = await entregarParteA(centralChatId, chatId, documento, estadoDocumento)
+        if (falloDocumento) fallidos.push(falloDocumento)
+        guardarEstado()
+      }
     } catch (err) {
       console.warn(`[re-notify] Descarga falló para ${titulo} ep ${epNum}: ${err.message}`)
     } finally {
