@@ -34,7 +34,9 @@
 //   shuu-all (shuu_all_sent.json) y los que ya están en vistos del
 //   central, sin marcar vistos del notificador (la detección de
 //   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
-//   muestra el avance. Por ahora envía SOLO al chat donde se invoca
+//   muestra el avance. Solo manda la tarjeta inicial de temporada
+//   (con sinopsis) y luego los documentos, sin tarjeta por capítulo
+//   (orden de CID 2026-12-23). Por ahora envía SOLO al chat donde se invoca
 //   (SHUU_ALL_REPARTIR = false, orden de CID 2026-12-23 para probar
 //   y mejorar); al ponerlo en true, desde el central repartirá a
 //   los receptores como un episodio nuevo.
@@ -916,7 +918,10 @@ async function descargarEpisodio(ep, destPath) {
 
 // ─── Envío de episodios y cola ────────────────────────────────────────────────
 
-async function enviarEpisodio(recipients, ep, item = {}) {
+// opciones.sinTarjeta: solo documento, sin tarjeta por capítulo
+// (/shuu-all, orden de CID 2026-12-23: solo la tarjeta inicial de
+// temporada). El notificador y /shuu-example van sin la opción.
+async function enviarEpisodio(recipients, ep, item = {}, opciones = {}) {
   const centralChatId = recipients[0]
   item.centralMessages ||= { tarjeta: null, documento: null }
   item.entregados ||= { tarjeta: [], documento: [] }
@@ -935,7 +940,10 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     item.entregados.documento = [...estadoDocumento.entregados]
   }
   const fallidos = []
+  const sinTarjeta = opciones.sinTarjeta === true
 
+  let tarjeta = null
+  if (!sinTarjeta) {
   // Imagen del episodio primero (como re-notify); respaldo portada
   // MAL/AniList y por último la portada de Shuu.
   let coverBuffer = null
@@ -965,13 +973,14 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     fetchAnimeFormat(ep).catch(() => null),
   ])
   const caption = buildCaption(ep, { episodeTitle: episodeTitleEs, animeFormat })
-  const tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
+  tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   // Portada como tio-notify: primero solo al central, antes de descargar;
   // a cada receptor le llega reenviada justo antes de su documento.
   fallidos.push(...await entregarParte([centralChatId], tarjeta, estadoTarjeta))
   guardarEstado()
   if (fallidos.some((f) => f.chatId === centralChatId)) {
     throw fallidos.find((f) => f.chatId === centralChatId).err
+  }
   }
 
   let sizeMB = 0
@@ -998,7 +1007,7 @@ async function enviarEpisodio(recipients, ep, item = {}) {
     // reenviada y enseguida el documento reenviado. El central va
     // primero para que exista el mensaje a reenviar.
     for (const chatId of recipients) {
-      if (chatId !== centralChatId) {
+      if (!sinTarjeta && chatId !== centralChatId) {
         const falloTarjeta = await entregarParteA(centralChatId, chatId, tarjeta, estadoTarjeta)
         if (falloTarjeta) fallidos.push(falloTarjeta)
         guardarEstado()
@@ -1322,7 +1331,7 @@ async function procesarShuuAll(job) {
       job.actual = ep.epNum
       global.shuuAllSending = true
       try {
-        await enviarEpisodio(recipients, ep, {})
+        await enviarEpisodio(recipients, ep, {}, { sinTarjeta: true })
         const sent = loadAllSent()
         sent[sentKey] = sent[sentKey] || []
         const epKey = `${ep.season || 1}:${ep.epNum}`
