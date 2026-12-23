@@ -100,6 +100,7 @@ global.shuuAllJobs = global.shuuAllJobs || new Map() // chat -> job /shuu-all
 global.shuuAllSending = global.shuuAllSending || false
 global.shuuFormatCache = global.shuuFormatCache || new Map()
 global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
+global.shuuSynopsisEsCache = global.shuuSynopsisEsCache || new Map()
 
 // ─── Utilidades base ──────────────────────────────────────────────────────────
 
@@ -1129,19 +1130,150 @@ const loadAllSent = () => loadJson(ALL_SENT_FILE, {})
 const saveAllSent = (data) => saveJson(ALL_SENT_FILE, data)
 
 async function fetchAnimeShuu(texto) {
+  let anime = null
   if (/^\d+$/.test(texto)) {
     const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(texto)}`, {
       headers: { accept: 'application/json' },
       responseType: 'json',
     }).catch(() => null)
-    const anime = data?.item || data
+    anime = data?.item || data
     return anime?.id ? anime : null
   }
   const data = await httpGet(`${SHUU_URL}/api/anime?search=${encodeURIComponent(texto)}&limit=5`, {
     headers: { accept: 'application/json' },
     responseType: 'json',
   })
-  return (Array.isArray(data?.items) ? data.items : [])[0] || null
+  anime = (Array.isArray(data?.items) ? data.items : [])[0] || null
+  if (!anime?.id) return null
+  // La búsqueda solo trae id/título/portada/año/estado; la ficha
+  // (GET /api/anime/<id>) trae además description (sinopsis en
+  // inglés), format, season/seasonYear, episodesTotal, genres y
+  // averageScore para la tarjeta inicial. Si la ficha falla, se
+  // sigue con lo de la búsqueda.
+  const ficha = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(anime.id)}`, {
+    headers: { accept: 'application/json' },
+    responseType: 'json',
+    timeout: 10_000,
+  }).catch(() => null)
+  const detalle = ficha?.item || ficha
+  return detalle?.id ? { ...anime, ...detalle } : anime
+}
+
+// ─── Tarjeta inicial de /shuu-all ─────────────────────────────────────────────
+// Caption rica con la ficha de Shuu: tipo/estado/año, resolución,
+// audios/subs de los capítulos a enviar, géneros y sinopsis en
+// español (la de Shuu viene en inglés: se traduce con el mismo
+// traductor del nombre de capítulo, Google con MyMemory de
+// respaldo, recortada antes para no mandar un muro de texto).
+
+const ESTADO_LABELS = {
+  FINISHED: 'Finalizado', RELEASING: 'En emisión',
+  NOT_YET_RELEASED: 'Próximamente', CANCELLED: 'Cancelado', HIATUS: 'En pausa',
+}
+
+const GENERO_ES = {
+  Action: 'Acción', Adventure: 'Aventura', Comedy: 'Comedia', Drama: 'Drama',
+  Ecchi: 'Ecchi', Fantasy: 'Fantasía', Horror: 'Terror', 'Mahou Shoujo': 'Mahou Shoujo',
+  Mecha: 'Mecha', Music: 'Música', Mystery: 'Misterio', Psychological: 'Psicológico',
+  Romance: 'Romance', 'Sci-Fi': 'Ciencia ficción', 'Slice of Life': 'Recuentos de la vida',
+  Sports: 'Deportes', Supernatural: 'Sobrenatural', Thriller: 'Suspenso',
+}
+
+export function limpiarSinopsis(texto) {
+  return String(texto || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\(\s*Source:[^)]*\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Recorte sin cortar feo: última frase completa que quepa; si no
+// hay, última palabra completa con «…».
+export function recortarSinopsis(texto, max = 380) {
+  const limpio = limpiarSinopsis(texto)
+  if (limpio.length <= max) return limpio
+  const corte = limpio.slice(0, max)
+  const frase = Math.max(corte.lastIndexOf('. '), corte.lastIndexOf('! '), corte.lastIndexOf('? '))
+  if (frase >= max * 0.5) return corte.slice(0, frase + 1)
+  const palabra = corte.lastIndexOf(' ')
+  return `${corte.slice(0, palabra > 0 ? palabra : max).trim()}…`
+}
+
+export async function traducirSinopsis(description) {
+  const original = recortarSinopsis(description)
+  if (!original) return null
+  const cache = global.shuuSynopsisEsCache
+  if (cache.has(original)) return cache.get(original)
+  let resultado = null
+  try {
+    const res = await Promise.race([
+      googleTranslate(original, { to: 'es', from: 'auto' }),
+      sleep(12_000).then(() => { throw new Error('timeout') }),
+    ])
+    resultado = String(res?.text || '').trim() || null
+  } catch (err) {
+    console.warn(`[shuu-all] Google Translate falló para la sinopsis: ${err.message}`)
+  }
+  if (!resultado) {
+    try {
+      const data = await httpGet(
+        `https://api.mymemory.translated.net/get?q=${encodeURIComponent(original)}&langpair=en|es`,
+        { headers: { accept: 'application/json' }, responseType: 'json', timeout: 8000 },
+      )
+      if (data?.responseStatus === 200 && data?.responseData?.translatedText) {
+        resultado = String(data.responseData.translatedText).trim() || null
+      }
+    } catch (err) {
+      console.warn(`[shuu-all] MyMemory falló para la sinopsis: ${err.message}`)
+    }
+  }
+  // Solo se cachea la traducción lograda: si ambos traductores
+  // fallan (p. ej. 429), se muestra el original recortado y se
+  // reintenta en el próximo /shuu-all.
+  if (!resultado) return original
+  resultado = recortarSinopsis(resultado)
+  if (cache.size >= 300) cache.delete(cache.keys().next().value)
+  cache.set(original, resultado)
+  return resultado
+}
+
+export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs = null } = {}) {
+  const eventos = Array.isArray(plan?.eventos) ? plan.eventos : []
+  const langs = new Set(eventos.flatMap((e) => e.langs || []))
+  const audios = [
+    langs.has('ja') ? 'japonés' : null,
+    langs.has('es-419') ? 'latino' : null,
+    langs.has('es-es') ? 'castellano' : null,
+  ].filter(Boolean)
+  if (!audios.length && langs.has('en')) audios.push('inglés')
+  const subsLangs = [...new Set(eventos.flatMap((e) => e.subsLangs || []))]
+  const subs = subsLangs.map((l) => (String(l).toLowerCase() === 'es-es' ? 'español castellano' : 'español latino'))
+  const calidades = eventos
+    .flatMap((e) => (e.versions || []).map((v) => parseInt(v.quality, 10)))
+    .filter((n) => Number.isFinite(n) && n > 0)
+  const resolucion = calidades.length ? `${Math.max(...calidades)}p` : '1080p'
+  const tipoEstado = [
+    formatLabel(anime.format),
+    ESTADO_LABELS[String(anime.status || '').trim().toUpperCase()] || null,
+    anime.seasonYear || anime.year || null,
+  ].filter(Boolean).join(' · ')
+  const generos = (Array.isArray(anime.genres) ? anime.genres : [])
+    .map((g) => GENERO_ES[g] || g).filter(Boolean)
+  const score = Number(anime.averageScore)
+  const sinopsis = sinopsisEs ? recortarSinopsis(sinopsisEs) : null
+  return [
+    `> ❀ ᴛíᴛᴜʟᴏ » ${anime.title}`,
+    `> ✰ ᴄᴀᴘíᴛᴜʟᴏs » *${eventos.length}* por enviar de ${plan.total}${plan.saltados ? ` (${plan.saltados} ya enviados, se saltan)` : ''}${plan.sinTipo?.length ? ` · ${plan.sinTipo.length} sin subs/doblaje` : ''}`,
+    tipoEstado ? `> ᗢ ᴛɪᴘᴏ » ${tipoEstado}` : null,
+    `> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *${resolucion}*`,
+    audios.length ? `> ❍ ${audios.length > 1 ? 'ᴀᴜᴅɪᴏs' : 'ᴀᴜᴅɪᴏ'} » ${audios.join(' · ')}` : null,
+    subs.length ? `> ⊞ ${subs.length > 1 ? 'sᴜʙs' : 'sᴜʙ'} » ${subs.join(' · ')}` : null,
+    generos.length ? `> ✧ ɢéɴᴇʀᴏs » ${generos.join(' · ')}` : null,
+    Number.isFinite(score) && score > 0 ? `> ✩ ᴘᴜɴᴛᴜᴀᴄɪóɴ » ${(score / 10).toFixed(1)}/10` : null,
+    sinopsis ? `> ❖ sɪɴᴏᴘsɪs » ${sinopsis}` : null,
+    `> ✦ En orden, de a uno. Cancela con *${usedPrefix}shuu-all stop*`,
+  ].filter(Boolean).join('\n')
 }
 
 // Plan puro de /shuu-all: episodios en orden con tipo elegible,
@@ -1647,11 +1779,8 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       fallos: [], actual: null, cancelado: false,
     }
     global.shuuAllJobs.set(m.chat, job)
-    const aviso = [
-      `> ❀ ᴛíᴛᴜʟᴏ » ${anime.title}`,
-      `> ✰ ᴄᴀᴘíᴛᴜʟᴏs » *${plan.eventos.length}* por enviar de ${plan.total}${plan.saltados ? ` (${plan.saltados} ya enviados, se saltan)` : ''}${plan.sinTipo.length ? ` · ${plan.sinTipo.length} sin subs/doblaje` : ''}`,
-      `> ✦ En orden, de a uno. Cancela con *${usedPrefix}shuu-all stop*`,
-    ].join('\n')
+    const sinopsisEs = await traducirSinopsis(anime.description).catch(() => null)
+    const aviso = buildShuuAllCaption(anime, plan, { usedPrefix, sinopsisEs })
     const cover = urlAbsolutaShuu(anime.coverImage || anime.cover_image)
     if (cover) {
       await conn.sendMessage(m.chat, { image: { url: cover }, caption: aviso }, { quoted: m })
