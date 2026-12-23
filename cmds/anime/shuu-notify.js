@@ -36,10 +36,13 @@
 //   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
 //   muestra el avance. Solo manda la tarjeta inicial de temporada
 //   (con sinopsis) y luego los documentos, sin tarjeta por capítulo
-//   (orden de CID 2026-12-23). Por ahora envía SOLO al chat donde se invoca
-//   (SHUU_ALL_REPARTIR = false, orden de CID 2026-12-23 para probar
-//   y mejorar); al ponerlo en true, desde el central repartirá a
-//   los receptores como un episodio nuevo.
+//   (orden de CID 2026-12-23). Desde el central va en modo «central
+//   primero, luego reenvía» (orden de CID 2026-12-23, tras probar el
+//   modo solo-chat): descarga y envía TODOS los capítulos al central
+//   primero guardando la referencia de cada documento, y al terminar
+//   reenvía portada + documentos a cada receptor sin volver a
+//   descargar. Fuera del central sigue solo a ese chat, sin reparto.
+//   El registro de enviados es por grupo, así re-ejecutar no duplica.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
 import fs from 'node:fs'
@@ -1127,16 +1130,30 @@ async function procesarCola() {
 // cola, así un estreno no queda detrás de una temporada completa ni
 // se descarga en paralelo.
 
-// Por orden de CID (2026-12-23): mientras se prueba y mejora,
-// /shuu-all envía SOLO al chat donde se invoca, aunque sea el
-// central. Poner en true para reactivar el reparto central→
-// receptores cuando CID lo ordene.
-const SHUU_ALL_REPARTIR = false
+// Reparto de /shuu-all activado por orden de CID (2026-12-23) solo
+// en modo «central primero, luego reenvía»: invocado en el central,
+// primero se carga la temporada completa ahí y después se reenvía a
+// los receptores. Fuera del central no hay reparto: solo ese chat.
 
 const ALL_DELAY_MS = 15_000
 
 const loadAllSent = () => loadJson(ALL_SENT_FILE, {})
 const saveAllSent = (data) => saveJson(ALL_SENT_FILE, data)
+
+// Registro de enviados por grupo (clave "chat:animeId" → ["temp:núm"]):
+// cada grupo lleva lo suyo, así un receptor que ya tenía capítulos los
+// salta en el reenvío y re-ejecutar /shuu-all no duplica en ninguno.
+function sentKeysDe(chatId, animeId) {
+  return new Set(loadAllSent()[`${chatId}:${animeId}`] || [])
+}
+
+function registrarAllSent(chatId, animeId, epKey) {
+  const sent = loadAllSent()
+  const key = `${chatId}:${animeId}`
+  sent[key] = sent[key] || []
+  if (!sent[key].includes(epKey)) sent[key].push(epKey)
+  saveAllSent(sent)
+}
 
 async function fetchAnimeShuu(texto) {
   let anime = null
@@ -1247,7 +1264,7 @@ export async function traducirSinopsis(description) {
   return resultado
 }
 
-export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs = null } = {}) {
+export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs = null, receptores = 0 } = {}) {
   const eventos = Array.isArray(plan?.eventos) ? plan.eventos : []
   const langs = new Set(eventos.flatMap((e) => e.langs || []))
   const audios = [
@@ -1281,6 +1298,7 @@ export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs 
     generos.length ? `> ✧ ɢéɴᴇʀᴏs » ${generos.join(' · ')}` : null,
     Number.isFinite(score) && score > 0 ? `> ✩ ᴘᴜɴᴛᴜᴀᴄɪóɴ » ${(score / 10).toFixed(1)}/10` : null,
     sinopsis ? `> ❖ sɪɴᴏᴘsɪs » ${sinopsis}` : null,
+    receptores > 0 ? `> ✦ Primero al central y luego reenvío a *${receptores}* grupo${receptores === 1 ? '' : 's'}.` : null,
     `> ✦ En orden, de a uno. Cancela con *${usedPrefix}shuu-all stop*`,
   ].filter(Boolean).join('\n')
 }
@@ -1309,6 +1327,23 @@ export function planShuuAll(anime, episodios, seenIds = new Set(), sentKeys = ne
   return { total: ordenados.length, eventos, saltados, sinTipo }
 }
 
+// Plan por grupo para el modo «central primero, luego reenvía»: cada
+// grupo (central y receptores) salta lo que ya tiene según su propio
+// registro, además de lo ya enviado por el notificador (seenIds, que
+// los receptores ya recibieron reenviado en su momento).
+export function planShuuAllGrupos(anime, episodios, seenIds = new Set(), sentKeysPorChat = {}) {
+  const porChat = {}
+  let total = 0
+  let sinTipo = []
+  for (const [chatId, sentKeys] of Object.entries(sentKeysPorChat)) {
+    const plan = planShuuAll(anime, episodios, seenIds, sentKeys)
+    porChat[chatId] = plan
+    total = plan.total
+    sinTipo = plan.sinTipo
+  }
+  return { total, sinTipo, porChat }
+}
+
 async function esperarTurnoShuuAll(job) {
   while (!job.cancelado && (global.shuuQueueRunning || global.shuuEpisodeQueue.length)) {
     if (!global.shuuQueueRunning && global.shuuEpisodeQueue.length) {
@@ -1318,12 +1353,24 @@ async function esperarTurnoShuuAll(job) {
   }
 }
 
+// Modo «central primero, luego reenvía» (orden de CID 2026-12-23):
+// fase 1 descarga y envía todos los capítulos al chat invocante (el
+// central) guardando la referencia de cada documento; fase 2, por
+// cada receptor, portada con sinopsis y reenvío manual de cada
+// documento en orden, sin volver a descargar. Fuera del central no
+// hay receptores y queda solo la fase 1, como antes.
 async function procesarShuuAll(job) {
-  const { anime, eventos, recipients } = job
-  // Registro por chat invocante, no por central: la prueba en un
-  // chat no bloquea envíos futuros de la misma temporada a otros.
-  const sentKey = `${job.chat}:${anime.id}`
+  const { anime, eventos } = job
+  const epKeyDe = (ep) => `${ep.season || 1}:${ep.epNum}`
+  const cederTurno = () => {
+    if (global.shuuEpisodeQueue.length) {
+      procesarCola().catch((err) => console.error(`[shuu-notify] Error en cola: ${err.message}`))
+    }
+  }
   try {
+    // ── Fase 1: central ──────────────────────────────────────────
+    job.fase = 'central'
+    job.grupoActual = job.chat
     for (const ep of eventos) {
       if (job.cancelado) break
       await esperarTurnoShuuAll(job)
@@ -1331,15 +1378,16 @@ async function procesarShuuAll(job) {
       job.actual = ep.epNum
       global.shuuAllSending = true
       try {
-        await enviarEpisodio(recipients, ep, {}, { sinTarjeta: true })
-        const sent = loadAllSent()
-        sent[sentKey] = sent[sentKey] || []
-        const epKey = `${ep.season || 1}:${ep.epNum}`
-        if (!sent[sentKey].includes(epKey)) sent[sentKey].push(epKey)
-        saveAllSent(sent)
+        const item = {}
+        await enviarEpisodio([job.chat], ep, item, { sinTarjeta: true })
+        // Referencia del documento ya publicado en el central: es lo
+        // que se reenvía a los receptores en la fase 2.
+        job.centralDocs.push({ ep, epKey: epKeyDe(ep), msg: item.centralMessages?.documento || null })
+        registrarAllSent(job.chat, anime.id, epKeyDe(ep))
         job.enviados++
       } catch (err) {
         job.fallos.push(ep.epNum)
+        job.fallosCentralKeys.add(epKeyDe(ep))
         console.error(`[shuu-all] ${anime.title} ep ${ep.epNum} falló: ${err.message}`)
         await enviarConReintento(job.chat, {
           text: `> ❌ Capítulo *${zeroPad(ep.epNum)}* falló: ${err.message.slice(0, 180)}\n> Sigo con el siguiente.`,
@@ -1347,19 +1395,95 @@ async function procesarShuuAll(job) {
       } finally {
         global.shuuAllSending = false
       }
-      // Turno al notificador si llegó un episodio nuevo mientras tanto.
-      if (global.shuuEpisodeQueue.length) {
-        procesarCola().catch((err) => console.error(`[shuu-notify] Error en cola: ${err.message}`))
-      }
+      cederTurno()
       if (!job.cancelado) await sleep(ALL_DELAY_MS)
+    }
+
+    // ── Fase 2: reenvío a receptores ─────────────────────────────
+    if (!job.cancelado && job.receptores.length) {
+      job.fase = 'reenvío'
+      for (const chatId of job.receptores) {
+        if (job.cancelado) break
+        const pendientes = (job.planesPorChat[chatId]?.eventos || [])
+          // Lo que falló en el central en esta corrida no se intenta
+          // por receptor: se reintenta entero en el próximo /shuu-all.
+          .filter((ep) => !job.fallosCentralKeys.has(epKeyDe(ep)))
+        if (!pendientes.length) continue
+        job.grupoActual = chatId
+        job.actual = null
+        await esperarTurnoShuuAll(job)
+        if (job.cancelado) break
+        // Portada con sinopsis primero, como en el central, con los
+        // conteos de este grupo (lo que ya tenía se salta).
+        const planGrupo = job.planesPorChat[chatId]
+        const aviso = buildShuuAllCaption(anime, { ...planGrupo, eventos: pendientes }, {
+          usedPrefix: job.usedPrefix, sinopsisEs: job.sinopsisEs,
+        })
+        global.shuuAllSending = true
+        try {
+          if (job.cover) {
+            await enviarConReintento(chatId, { image: { url: job.cover }, caption: aviso })
+              .catch(() => enviarConReintento(chatId, { text: aviso }))
+          } else {
+            await enviarConReintento(chatId, { text: aviso })
+          }
+        } catch (err) {
+          console.warn(`[shuu-all] Portada a ${chatId} falló: ${err.message}`)
+        } finally {
+          global.shuuAllSending = false
+        }
+        for (const ep of pendientes) {
+          if (job.cancelado) break
+          await esperarTurnoShuuAll(job)
+          if (job.cancelado) break
+          job.actual = ep.epNum
+          const doc = job.centralDocs.find((d) => d.epKey === epKeyDe(ep))
+          global.shuuAllSending = true
+          try {
+            if (doc?.msg) {
+              try {
+                // Reenvío manual sin marca «Reenviado», el mismo
+                // mecanismo de entregarParteA.
+                await reenviarConReintento(chatId, doc.msg)
+              } catch (err) {
+                if (ES_ERROR_CONEXION.test(err.message)) throw err
+                // Respaldo como entregarParteA (envío directo): el
+                // archivo temporal ya se borró, así que toca
+                // descargar de nuevo solo para este grupo.
+                console.warn(`[shuu-all] Reenvío a ${chatId} no disponible; envío directo: ${err.message}`)
+                await enviarEpisodio([chatId], ep, {}, { sinTarjeta: true })
+              }
+            } else {
+              // El central ya lo tenía de una corrida anterior y no
+              // hay referencia que reenviar: envío directo a este grupo.
+              await enviarEpisodio([chatId], ep, {}, { sinTarjeta: true })
+            }
+            registrarAllSent(chatId, anime.id, epKeyDe(ep))
+            job.reenviados++
+          } catch (err) {
+            job.fallosReenvio.push(ep.epNum)
+            console.error(`[shuu-all] Reenvío ${anime.title} ep ${ep.epNum} a ${chatId} falló: ${err.message}`)
+            await enviarConReintento(job.chat, {
+              text: `> ❌ Reenvío del capítulo *${zeroPad(ep.epNum)}* a un grupo falló: ${err.message.slice(0, 180)}\n> Sigo con el siguiente.`,
+            }).catch(() => {})
+          } finally {
+            global.shuuAllSending = false
+          }
+          cederTurno()
+          if (!job.cancelado) await sleep(ALL_DELAY_MS)
+        }
+      }
     }
   } finally {
     global.shuuAllSending = false
     global.shuuAllJobs.delete(job.chat)
   }
+  const parteReenvio = job.receptores.length
+    ? `, reenviados *${job.reenviados}* a *${job.receptores.length}* grupo${job.receptores.length === 1 ? '' : 's'}${job.fallosReenvio.length ? `, fallaron reenvíos: ${job.fallosReenvio.join(', ')}` : ''}`
+    : ''
   const resumen = job.cancelado
-    ? `> 🛑 Cola cancelada. Enviados *${job.enviados}*, saltados *${job.saltados}*.`
-    : `> ✅ Listo: *${anime.title}* — enviados *${job.enviados}*, saltados *${job.saltados}*${job.sinTipo.length ? `, sin subs/doblaje: ${job.sinTipo.join(', ')}` : ''}${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}.`
+    ? `> 🛑 Cola cancelada. Enviados *${job.enviados}*, saltados *${job.saltados}*${parteReenvio}.`
+    : `> ✅ Listo: *${anime.title}* — enviados *${job.enviados}*, saltados *${job.saltados}*${parteReenvio}${job.sinTipo.length ? `, sin subs/doblaje: ${job.sinTipo.join(', ')}` : ''}${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}.`
   await enviarConReintento(job.chat, { text: resumen }).catch(() => {})
 }
 
@@ -1750,12 +1874,15 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       const job = global.shuuAllJobs.get(m.chat)
       if (!job) return m.reply('> ℹ️ No hay cola de shuu-all en este chat.')
       job.cancelado = true
-      return m.reply('> 🛑 Cancelando… termina el capítulo en curso y para.')
+      return m.reply('> 🛑 Cancelando… termina el capítulo o documento en curso y para.')
     }
     if (/^(status|estado)$/i.test(texto)) {
       const job = global.shuuAllJobs.get(m.chat)
       if (!job) return m.reply('> ℹ️ No hay cola de shuu-all en este chat.')
-      return m.reply(`> 📡 *${job.anime.title}*: va por el capítulo *${job.actual ?? '—'}*, enviados *${job.enviados}/${job.eventos.length}*, saltados *${job.saltados}*${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}.`)
+      const fase = job.fase === 'reenvío'
+        ? `reenvío a grupo *${job.receptores.indexOf(job.grupoActual) + 1}/${job.receptores.length}*, reenviados *${job.reenviados}/${job.totalReenvio}*`
+        : `central, enviados *${job.enviados}/${job.eventos.length}*`
+      return m.reply(`> 📡 *${job.anime.title}*: fase ${fase}, va por el capítulo *${job.actual ?? '—'}*, saltados *${job.saltados}*${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}${job.fallosReenvio?.length ? `, fallaron reenvíos: ${job.fallosReenvio.join(', ')}` : ''}.`)
     }
     if (!texto) return m.reply(`> Uso: *${usedPrefix}shuu-all <nombre o id>*`)
     if (global.shuuAllJobs.has(m.chat)) {
@@ -1773,24 +1900,38 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if ([...global.shuuAllJobs.values()].some((j) => String(j.anime.id) === String(anime.id))) {
       return m.reply(`> ⏳ *${anime.title}* ya se está enviando en otra cola de shuu-all.`)
     }
-    const recipients = SHUU_ALL_REPARTIR && m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
+    // Modo «central primero, luego reenvía» (CID 2026-12-23): solo
+    // invocado en el central reparte; fuera del central, solo ese chat.
     const centralChatId = getCentralChatId()
+    const esCentral = Boolean(centralChatId) && m.chat === centralChatId
+    const recipients = esCentral ? getRecipientChatIds() : [m.chat]
+    const receptores = recipients.slice(1)
     const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : new Set()
-    const sentKeys = new Set(loadAllSent()[`${m.chat}:${anime.id}`] || [])
-    const plan = planShuuAll(anime, episodios, seenIds, sentKeys)
-    if (!plan.total) return m.reply(`> ❌ *${anime.title}* no tiene capítulos en Shuu.`)
-    if (!plan.eventos.length) {
-      return m.reply(`> ℹ️ *${anime.title}*: nada que enviar (${plan.total} capítulos, ${plan.saltados} ya enviados${plan.sinTipo.length ? `, ${plan.sinTipo.length} sin subs/doblaje` : ''}).`)
+    const sentKeysPorChat = Object.fromEntries(
+      recipients.map((chatId) => [chatId, sentKeysDe(chatId, anime.id)]),
+    )
+    const { total, sinTipo, porChat } = planShuuAllGrupos(anime, episodios, seenIds, sentKeysPorChat)
+    const plan = porChat[m.chat]
+    if (!total) return m.reply(`> ❌ *${anime.title}* no tiene capítulos en Shuu.`)
+    const totalReenvio = receptores.reduce((n, chatId) => n + porChat[chatId].eventos.length, 0)
+    if (!plan.eventos.length && !totalReenvio) {
+      return m.reply(`> ℹ️ *${anime.title}*: nada que enviar (${total} capítulos, ${plan.saltados} ya enviados${sinTipo.length ? `, ${sinTipo.length} sin subs/doblaje` : ''}).`)
     }
     const job = {
-      chat: m.chat, anime, eventos: plan.eventos, recipients,
-      enviados: 0, saltados: plan.saltados, sinTipo: plan.sinTipo,
-      fallos: [], actual: null, cancelado: false,
+      chat: m.chat, anime, eventos: plan.eventos, recipients, receptores,
+      planesPorChat: porChat, totalReenvio,
+      enviados: 0, reenviados: 0, saltados: plan.saltados, sinTipo,
+      fallos: [], fallosReenvio: [], fallosCentralKeys: new Set(),
+      centralDocs: [], fase: 'central', grupoActual: m.chat,
+      actual: null, cancelado: false,
+      usedPrefix, sinopsisEs: null, cover: null,
     }
     global.shuuAllJobs.set(m.chat, job)
     const sinopsisEs = await traducirSinopsis(anime.description).catch(() => null)
-    const aviso = buildShuuAllCaption(anime, plan, { usedPrefix, sinopsisEs })
+    job.sinopsisEs = sinopsisEs
+    const aviso = buildShuuAllCaption(anime, plan, { usedPrefix, sinopsisEs, receptores: receptores.length })
     const cover = urlAbsolutaShuu(anime.coverImage || anime.cover_image)
+    job.cover = cover
     if (cover) {
       await conn.sendMessage(m.chat, { image: { url: cover }, caption: aviso }, { quoted: m })
         .catch(() => m.reply(aviso))
