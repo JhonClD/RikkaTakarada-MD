@@ -27,6 +27,15 @@
 //   chat, como tio-notify: el primero es el central y los siguientes
 //   reciben reenviado; la confirmación va solo al central. Igual
 //   /shuu-stop <id_grupo>.
+// - /shuu-all <nombre|id>: manda todos los capítulos de un anime (p.
+//   ej. uno finalizado) en orden, de a uno, reutilizando la misma
+//   descarga/envío. Cola propia que cede el turno al notificador de
+//   nuevos entre capítulo y capítulo; salta los ya enviados por
+//   shuu-all (shuu_all_sent.json) y los que ya están en vistos del
+//   central, sin marcar vistos del notificador (la detección de
+//   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
+//   muestra el avance. Desde el central reparte a los receptores
+//   como un episodio nuevo; desde otro chat, solo a ese chat.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
 import fs from 'node:fs'
@@ -64,6 +73,9 @@ const DB_DIR = DATA_DIR
 if (!IS_TEST_RUN && !fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true })
 const SEEN_FILE = path.join(DB_DIR, 'shuu_seen.json')
 const STATE_FILE = path.join(DB_DIR, 'shuu_state.json')
+// Enviados por /shuu-all, aparte de los vistos del notificador para
+// no interferir con la detección de episodios nuevos.
+const ALL_SENT_FILE = path.join(DB_DIR, 'shuu_all_sent.json')
 
 // ─── Estado global persistente entre recargas ─────────────────────────────────
 
@@ -82,6 +94,8 @@ global.shuuLastCheckAt = global.shuuLastCheckAt || 0
 global.shuuLastSent = global.shuuLastSent || null
 global.shuuLastError = global.shuuLastError || null
 global.shuuFailStreak = global.shuuFailStreak || 0
+global.shuuAllJobs = global.shuuAllJobs || new Map() // chat -> job /shuu-all
+global.shuuAllSending = global.shuuAllSending || false
 global.shuuFormatCache = global.shuuFormatCache || new Map()
 global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
 
@@ -1022,7 +1036,10 @@ function removeQueueItem(item) {
 }
 
 async function procesarCola() {
-  if (global.shuuQueueRunning || !global.shuuEpisodeQueue.length) return
+  // Si /shuu-all está enviando un capítulo, el notificador espera a
+  // que termine ese capítulo (shuu-all cede el turno entre capítulos
+  // y vuelve a llamar a procesarCola); nunca descargan en paralelo.
+  if (global.shuuQueueRunning || global.shuuAllSending || !global.shuuEpisodeQueue.length) return
   global.shuuQueueRunning = true
   try {
     while (global.shuuEpisodeQueue.length) {
@@ -1088,6 +1105,111 @@ async function procesarCola() {
     global.shuuCurrentJob = null
     global.shuuQueueRunning = false
   }
+}
+
+// ─── /shuu-all: todos los capítulos de un anime ───────────────────────────────
+// Cola separada de la del notificador: descarga/envía de a uno con el
+// mismo enviarEpisodio (tarjeta formato CID, MKV 1080p [[𝗖𝗜𝗗]],
+// audios ja/latino/castellano, subs es-419/es-ES, reparto
+// central→receptores). Entre capítulo y capítulo cede el turno si el
+// notificador tiene episodios nuevos en cola, así un estreno no queda
+// detrás de una temporada completa ni se descarga en paralelo.
+
+const ALL_DELAY_MS = 15_000
+
+const loadAllSent = () => loadJson(ALL_SENT_FILE, {})
+const saveAllSent = (data) => saveJson(ALL_SENT_FILE, data)
+
+async function fetchAnimeShuu(texto) {
+  if (/^\d+$/.test(texto)) {
+    const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(texto)}`, {
+      headers: { accept: 'application/json' },
+      responseType: 'json',
+    }).catch(() => null)
+    const anime = data?.item || data
+    return anime?.id ? anime : null
+  }
+  const data = await httpGet(`${SHUU_URL}/api/anime?search=${encodeURIComponent(texto)}&limit=5`, {
+    headers: { accept: 'application/json' },
+    responseType: 'json',
+  })
+  return (Array.isArray(data?.items) ? data.items : [])[0] || null
+}
+
+// Plan puro de /shuu-all: episodios en orden con tipo elegible,
+// saltando los ya enviados por shuu-all (sentKeys "temporada:número")
+// y los que el notificador ya envió (todos sus ids en vistos del
+// central). Los episodios sin tipo elegible (p. ej. japonés sin subs
+// en español ni doblaje) se cuentan aparte y no se encolan.
+export function planShuuAll(anime, episodios, seenIds = new Set(), sentKeys = new Set()) {
+  const ordenados = [...(Array.isArray(episodios) ? episodios : [])]
+    .filter((ep) => Array.isArray(ep?.versions) && ep.versions.length)
+    .sort((a, b) => (a.season || 1) - (b.season || 1) || a.number - b.number)
+  const eventos = []
+  let saltados = 0
+  const sinTipo = []
+  for (const ep of ordenados) {
+    const [evento] = eventosDeEpisodio(anime, ep)
+    if (!evento) { sinTipo.push(ep.number); continue }
+    if (sentKeys.has(`${ep.season || 1}:${ep.number}`) || evento.ids.every((id) => seenIds.has(id))) {
+      saltados++
+      continue
+    }
+    eventos.push(evento)
+  }
+  return { total: ordenados.length, eventos, saltados, sinTipo }
+}
+
+async function esperarTurnoShuuAll(job) {
+  while (!job.cancelado && (global.shuuQueueRunning || global.shuuEpisodeQueue.length)) {
+    if (!global.shuuQueueRunning && global.shuuEpisodeQueue.length) {
+      procesarCola().catch((err) => console.error(`[shuu-notify] Error en cola: ${err.message}`))
+    }
+    await sleep(5000)
+  }
+}
+
+async function procesarShuuAll(job) {
+  const { anime, eventos, recipients } = job
+  const sentKey = `${recipients[0]}:${anime.id}`
+  try {
+    for (const ep of eventos) {
+      if (job.cancelado) break
+      await esperarTurnoShuuAll(job)
+      if (job.cancelado) break
+      job.actual = ep.epNum
+      global.shuuAllSending = true
+      try {
+        await enviarEpisodio(recipients, ep, {})
+        const sent = loadAllSent()
+        sent[sentKey] = sent[sentKey] || []
+        const epKey = `${ep.season || 1}:${ep.epNum}`
+        if (!sent[sentKey].includes(epKey)) sent[sentKey].push(epKey)
+        saveAllSent(sent)
+        job.enviados++
+      } catch (err) {
+        job.fallos.push(ep.epNum)
+        console.error(`[shuu-all] ${anime.title} ep ${ep.epNum} falló: ${err.message}`)
+        await enviarConReintento(job.chat, {
+          text: `> ❌ Capítulo *${zeroPad(ep.epNum)}* falló: ${err.message.slice(0, 180)}\n> Sigo con el siguiente.`,
+        }).catch(() => {})
+      } finally {
+        global.shuuAllSending = false
+      }
+      // Turno al notificador si llegó un episodio nuevo mientras tanto.
+      if (global.shuuEpisodeQueue.length) {
+        procesarCola().catch((err) => console.error(`[shuu-notify] Error en cola: ${err.message}`))
+      }
+      if (!job.cancelado) await sleep(ALL_DELAY_MS)
+    }
+  } finally {
+    global.shuuAllSending = false
+    global.shuuAllJobs.delete(job.chat)
+  }
+  const resumen = job.cancelado
+    ? `> 🛑 Cola cancelada. Enviados *${job.enviados}*, saltados *${job.saltados}*.`
+    : `> ✅ Listo: *${anime.title}* — enviados *${job.enviados}*, saltados *${job.saltados}*${job.sinTipo.length ? `, sin subs/doblaje: ${job.sinTipo.join(', ')}` : ''}${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}.`
+  await enviarConReintento(job.chat, { text: resumen }).catch(() => {})
 }
 
 // ─── Revisión: recientes en emisión → eventos nuevos ─────────────────────────
@@ -1471,6 +1593,66 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     return m.reply(`⏱️ Intervalo del sondeo central actualizado a *${min} minutos*.`)
   }
 
+  if (command === 'shuu-all') {
+    const texto = String(text || '').trim()
+    if (/^(stop|parar|cancelar)$/i.test(texto)) {
+      const job = global.shuuAllJobs.get(m.chat)
+      if (!job) return m.reply('> ℹ️ No hay cola de shuu-all en este chat.')
+      job.cancelado = true
+      return m.reply('> 🛑 Cancelando… termina el capítulo en curso y para.')
+    }
+    if (/^(status|estado)$/i.test(texto)) {
+      const job = global.shuuAllJobs.get(m.chat)
+      if (!job) return m.reply('> ℹ️ No hay cola de shuu-all en este chat.')
+      return m.reply(`> 📡 *${job.anime.title}*: va por el capítulo *${job.actual ?? '—'}*, enviados *${job.enviados}/${job.eventos.length}*, saltados *${job.saltados}*${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}.`)
+    }
+    if (!texto) return m.reply(`> Uso: *${usedPrefix}shuu-all <nombre o id>*`)
+    if (global.shuuAllJobs.has(m.chat)) {
+      return m.reply(`> ⏳ Ya hay una cola de shuu-all en este chat. Cancela con *${usedPrefix}shuu-all stop*`)
+    }
+    let anime
+    let episodios
+    try {
+      anime = await fetchAnimeShuu(texto)
+      if (!anime) return m.reply('> ❌ No encontré ese anime en Shuu.')
+      episodios = await fetchEpisodios(anime.id)
+    } catch (err) {
+      return m.reply(`> ❌ Error al buscar en Shuu: ${err.message}`)
+    }
+    if ([...global.shuuAllJobs.values()].some((j) => String(j.anime.id) === String(anime.id))) {
+      return m.reply(`> ⏳ *${anime.title}* ya se está enviando en otra cola de shuu-all.`)
+    }
+    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
+    const centralChatId = getCentralChatId()
+    const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : new Set()
+    const sentKeys = new Set(loadAllSent()[`${recipients[0]}:${anime.id}`] || [])
+    const plan = planShuuAll(anime, episodios, seenIds, sentKeys)
+    if (!plan.total) return m.reply(`> ❌ *${anime.title}* no tiene capítulos en Shuu.`)
+    if (!plan.eventos.length) {
+      return m.reply(`> ℹ️ *${anime.title}*: nada que enviar (${plan.total} capítulos, ${plan.saltados} ya enviados${plan.sinTipo.length ? `, ${plan.sinTipo.length} sin subs/doblaje` : ''}).`)
+    }
+    const job = {
+      chat: m.chat, anime, eventos: plan.eventos, recipients,
+      enviados: 0, saltados: plan.saltados, sinTipo: plan.sinTipo,
+      fallos: [], actual: null, cancelado: false,
+    }
+    global.shuuAllJobs.set(m.chat, job)
+    const aviso = [
+      `> ❀ ᴛíᴛᴜʟᴏ » ${anime.title}`,
+      `> ✰ ᴄᴀᴘíᴛᴜʟᴏs » *${plan.eventos.length}* por enviar de ${plan.total}${plan.saltados ? ` (${plan.saltados} ya enviados, se saltan)` : ''}${plan.sinTipo.length ? ` · ${plan.sinTipo.length} sin subs/doblaje` : ''}`,
+      `> ✦ En orden, de a uno. Cancela con *${usedPrefix}shuu-all stop*`,
+    ].join('\n')
+    const cover = urlAbsolutaShuu(anime.coverImage || anime.cover_image)
+    if (cover) {
+      await conn.sendMessage(m.chat, { image: { url: cover }, caption: aviso }, { quoted: m })
+        .catch(() => m.reply(aviso))
+    } else {
+      await m.reply(aviso)
+    }
+    procesarShuuAll(job).catch((err) => console.error(`[shuu-all] Error: ${err.message}`))
+    return
+  }
+
   if (command === 'shuu-example') {
     const raw = text?.trim() || ''
     const num = parseInt(raw, 10)
@@ -1545,7 +1727,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   }
 }
 
-handler.command = /^(shuu-start|shuu-stop|shuu-status|shuu-check|shuu-queue|shuu-flush|shuu-unblock|shuu-interval|shuu-example)$/i
+handler.command = /^(shuu-start|shuu-stop|shuu-status|shuu-check|shuu-queue|shuu-flush|shuu-unblock|shuu-interval|shuu-example|shuu-all)$/i
 handler.tags = ['anime', 'notificaciones']
 handler.help = [
   'shuu-start [min|JID grupo]',
@@ -1557,6 +1739,8 @@ handler.help = [
   'shuu-unblock',
   'shuu-interval <min>',
   'shuu-example [número]',
+  'shuu-all <nombre|id>',
+  'shuu-all stop|status',
 ]
 handler.before = async (_m, { conn }) => {
   if (conn) global.shuuConn = conn
