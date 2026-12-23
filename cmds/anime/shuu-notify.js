@@ -34,8 +34,10 @@
 //   shuu-all (shuu_all_sent.json) y los que ya están en vistos del
 //   central, sin marcar vistos del notificador (la detección de
 //   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
-//   muestra el avance. Desde el central reparte a los receptores
-//   como un episodio nuevo; desde otro chat, solo a ese chat.
+//   muestra el avance. Por ahora envía SOLO al chat donde se invoca
+//   (SHUU_ALL_REPARTIR = false, orden de CID 2026-12-23 para probar
+//   y mejorar); al ponerlo en true, desde el central repartirá a
+//   los receptores como un episodio nuevo.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
 import fs from 'node:fs'
@@ -1110,10 +1112,16 @@ async function procesarCola() {
 // ─── /shuu-all: todos los capítulos de un anime ───────────────────────────────
 // Cola separada de la del notificador: descarga/envía de a uno con el
 // mismo enviarEpisodio (tarjeta formato CID, MKV 1080p [[𝗖𝗜𝗗]],
-// audios ja/latino/castellano, subs es-419/es-ES, reparto
-// central→receptores). Entre capítulo y capítulo cede el turno si el
-// notificador tiene episodios nuevos en cola, así un estreno no queda
-// detrás de una temporada completa ni se descarga en paralelo.
+// audios ja/latino/castellano, subs es-419/es-ES). Entre capítulo y
+// capítulo cede el turno si el notificador tiene episodios nuevos en
+// cola, así un estreno no queda detrás de una temporada completa ni
+// se descarga en paralelo.
+
+// Por orden de CID (2026-12-23): mientras se prueba y mejora,
+// /shuu-all envía SOLO al chat donde se invoca, aunque sea el
+// central. Poner en true para reactivar el reparto central→
+// receptores cuando CID lo ordene.
+const SHUU_ALL_REPARTIR = false
 
 const ALL_DELAY_MS = 15_000
 
@@ -1171,7 +1179,9 @@ async function esperarTurnoShuuAll(job) {
 
 async function procesarShuuAll(job) {
   const { anime, eventos, recipients } = job
-  const sentKey = `${recipients[0]}:${anime.id}`
+  // Registro por chat invocante, no por central: la prueba en un
+  // chat no bloquea envíos futuros de la misma temporada a otros.
+  const sentKey = `${job.chat}:${anime.id}`
   try {
     for (const ep of eventos) {
       if (job.cancelado) break
@@ -1622,10 +1632,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if ([...global.shuuAllJobs.values()].some((j) => String(j.anime.id) === String(anime.id))) {
       return m.reply(`> ⏳ *${anime.title}* ya se está enviando en otra cola de shuu-all.`)
     }
-    const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
+    const recipients = SHUU_ALL_REPARTIR && m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
     const centralChatId = getCentralChatId()
     const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : new Set()
-    const sentKeys = new Set(loadAllSent()[`${recipients[0]}:${anime.id}`] || [])
+    const sentKeys = new Set(loadAllSent()[`${m.chat}:${anime.id}`] || [])
     const plan = planShuuAll(anime, episodios, seenIds, sentKeys)
     if (!plan.total) return m.reply(`> ❌ *${anime.title}* no tiene capítulos en Shuu.`)
     if (!plan.eventos.length) {
