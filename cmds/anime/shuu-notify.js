@@ -664,17 +664,78 @@ export function tituloEspanolDe(synonyms, excluir = []) {
   return null
 }
 
+// Plataforma desde externalLinks de AniList (respaldo cuando la
+// serie no está en cr-doblajes.json ni trae crunchyrollId en Shuu,
+// p. ej. Twisted-Wonderland T2 salió sin plataforma el 2026-12-23).
+// AniList nombra los sitios «Disney Plus», «Amazon Prime Video»…:
+// se normaliza al nombre corto de la tarjeta. Solo sitios de
+// streaming conocidos; el primero que aparezca manda.
+const PLATAFORMA_ANILIST = {
+  'crunchyroll': 'Crunchyroll',
+  'netflix': 'Netflix',
+  'disney plus': 'Disney+',
+  'disney+': 'Disney+',
+  'amazon prime video': 'Prime Video',
+  'prime video': 'Prime Video',
+  'amazon video': 'Prime Video',
+  'hidive': 'HIDIVE',
+  'hulu': 'Hulu',
+  'hbo max': 'Max',
+  'max': 'Max',
+  'paramount plus': 'Paramount+',
+  'paramount+': 'Paramount+',
+  'apple tv+': 'Apple TV+',
+  'apple tv plus': 'Apple TV+',
+  'peacock': 'Peacock',
+  'viki': 'Viki',
+  'bilibili': 'Bilibili',
+  'muse asia': 'Muse Asia',
+  'ani-one asia': 'Ani-One Asia',
+  'funimation': 'Funimation',
+  'vrv': 'VRV',
+  'tubi tv': 'Tubi',
+  'tubi': 'Tubi',
+  'retrocrush': 'RetroCrush',
+  'wakanim': 'Wakanim',
+  'animelab': 'AnimeLab',
+  'adult swim': 'Adult Swim',
+  'iqiyi': 'iQIYI',
+  'wetv': 'WeTV',
+  'abema': 'ABEMA',
+  'u-next': 'U-NEXT',
+  'niconico': 'Niconico',
+  'youtube': 'YouTube',
+}
+
+export function plataformaDeAniList(externalLinks) {
+  for (const link of Array.isArray(externalLinks) ? externalLinks : []) {
+    // type puede venir STREAMING/INFO/SOCIAL; sin type, manda el
+    // nombre conocido. YouTube solo si AniList lo marca streaming
+    // (si no, suele ser el canal oficial, no dónde verlo).
+    const type = String(link?.type || '').trim().toUpperCase()
+    if (type && type !== 'STREAMING') continue
+    const site = String(link?.site || '').trim().toLowerCase()
+    if (site === 'youtube' && type !== 'STREAMING') continue
+    const plataforma = PLATAFORMA_ANILIST[site]
+    if (plataforma) return plataforma
+  }
+  return null
+}
+
 export function buildEstrenoCaption(ep, info = {}) {
   // Título completo, con su temporada: cleanTitle la recortaría.
   const titulo = ep.titulo
   const { audios, subs } = audiosSubsDe(ep)
   const english = info.titleEnglish && info.titleEnglish !== titulo ? info.titleEnglish : null
   const fecha = formatearFechaEstreno(info.startDate)
-  // Plataforma de la tabla de temporada (Netflix, Disney+, Prime
-  // Video, HIDIVE, Crunchyroll…); sin entrada, Crunchyroll si el
-  // anime trae crunchyrollId en Shuu.
+  // Plataforma: tabla de temporada (Netflix, Disney+, Prime Video,
+  // HIDIVE, Crunchyroll…) > crunchyrollId de Shuu > externalLinks
+  // de AniList.
   const tabla = info.doblajeTabla || {}
-  const plataforma = tabla.plataforma || (info.crunchyroll ? 'Crunchyroll' : null)
+  const plataforma = tabla.plataforma
+    || (info.crunchyroll ? 'Crunchyroll' : null)
+    || info.plataformaAniList
+    || plataformaDeAniList(info.externalLinks)
   const fechaLinea = [fecha, plataforma ? `*${plataforma}*` : null].filter(Boolean).join(' | ')
   // Doblaje confirmado: la tabla oficial y Crunchyroll mandan (Shuu
   // sube el latino/castellano después y marcaría ❌ falso, CID
@@ -959,8 +1020,9 @@ export async function fetchCrDoblaje(crunchyrollId) {
 
 // Info de estreno: ficha Shuu (english, crunchyrollId, startDate,
 // episodesTotal, géneros, sinopsis) + AniList (english, synonyms,
-// source, estudio principal). Caché por anime; cualquier fallo
-// deja la tarjeta con lo que haya, nunca bloquea el envío.
+// source, estudio principal, externalLinks para la plataforma de
+// respaldo). Caché por anime; cualquier fallo deja la tarjeta con
+// lo que haya, nunca bloquea el envío.
 async function fetchEstrenoInfo(ep) {
   const key = String(ep.animeId || ep.anilistId || ep.titulo || '')
   if (key && global.shuuEstrenoCache.has(key)) return global.shuuEstrenoCache.get(key)
@@ -971,6 +1033,7 @@ async function fetchEstrenoInfo(ep) {
     crunchyrollId: ep.crunchyrollId || null,
     doblajeCr: null,
     doblajeTabla: null,
+    plataformaAniList: null,
     startDate: null,
     episodesTotal: null,
     genres: [],
@@ -1009,6 +1072,7 @@ async function fetchEstrenoInfo(ep) {
             title { english romaji } synonyms source episodes genres description(asHtml: false)
             startDate { year month day }
             studios(isMain: true) { nodes { name } }
+            externalLinks { site type }
             coverImage { extraLarge large }
           } }`,
           variables: { id: Number(ep.anilistId) },
@@ -1026,6 +1090,7 @@ async function fetchEstrenoInfo(ep) {
           if (!info.genres.length && Array.isArray(media.genres)) info.genres = media.genres
           if (!info.startDate && media.startDate?.year) info.startDate = media.startDate
           description = description || media.description || null
+          info.plataformaAniList = plataformaDeAniList(media.externalLinks)
           info.cover = info.cover || media.coverImage?.extraLarge || media.coverImage?.large || null
         }
       }
