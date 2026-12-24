@@ -30,10 +30,13 @@
 // - /shuu-all <nombre|id>: manda todos los capítulos de un anime (p.
 //   ej. uno finalizado) en orden, de a uno, reutilizando la misma
 //   descarga/envío. Cola propia que cede el turno al notificador de
-//   nuevos entre capítulo y capítulo; salta los ya enviados por
-//   shuu-all (shuu_all_sent.json) y los que ya están en vistos del
-//   central, sin marcar vistos del notificador (la detección de
-//   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
+//   nuevos entre capítulo y capítulo; salta solo lo registrado como
+//   enviado a ESE chat en shuu_all_sent.json (ahí también anota el
+//   notificador cada entrega real por grupo; los vistos del
+//   notificador NO cuentan: incluyen la base sembrada al activar,
+//   capítulos que nunca llegaron al grupo). Sin marcar vistos del
+//   notificador (la detección de nuevos no se toca).
+//   /shuu-all stop cancela, /shuu-all status
 //   muestra el avance. Solo manda la tarjeta inicial de temporada
 //   (con sinopsis) y luego los documentos, sin tarjeta por capítulo
 //   (orden de CID 2026-12-23). Reparto desactivado por orden de CID
@@ -1608,6 +1611,13 @@ async function procesarCola() {
           finished = true
           removeQueueItem(item)
           global.shuuLastError = null
+          // Entrega real a cada grupo: se anota en el registro por
+          // chat de /shuu-all para que no lo reenvíe a quien ya lo
+          // recibió. Los vistos del notificador no sirven para eso
+          // (incluyen la base sembrada al activar, nunca enviada).
+          for (const chatId of recipients) {
+            registrarAllSent(chatId, ep.animeId, `${ep.season || 1}:${ep.epNum}`)
+          }
           if (!item.manual) {
             const seenKey = getCentralChatId() || item.chatId
             const { seen, ids } = seenDelCentral(seenKey)
@@ -1839,11 +1849,17 @@ export function buildShuuAllCaption(anime, plan, { sinopsisEs = null } = {}) {
 }
 
 // Plan puro de /shuu-all: episodios en orden con tipo elegible,
-// saltando los ya enviados por shuu-all (sentKeys "temporada:número")
-// y los que el notificador ya envió (todos sus ids en vistos del
-// central). Los episodios sin tipo elegible (p. ej. japonés sin subs
-// en español ni doblaje) se cuentan aparte y no se encolan.
-export function planShuuAll(anime, episodios, seenIds = new Set(), sentKeys = new Set()) {
+// saltando solo los registrados como enviados a ESE chat
+// (sentKeys "temporada:número" de shuu_all_sent.json, donde también
+// anota el notificador cada entrega real por grupo). Los vistos del
+// notificador NO se usan aquí: incluyen la base sembrada al activar
+// el central (capítulos viejos que nunca se enviaron al grupo), así
+// que saltar por vistos dejaba temporadas enteras sin enviar
+// (Tetsuryou, 2026-12-24: solo había llegado el ep. 12 y /shuu-all
+// dijo «12 ya enviados»). Los episodios sin tipo elegible (p. ej.
+// japonés sin subs en español ni doblaje) se cuentan aparte y no
+// se encolan.
+export function planShuuAll(anime, episodios, sentKeys = new Set()) {
   const ordenados = [...(Array.isArray(episodios) ? episodios : [])]
     .filter((ep) => Array.isArray(ep?.versions) && ep.versions.length)
     .sort((a, b) => (a.season || 1) - (b.season || 1) || a.number - b.number)
@@ -1853,7 +1869,7 @@ export function planShuuAll(anime, episodios, seenIds = new Set(), sentKeys = ne
   for (const ep of ordenados) {
     const [evento] = eventosDeEpisodio(anime, ep)
     if (!evento) { sinTipo.push(ep.number); continue }
-    if (sentKeys.has(`${ep.season || 1}:${ep.number}`) || evento.ids.every((id) => seenIds.has(id))) {
+    if (sentKeys.has(`${ep.season || 1}:${ep.number}`)) {
       saltados++
       continue
     }
@@ -1864,14 +1880,14 @@ export function planShuuAll(anime, episodios, seenIds = new Set(), sentKeys = ne
 
 // Plan por grupo para el modo «central primero, luego reenvía»: cada
 // grupo (central y receptores) salta lo que ya tiene según su propio
-// registro, además de lo ya enviado por el notificador (seenIds, que
-// los receptores ya recibieron reenviado en su momento).
-export function planShuuAllGrupos(anime, episodios, seenIds = new Set(), sentKeysPorChat = {}) {
+// registro en shuu_all_sent.json (incluye las entregas reales del
+// notificador a ese grupo, anotadas al enviar).
+export function planShuuAllGrupos(anime, episodios, sentKeysPorChat = {}) {
   const porChat = {}
   let total = 0
   let sinTipo = []
   for (const [chatId, sentKeys] of Object.entries(sentKeysPorChat)) {
-    const plan = planShuuAll(anime, episodios, seenIds, sentKeys)
+    const plan = planShuuAll(anime, episodios, sentKeys)
     porChat[chatId] = plan
     total = plan.total
     sinTipo = plan.sinTipo
@@ -2442,11 +2458,10 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     const esCentral = Boolean(centralChatId) && m.chat === centralChatId
     const recipients = SHUU_ALL_REPARTIR && esCentral ? getRecipientChatIds() : [m.chat]
     const receptores = recipients.slice(1)
-    const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : new Set()
     const sentKeysPorChat = Object.fromEntries(
       recipients.map((chatId) => [chatId, sentKeysDe(chatId, anime.id)]),
     )
-    const { total, sinTipo, porChat } = planShuuAllGrupos(anime, episodios, seenIds, sentKeysPorChat)
+    const { total, sinTipo, porChat } = planShuuAllGrupos(anime, episodios, sentKeysPorChat)
     const plan = porChat[m.chat]
     if (!total) return m.reply(`> ❌ *${anime.title}* no tiene capítulos en Shuu.`)
     const totalReenvio = receptores.reduce((n, chatId) => n + porChat[chatId].eventos.length, 0)
