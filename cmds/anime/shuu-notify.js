@@ -39,12 +39,12 @@
 //   /shuu-all stop cancela, /shuu-all status
 //   muestra el avance. Solo manda la tarjeta inicial de temporada
 //   (con sinopsis) y luego los documentos, sin tarjeta por capítulo
-//   (orden de CID 2026-12-23). Reparto desactivado por orden de CID
-//   (2026-12-23): solo al chat invocante, aunque sea el central. El
-//   modo «central primero, luego reenvía» queda tras la flag
-//   SHUU_ALL_REPARTIR (false): al activarla, desde el central descarga
-//   y envía TODOS los capítulos ahí primero y al terminar reenvía
+//   (orden de CID 2026-12-23). Reparto ACTIVADO por orden de CID
+//   (2026-12-24, «Activa para distribuir a los demás grupos»): desde
+//   el central, modo «central primero, luego reenvía» — descarga y
+//   envía TODOS los capítulos ahí primero y al terminar reenvía
 //   portada + documentos a cada receptor sin volver a descargar.
+//   Fuera del central sigue solo al chat invocante.
 //   El registro de enviados es por grupo, así re-ejecutar no duplica.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
@@ -1670,13 +1670,12 @@ async function procesarCola() {
 // cola, así un estreno no queda detrás de una temporada completa ni
 // se descarga en paralelo.
 
-// Reparto de /shuu-all DESACTIVADO por orden de CID (2026-12-23,
-// «Y desactiva el envío a todos los grupos nuevamente»): envía SOLO
-// al chat donde se invoca, aunque sea el central. El modo «central
-// primero, luego reenvía» queda en el código tras esta flag; ponerla
-// en true lo reactiva (invocado en el central carga la temporada
-// completa ahí y después reenvía a los receptores).
-const SHUU_ALL_REPARTIR = false
+// Reparto de /shuu-all ACTIVADO por orden de CID (2026-12-24,
+// «Activa para distribuir a los demás grupos»): invocado en el
+// central carga la temporada completa ahí primero y después reenvía
+// portada + documentos a los receptores sin volver a descargar.
+// Fuera del central sigue solo al chat invocante.
+const SHUU_ALL_REPARTIR = true
 
 const ALL_DELAY_MS = 15_000
 
@@ -2451,9 +2450,9 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if ([...global.shuuAllJobs.values()].some((j) => String(j.anime.id) === String(anime.id))) {
       return m.reply(`> ⏳ *${anime.title}* ya se está enviando en otra cola de shuu-all.`)
     }
-    // Reparto desactivado (CID 2026-12-23): solo al chat invocante,
-    // aunque sea el central. Con SHUU_ALL_REPARTIR en true vuelve el
-    // modo «central primero, luego reenvía» a los receptores.
+    // Reparto activado (CID 2026-12-24): desde el central, modo
+    // «central primero, luego reenvía» a los receptores; fuera del
+    // central, solo al chat invocante.
     const centralChatId = getCentralChatId()
     const esCentral = Boolean(centralChatId) && m.chat === centralChatId
     const recipients = SHUU_ALL_REPARTIR && esCentral ? getRecipientChatIds() : [m.chat]
