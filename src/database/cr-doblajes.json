@@ -1,6 +1,6 @@
 {
   "fecha": "2026-12-23",
-  "fuente": "Crunchyroll: anuncio oficial del lineup de Invierno 2027 (15-dic-2026, vía japan-pulse.com/noticias/crunchyroll-doblaje-latino-invierno-2027 y animetrending.com/news/2026/12/15/crunchyroll-unveils-winter-2027-anime-simulcast-lineup; lista preliminar). Netflix/Disney+/Prime Video/HIDIVE: prensa de dic-2026 (animecollector 23-dic-2026; LevelUp para THE ONE PIECE; VIZ 21-dic-2026 para YAIBA). latino/castellano: true = confirmado, false = no anunciado en esa fuente, null = desconocido (no confirma ni niega).",
+  "fuente": "Crunchyroll: anuncio oficial del lineup de Invierno 2027 (15-dic-2026, vía japan-pulse.com/noticias/crunchyroll-doblaje-latino-invierno-2027 y animetrending.com/news/2026/12/15/crunchyroll-unveils-winter-2027-anime-simulcast-lineup; lista preliminar). Netflix/Disney+/Prime Video/HIDIVE: prensa de dic-2026 (animecollector 23-dic-2026; LevelUp para THE ONE PIECE; VIZ 21-dic-2026 para YAIBA; Disney Twisted-Wonderland T2 en Disney+ el 23-dic-2026). latino/castellano: true = confirmado, false = no anunciado en esa fuente, null = desconocido (no confirma ni niega).",
   "series": [
     {
       "aliases": [
@@ -223,6 +223,22 @@
       "plataforma": "Disney+",
       "temporada": 2,
       "titulo": "YAIBA: Samurai Legend"
+    },
+    {
+      "aliases": [
+        "Disney Twisted-Wonderland: THE ANIMATION - Season 2: EPISODE of SAVANACLAW",
+        "Disney Twisted-Wonderland: The Animation - Episode of Savanaclaw",
+        "Disney Twisted-Wonderland: THE ANIMATION - Episode of Savanaclaw",
+        "Disney Twisted-Wonderland Episode of Savanaclaw"
+      ],
+      "castellano": true,
+      "estreno": "2026-12-23",
+      "fuente": "Disney+ (23-dic-2026): ep. 1 con doblaje castellano disponible; tráiler en español latino y T1 con doblaje latino",
+      "latino": true,
+      "nota": "Estreno 23-dic-2026; doblaje latino confirmado por tráiler en español latino y T1 doblada, castellano disponible en el ep. 1",
+      "plataforma": "Disney+",
+      "temporada": 2,
+      "titulo": "Disney Twisted-Wonderland: THE ANIMATION Season 2 Episode of Savanaclaw"
     },
     {
       "aliases": [],
