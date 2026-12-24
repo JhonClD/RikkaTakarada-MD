@@ -106,6 +106,7 @@ global.shuuAllSending = global.shuuAllSending || false
 global.shuuFormatCache = global.shuuFormatCache || new Map()
 global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
 global.shuuSynopsisEsCache = global.shuuSynopsisEsCache || new Map()
+global.shuuEstrenoCache = global.shuuEstrenoCache || new Map()
 
 // ─── Utilidades base ──────────────────────────────────────────────────────────
 
@@ -418,8 +419,11 @@ export function eventosDeEpisodio(anime, ep) {
     animeId: anime.id,
     slug: anime.slug || '',
     titulo: anime.title || anime.title_english || anime.slug || 'Anime',
+    titleEnglish: anime.titleEnglish || anime.title_english || null,
+    crunchyrollId: anime.crunchyrollId || anime.crunchyroll_id || null,
+    malId: anime.malId || anime.mal_id || null,
     anilistId: anime.anilist_id || anime.anilistId || null,
-    coverImage: anime.cover_image || anime.coverImage || null,
+    coverImage: anime.cover_image || anime.coverImage || anime.cover || null,
     season: ep.season || 1,
     epNum: ep.number,
     episodeTitle: ep.title || null,
@@ -565,10 +569,8 @@ export async function traducirTituloCapitulo(title) {
 // inglés solo si no hay ninguno de esos; subs es-419/es-ES), con
 // singular/plural según cantidad. Sin nombre de capítulo queda solo
 // el número; sin tipo/audios/subs se omite la línea.
-export function buildCaption(ep, { episodeTitle = null, animeFormat = null } = {}) {
-  const titulo = cleanTitle(ep.titulo, ep.epNum) || ep.titulo
-  const nombreCapitulo = tituloCapituloUtil(episodeTitle || ep.episodeTitleEs)
-  const tipo = animeFormat || ep.animeFormat || null
+// Audios/subs que lleva el MKV de un episodio, para las captions.
+function audiosSubsDe(ep) {
   const langs = new Set((ep.langs?.length
     ? ep.langs
     : (ep.versions || []).map((v) => v.language)
@@ -584,6 +586,14 @@ export function buildCaption(ep, { episodeTitle = null, animeFormat = null } = {
     ? ep.subsLangs
     : ['es-419', 'es-es'].filter((l) => new RegExp(`(?:^|,)${l.replace('-', '_')}(?:,|$)`, 'i').test(subsCsv))
   const subs = subsLangs.map((l) => (String(l).toLowerCase() === 'es-es' ? 'español castellano' : 'español latino'))
+  return { audios, subs }
+}
+
+export function buildCaption(ep, { episodeTitle = null, animeFormat = null } = {}) {
+  const titulo = cleanTitle(ep.titulo, ep.epNum) || ep.titulo
+  const nombreCapitulo = tituloCapituloUtil(episodeTitle || ep.episodeTitleEs)
+  const tipo = animeFormat || ep.animeFormat || null
+  const { audios, subs } = audiosSubsDe(ep)
   return [
     `> ❀ ᴛíᴛᴜʟᴏ » ${titulo}`,
     `> ✰ ᴄᴀᴘɪᴛᴜʟᴏ » ${Number(ep.epNum)}${nombreCapitulo ? ` | ${nombreCapitulo}` : ''}`,
@@ -592,6 +602,172 @@ export function buildCaption(ep, { episodeTitle = null, animeFormat = null } = {
     audios.length ? `> ❍ ${audios.length > 1 ? 'ᴀᴜᴅɪᴏs' : 'ᴀᴜᴅɪᴏ'} » ${audios.join(' · ')}` : null,
     subs.length ? `> ⊞ ${subs.length > 1 ? 'sᴜʙs' : 'sᴜʙ'} » ${subs.join(' · ')}` : null,
   ].filter(Boolean).join('\n')
+}
+
+// ─── Tarjeta de ESTRENO (capítulo 1, orden de CID 2026-12-23) ────────────────
+// Solo temporada 1 ep. 1 del notificador (y /shuu-example manual con
+// ep. 1): en vez de la tarjeta normal va la de estreno con títulos
+// english/español, fecha, géneros sin #, capítulos, fuente, estudio
+// y sinopsis. Episodios 2+ y /shuu-all sin cambio. Datos: ficha de
+// Shuu + AniList (source/studios/synonyms); línea sin dato se omite
+// y el título en español nunca se inventa: solo si un synonym es
+// claramente español.
+
+const MESES_ES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC']
+
+export function formatearFechaEstreno(startDate) {
+  let y = null; let m = null; let d = null
+  if (startDate && typeof startDate === 'object') {
+    y = Number(startDate.year) || null
+    m = Number(startDate.month) || null
+    d = Number(startDate.day) || null
+  } else if (startDate) {
+    const match = String(startDate).match(/^(\d{4})-(\d{2})-(\d{2})/)
+    if (match) { y = Number(match[1]); m = Number(match[2]); d = Number(match[3]) }
+  }
+  if (!y) return null
+  if (m && d && MESES_ES[m - 1]) return `${String(d).padStart(2, '0')} ${MESES_ES[m - 1]} ${y}`
+  if (m && MESES_ES[m - 1]) return `${MESES_ES[m - 1]} ${y}`
+  return String(y)
+}
+
+const FUENTE_ES = {
+  LIGHT_NOVEL: 'Novela ligera', MANGA: 'Manga', ORIGINAL: 'Original',
+  VISUAL_NOVEL: 'Novela visual', VIDEO_GAME: 'Videojuego', NOVEL: 'Novela',
+  DOUJINSHI: 'Doujinshi', ANIME: 'Anime', WEB_NOVEL: 'Novela web',
+  LIVE_ACTION: 'Live action', GAME: 'Juego', COMIC: 'Cómic',
+  MULTIMEDIA_PROJECT: 'Proyecto multimedia', PICTURE_BOOK: 'Libro ilustrado',
+  MUSIC: 'Música', OTHER: 'Otro',
+}
+
+export function fuenteLabel(source) {
+  if (!source) return null
+  const key = String(source).trim().toUpperCase().replace(/[\s-]+/g, '_')
+  return FUENTE_ES[key] || null
+}
+
+// Título en español desde synonyms (AniList/MAL): solo algo
+// claramente español (artículo + acentos o «Temporada»), nunca una
+// traducción inventada ni el mismo título english/romaji.
+export function tituloEspanolDe(synonyms, excluir = []) {
+  const fuera = new Set(excluir.filter(Boolean).map((t) => String(t).trim().toLowerCase()))
+  for (const s of Array.isArray(synonyms) ? synonyms : []) {
+    const t = String(s || '').trim()
+    if (!t || fuera.has(t.toLowerCase())) continue
+    const esEspanol = /\btemporada\b/i.test(t)
+      || (/^(la|el|los|las|una|un)\s/i.test(t) && /[áéíóúñ¡¿]/i.test(t))
+      || /\b(de la|del|estiró|corazón|mundo|vida|amor|reino|héroe|magia)\b/i.test(t)
+    if (esEspanol) return t
+  }
+  return null
+}
+
+export function buildEstrenoCaption(ep, info = {}) {
+  // Título completo, con su temporada: cleanTitle la recortaría.
+  const titulo = ep.titulo
+  const { audios, subs } = audiosSubsDe(ep)
+  const english = info.titleEnglish && info.titleEnglish !== titulo ? info.titleEnglish : null
+  const fecha = formatearFechaEstreno(info.startDate)
+  const fechaLinea = [fecha, info.crunchyroll ? '*Crunchyroll*' : null].filter(Boolean).join(' | ')
+  const doblaje = `Latino 🇲🇽${audios.includes('latino') ? '✅' : ' ❌'} | Castellano 🇪🇸 ${audios.includes('castellano') ? '✅' : '❌'}`
+  const generos = (Array.isArray(info.genres) ? info.genres : [])
+    .map((g) => GENERO_ES[g] || g).filter(Boolean)
+  const sinopsis = info.sinopsisEs ? recortarSinopsis(info.sinopsisEs) : null
+  return [
+    '> 💥💥 ESTRENO 💥💥',
+    `> ❀ ᴛíᴛᴜʟᴏ » ${titulo}`,
+    english ? `> ⟢ ᴇɴɢʟɪsʜ » ${english}` : null,
+    info.titleSpanish ? `> ✿ ᴇsᴘᴀñᴏʟ » ${info.titleSpanish}` : null,
+    fechaLinea ? `> ᗢ ғᴇᴄʜᴀ » ${fechaLinea}` : null,
+    `> ❍ ᴅᴏʙʟᴀᴊᴇ » ${doblaje}`,
+    audios.length ? `> ❍ ᴀᴜᴅɪᴏs » ${audios.join(' · ')}` : null,
+    subs.length ? `> ⊞ ${subs.length > 1 ? 'sᴜʙs' : 'sᴜʙ'} » ${subs.join(' · ')}` : null,
+    generos.length ? `> ✧ ɢéɴᴇʀᴏs » *${generos.join(' · ')}*` : null,
+    info.episodesTotal ? `> ✩ ᴄᴀᴘíᴛᴜʟᴏs » *${info.episodesTotal}*` : null,
+    '> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *1080p*',
+    info.fuente ? `> ❖ ғᴜᴇɴᴛᴇ » ${info.fuente}` : null,
+    info.estudio ? `> ✦ ᴇsᴛᴜᴅɪᴏ » ${info.estudio}` : null,
+    sinopsis ? `> ❖ sɪɴᴏᴘsɪs » ${sinopsis}` : null,
+  ].filter(Boolean).join('\n')
+}
+
+// Info de estreno: ficha Shuu (english, crunchyrollId, startDate,
+// episodesTotal, géneros, sinopsis) + AniList (english, synonyms,
+// source, estudio principal). Caché por anime; cualquier fallo
+// deja la tarjeta con lo que haya, nunca bloquea el envío.
+async function fetchEstrenoInfo(ep) {
+  const key = String(ep.animeId || ep.anilistId || ep.titulo || '')
+  if (key && global.shuuEstrenoCache.has(key)) return global.shuuEstrenoCache.get(key)
+  const info = {
+    titleEnglish: ep.titleEnglish || null,
+    titleSpanish: null,
+    crunchyroll: Boolean(ep.crunchyrollId),
+    startDate: null,
+    episodesTotal: null,
+    genres: [],
+    fuente: null,
+    estudio: null,
+    sinopsisEs: null,
+    cover: ep.coverImage || null,
+  }
+  let description = null
+  let synonyms = []
+  if (ep.animeId) {
+    try {
+      const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(ep.animeId)}`, {
+        headers: { accept: 'application/json' }, responseType: 'json', timeout: 10_000,
+      })
+      const ficha = data?.item || data
+      if (ficha?.id) {
+        info.titleEnglish = info.titleEnglish || ficha.titleEnglish || null
+        info.crunchyroll = info.crunchyroll || Boolean(ficha.crunchyrollId)
+        info.startDate = ficha.startDate || null
+        info.episodesTotal = Number(ficha.episodesTotal) || null
+        info.genres = Array.isArray(ficha.genres) ? ficha.genres : []
+        info.cover = info.cover || ficha.cover || null
+        description = ficha.description || null
+      }
+    } catch (_) {}
+  }
+  if (ep.anilistId) {
+    try {
+      const res = await fetch(ANILIST_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': UA },
+        body: JSON.stringify({
+          query: `query ($id: Int) { Media(id: $id, type: ANIME) {
+            title { english romaji } synonyms source episodes genres description(asHtml: false)
+            startDate { year month day }
+            studios(isMain: true) { nodes { name } }
+            coverImage { extraLarge large }
+          } }`,
+          variables: { id: Number(ep.anilistId) },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (res.ok) {
+        const media = (await res.json())?.data?.Media
+        if (media) {
+          info.titleEnglish = info.titleEnglish || media.title?.english || null
+          synonyms = Array.isArray(media.synonyms) ? media.synonyms : []
+          info.fuente = fuenteLabel(media.source)
+          info.estudio = media.studios?.nodes?.[0]?.name || null
+          info.episodesTotal = info.episodesTotal || Number(media.episodes) || null
+          if (!info.genres.length && Array.isArray(media.genres)) info.genres = media.genres
+          if (!info.startDate && media.startDate?.year) info.startDate = media.startDate
+          description = description || media.description || null
+          info.cover = info.cover || media.coverImage?.extraLarge || media.coverImage?.large || null
+        }
+      }
+    } catch (_) {}
+  }
+  info.titleSpanish = tituloEspanolDe(synonyms, [ep.titulo, info.titleEnglish])
+  if (description) info.sinopsisEs = await traducirSinopsis(description).catch(() => null)
+  if (key) {
+    if (global.shuuEstrenoCache.size >= 300) global.shuuEstrenoCache.delete(global.shuuEstrenoCache.keys().next().value)
+    global.shuuEstrenoCache.set(key, info)
+  }
+  return info
 }
 
 // ─── Imagen tarjeta: episodio primero, MAL/AniList de respaldo ──────────────
@@ -947,8 +1123,10 @@ async function enviarEpisodio(recipients, ep, item = {}, opciones = {}) {
 
   let tarjeta = null
   if (!sinTarjeta) {
-  // Imagen del episodio primero (como re-notify); respaldo portada
-  // MAL/AniList y por último la portada de Shuu.
+  // Capítulo 1 (temporada 1): tarjeta de ESTRENO con portada del
+  // anime; el resto, tarjeta normal con imagen del episodio.
+  const esEstreno = Number(ep.season || 1) === 1 && Number(ep.epNum) === 1
+  const estrenoInfo = esEstreno ? await fetchEstrenoInfo(ep).catch(() => null) : null
   let coverBuffer = null
   const descargarImagen = async (url) => {
     const absoluta = urlAbsolutaShuu(url)
@@ -957,25 +1135,37 @@ async function enviarEpisodio(recipients, ep, item = {}, opciones = {}) {
     return Buffer.isBuffer(buf) && buf.length > 512 ? buf : null
   }
   try {
-    coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
-    if (!coverBuffer) {
-      const coverUrl = await getCover(ep) || ep.coverImage
+    if (esEstreno) {
+      // Portada del anime primero (MAL/AniList/Shuu), episodio de respaldo.
+      const coverUrl = await getCover(ep).catch(() => null) || estrenoInfo?.cover || ep.coverImage
       coverBuffer = await descargarImagen(coverUrl).catch(() => null)
-    }
-    if (!coverBuffer && ep.coverImage) {
-      coverBuffer = await descargarImagen(ep.coverImage).catch(() => null)
+      if (!coverBuffer) coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
+    } else {
+      coverBuffer = await descargarImagen(ep.thumbnail).catch(() => null)
+      if (!coverBuffer) {
+        const coverUrl = await getCover(ep) || ep.coverImage
+        coverBuffer = await descargarImagen(coverUrl).catch(() => null)
+      }
+      if (!coverBuffer && ep.coverImage) {
+        coverBuffer = await descargarImagen(ep.coverImage).catch(() => null)
+      }
     }
   } catch (err) {
     console.warn(`[shuu-notify] No se pudo obtener la imagen de ${ep.titulo}: ${err.message}`)
   }
 
-  // Tarjeta en el formato de CID: nombre del capítulo en español y
-  // tipo (TV/TV Short/ONA…) como re-notify, en paralelo y con caché.
-  const [episodeTitleEs, animeFormat] = await Promise.all([
-    traducirTituloCapitulo(ep.episodeTitle).catch(() => tituloCapituloUtil(ep.episodeTitle)),
-    fetchAnimeFormat(ep).catch(() => null),
-  ])
-  const caption = buildCaption(ep, { episodeTitle: episodeTitleEs, animeFormat })
+  let caption
+  if (esEstreno && estrenoInfo) {
+    caption = buildEstrenoCaption(ep, estrenoInfo)
+  } else {
+    // Tarjeta en el formato de CID: nombre del capítulo en español y
+    // tipo (TV/TV Short/ONA…) como re-notify, en paralelo y con caché.
+    const [episodeTitleEs, animeFormat] = await Promise.all([
+      traducirTituloCapitulo(ep.episodeTitle).catch(() => tituloCapituloUtil(ep.episodeTitle)),
+      fetchAnimeFormat(ep).catch(() => null),
+    ])
+    caption = buildCaption(ep, { episodeTitle: episodeTitleEs, animeFormat })
+  }
   tarjeta = coverBuffer ? { image: coverBuffer, caption, hd: true } : { text: caption }
   // Portada como tio-notify: primero solo al central, antes de descargar;
   // a cada receptor le llega reenviada justo antes de su documento.
