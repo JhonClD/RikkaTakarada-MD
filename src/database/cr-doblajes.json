@@ -1,6 +1,6 @@
 {
-  "fecha": "2026-12-15",
-  "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (vía japan-pulse.com/noticias/crunchyroll-doblaje-latino-invierno-2027 y animetrending.com/news/2026/12/15/crunchyroll-unveils-winter-2027-anime-simulcast-lineup). Lista preliminar: Crunchyroll puede agregar más series.",
+  "fecha": "2026-12-23",
+  "fuente": "Crunchyroll: anuncio oficial del lineup de Invierno 2027 (15-dic-2026, vía japan-pulse.com/noticias/crunchyroll-doblaje-latino-invierno-2027 y animetrending.com/news/2026/12/15/crunchyroll-unveils-winter-2027-anime-simulcast-lineup; lista preliminar). Netflix/Disney+/Prime Video/HIDIVE: prensa de dic-2026 (animecollector 23-dic-2026; LevelUp para THE ONE PIECE; VIZ 21-dic-2026 para YAIBA). latino/castellano: true = confirmado, false = no anunciado en esa fuente, null = desconocido (no confirma ni niega).",
   "series": [
     {
       "aliases": [
@@ -8,7 +8,9 @@
         "Iruma-kun IruMafia"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "Welcome to Demon School! Iruma-kun: IruMafia Edition"
     },
@@ -17,21 +19,27 @@
         "Magical Buffs"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "Magical Buffs: The Support Caster is Stronger Than He Realized!"
     },
     {
       "aliases": [],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 2,
       "titulo": "MARRIAGETOXIN"
     },
     {
       "aliases": [],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "SSS-Class Revival Hunter"
     },
@@ -40,14 +48,18 @@
         "Ki ni Natteru Hito ga Otoko ja Nakatta"
       ],
       "castellano": true,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "The Guy She Was Interested In Wasn't a Guy at All"
     },
     {
       "aliases": [],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "Dengeki Daisy"
     },
@@ -56,7 +68,9 @@
         "Mashle"
       ],
       "castellano": true,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 3,
       "titulo": "MASHLE: MAGIC AND MUSCLES"
     },
@@ -65,14 +79,18 @@
         "Isekai de Cheat Skill wo Te ni Shita Ore wa, Genjitsu Sekai wo mo Musou Suru"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 2,
       "titulo": "I Got a Cheat Skill in Another World"
     },
     {
       "aliases": [],
       "castellano": true,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 3,
       "titulo": "Shangri-La Frontier"
     },
@@ -82,7 +100,9 @@
         "Spice and Wolf"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 2,
       "titulo": "Spice and Wolf: MERCHANT MEETS THE WISE WOLF"
     },
@@ -91,7 +111,9 @@
         "Sekai Saikou no Ansatsusha, Isekai Kizoku ni Tensei Suru"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 2,
       "titulo": "The World's Finest Assassin Gets Reincarnated in Another World as an Aristocrat"
     },
@@ -100,16 +122,131 @@
         "Guimi Zhi Zhu"
       ],
       "castellano": false,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": 2,
       "titulo": "Lord of Mysteries"
     },
     {
       "aliases": [],
       "castellano": true,
+      "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (15-dic-2026)",
       "latino": true,
+      "plataforma": "Crunchyroll",
       "temporada": null,
       "titulo": "Sekiro: No Defeat"
+    },
+    {
+      "aliases": [
+        "Kekkaishi no Ichirinka"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-06",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "plataforma": "Netflix",
+      "temporada": null,
+      "titulo": "Bride of the Barrier Master"
+    },
+    {
+      "aliases": [],
+      "castellano": null,
+      "estreno": "2027-01-09",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "plataforma": "Netflix",
+      "temporada": null,
+      "titulo": "Hirayasumi"
+    },
+    {
+      "aliases": [
+        "Akane Banashi"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-09",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "nota": "Disponibilidad según región",
+      "plataforma": "Netflix",
+      "temporada": 2,
+      "titulo": "Akane-banashi"
+    },
+    {
+      "aliases": [
+        "SAKAMOTO DAYS"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-18",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "plataforma": "Netflix",
+      "temporada": 2,
+      "titulo": "Sakamoto Days"
+    },
+    {
+      "aliases": [
+        "The One Piece"
+      ],
+      "castellano": null,
+      "estreno": "2027-02-04",
+      "fuente": "LevelUp (dic-2026): doblaje latino confirmado con reparto",
+      "latino": true,
+      "nota": "Doblaje latino confirmado con reparto",
+      "plataforma": "Netflix",
+      "temporada": null,
+      "titulo": "THE ONE PIECE"
+    },
+    {
+      "aliases": [
+        "The Fable"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-09",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "plataforma": "Disney+",
+      "temporada": 2,
+      "titulo": "THE FABLE"
+    },
+    {
+      "aliases": [
+        "YAIBA",
+        "Shin Samurai-den YAIBA",
+        "YAIBA: Samurai Legend Kaguya-hen"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-09",
+      "fuente": "VIZ (21-dic-2026): doblaje en español confirmado desde el 27-feb-2027",
+      "latino": true,
+      "nota": "Disney+ LATAM; doblaje en español confirmado desde el 27-feb-2027",
+      "plataforma": "Disney+",
+      "temporada": 2,
+      "titulo": "YAIBA: Samurai Legend"
+    },
+    {
+      "aliases": [],
+      "castellano": null,
+      "estreno": "2027-01-08",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "nota": "Estreno 8/9-ene-2027; confirmado en España, LATAM pendiente",
+      "plataforma": "Prime Video",
+      "temporada": null,
+      "titulo": "Historie"
+    },
+    {
+      "aliases": [
+        "Murcielago"
+      ],
+      "castellano": null,
+      "estreno": "2027-01-09",
+      "fuente": "Prensa de estrenos de anime de Invierno 2027 (animecollector, 23-dic-2026); doblaje no confirmado",
+      "latino": null,
+      "nota": "Países angloparlantes",
+      "plataforma": "HIDIVE",
+      "temporada": null,
+      "titulo": "MURCIÉLAGO"
     }
   ],
   "temporada": "Invierno 2027"

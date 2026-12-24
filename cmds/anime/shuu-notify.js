@@ -670,14 +670,21 @@ export function buildEstrenoCaption(ep, info = {}) {
   const { audios, subs } = audiosSubsDe(ep)
   const english = info.titleEnglish && info.titleEnglish !== titulo ? info.titleEnglish : null
   const fecha = formatearFechaEstreno(info.startDate)
-  const fechaLinea = [fecha, info.crunchyroll ? '*Crunchyroll*' : null].filter(Boolean).join(' | ')
-  // Doblaje confirmado: Crunchyroll manda (Shuu sube el latino/
-  // castellano después y marcaría ❌ falso, CID 2026-12-23); el
-  // audio real del archivo de Shuu también cuenta como prueba.
-  const cr = info.doblajeCr || {}
+  // Plataforma de la tabla de temporada (Netflix, Disney+, Prime
+  // Video, HIDIVE, Crunchyroll…); sin entrada, Crunchyroll si el
+  // anime trae crunchyrollId en Shuu.
   const tabla = info.doblajeTabla || {}
-  const hayLatino = Boolean(tabla.latino) || Boolean(cr.latino) || audios.includes('latino')
-  const hayCastellano = Boolean(tabla.castellano) || Boolean(cr.castellano) || audios.includes('castellano')
+  const plataforma = tabla.plataforma || (info.crunchyroll ? 'Crunchyroll' : null)
+  const fechaLinea = [fecha, plataforma ? `*${plataforma}*` : null].filter(Boolean).join(' | ')
+  // Doblaje confirmado: la tabla oficial y Crunchyroll mandan (Shuu
+  // sube el latino/castellano después y marcaría ❌ falso, CID
+  // 2026-12-23); el audio real del archivo de Shuu también cuenta
+  // como prueba. En la tabla, true confirma ✅; null es desconocido
+  // (no confirma ni niega: se sigue a API CR/Shuu) y false tampoco
+  // niega por sí solo, porque las listas son preliminares.
+  const cr = info.doblajeCr || {}
+  const hayLatino = tabla.latino === true || Boolean(cr.latino) || audios.includes('latino')
+  const hayCastellano = tabla.castellano === true || Boolean(cr.castellano) || audios.includes('castellano')
   const doblaje = `Latino 🇲🇽${hayLatino ? '✅' : ' ❌'} | Castellano 🇪🇸 ${hayCastellano ? '✅' : '❌'}`
   const generos = (Array.isArray(info.genres) ? info.genres : [])
     .map((g) => GENERO_ES[g] || g).filter(Boolean)
@@ -703,16 +710,23 @@ export function buildEstrenoCaption(ep, info = {}) {
 // ─── Doblajes oficiales de la temporada (JSON editable) ───────────────────
 // La tabla vive en src/database/cr-doblajes.json (orden de CID
 // 2026-12-23): { temporada, fuente, fecha, series: [{ titulo,
-// aliases, temporada, latino, castellano }] }. Hoy trae el anuncio
-// oficial de Crunchyroll del 15-dic-2026 para Invierno 2027: 13
-// series con latino, 4 también castellano. Lista PRELIMINAR:
-// Crunchyroll puede agregar más, por eso la tabla solo suma ✅
-// (nunca marca ❌ por sí sola) y detrás van la API de Crunchyroll
-// y los audios de Shuu. Actualizar cada temporada editando el JSON
-// (se recarga solo al cambiar el archivo, sin reiniciar el bot);
-// temporada: temporada anunciada (null = serie nueva/única); si el
-// título trae otra temporada, no calza. Si el JSON falta o está
-// roto, se sigue con API CR/Shuu sin fallar.
+// aliases, temporada, latino, castellano, plataforma, fuente }] }.
+// Invierno 2027: anuncio oficial de Crunchyroll del 15-dic-2026
+// (13 con latino, 4 también castellano) + Netflix, Disney+, Prime
+// Video e HIDIVE según prensa de dic-2026 (animecollector 23-dic,
+// LevelUp para THE ONE PIECE, VIZ 21-dic para YAIBA), porque no
+// solo Crunchyroll distribuye los animes (CID, 2026-12-23).
+// latino/castellano: true = confirmado ✅, false = no anunciado en
+// esa fuente, null = desconocido (no confirma ni niega: se sigue a
+// API CR/Shuu). Listas PRELIMINARES: la tabla solo suma ✅ (nunca
+// marca ❌ por sí sola) y detrás van la API de Crunchyroll y los
+// audios de Shuu; la plataforma de la entrada se muestra en la
+// línea de fecha de la tarjeta de estreno. Actualizar cada
+// temporada editando el JSON (se recarga solo al cambiar el
+// archivo, sin reiniciar el bot); temporada: temporada anunciada
+// (null = serie nueva/única); si el título trae otra temporada, no
+// calza. Si el JSON falta o está roto, se sigue con API CR/Shuu
+// sin fallar.
 const CR_DOBLAJES_FILE = path.join(DB_DIR, 'cr-doblajes.json')
 let crDoblajesCache = { mtimeMs: null, series: [] }
 
@@ -748,7 +762,9 @@ export function normalizarTituloDub(titulo) {
 }
 
 // Busca el anime en la tabla oficial por cualquiera de sus títulos
-// (romaji/english/synonyms). Devuelve {latino, castellano} o null.
+// (romaji/english/synonyms). Devuelve {latino, castellano,
+// plataforma} o null; latino/castellano pueden ser true, false o
+// null (desconocido).
 export function doblajeDeTabla(titulos) {
   const candidatos = (Array.isArray(titulos) ? titulos : [titulos]).filter(Boolean)
   for (const titulo of candidatos) {
@@ -760,7 +776,11 @@ export function doblajeDeTabla(titulos) {
       for (const alias of [entry.titulo, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].filter(Boolean)) {
         const aliasNorm = normalizarTituloDub(alias)
         if (norm === aliasNorm || (aliasNorm.length >= 8 && norm.includes(aliasNorm)) || (norm.length >= 8 && aliasNorm.includes(norm))) {
-          return { latino: !!entry.latino, castellano: !!entry.castellano }
+          return {
+            latino: entry.latino === true ? true : (entry.latino === false ? false : null),
+            castellano: entry.castellano === true ? true : (entry.castellano === false ? false : null),
+            plataforma: entry.plataforma || null,
+          }
         }
       }
     }
