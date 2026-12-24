@@ -110,6 +110,7 @@ global.shuuFormatCache = global.shuuFormatCache || new Map()
 global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
 global.shuuSynopsisEsCache = global.shuuSynopsisEsCache || new Map()
 global.shuuEstrenoCache = global.shuuEstrenoCache || new Map()
+global.shuuTotalCache = global.shuuTotalCache || new Map() // animeId -> episodesTotal
 global.shuuCrDubCache = global.shuuCrDubCache || new Map() // crunchyrollId -> {exp, value}
 global.shuuCrToken = global.shuuCrToken || { token: null, exp: 0 }
 
@@ -162,11 +163,17 @@ function cleanTitle(titulo, epNum) {
     .trim()
 }
 
-function buildFileName(titulo, epNum, slug = '', season = 1) {
+// Capítulo final (número == total conocido de la temporada): el
+// documento se renombra «12 Final <título>...» (orden de CID
+// 2026-12-24). Sin total conocido, sin marca. Solo el nombre del
+// documento: caption y tarjeta no cambian.
+export function buildFileName(titulo, epNum, slug = '', season = 1, episodesTotal = null) {
   const seasonNum = Number(season) > 1 ? Number(season) : getSeasonNumber(titulo, slug)
   const seasonLabel = seasonNum > 1 ? `T${seasonNum} ` : ''
+  const total = Number(episodesTotal)
+  const finalLabel = total > 0 && Number(epNum) === total ? 'Final ' : ''
   const title = cleanTitle(titulo || slug.replace(/[-_]+/g, ' '), epNum)
-  return `${zeroPad(epNum)} ${seasonLabel}${safeFile(title)} (1080p) [[𝗖𝗜𝗗]].mkv`
+  return `${zeroPad(epNum)} ${finalLabel}${seasonLabel}${safeFile(title)} (1080p) [[𝗖𝗜𝗗]].mkv`
 }
 
 // Socket vivo + envío con reintentos (mismo criterio que re-notify).
@@ -431,6 +438,7 @@ export function eventosDeEpisodio(anime, ep) {
     coverImage: anime.cover_image || anime.coverImage || anime.cover || null,
     season: ep.season || 1,
     epNum: ep.number,
+    episodesTotal: Number(anime.episodesTotal) || Number(anime.episodes_total) || null,
     episodeTitle: ep.title || null,
     animeFormat: formatLabel(anime.format),
     // Imagen del episodio primero (como re-notify). latest_thumbnail
@@ -525,6 +533,30 @@ async function fetchAnimeFormat(ep) {
   }
   if (label && key) global.shuuFormatCache.set(key, label)
   return label
+}
+
+// Total de capítulos de la temporada, para renombrar el documento
+// del capítulo final («12 Final ...»). /shuu-all ya lo trae en el
+// evento (ficha); el notificador lo pide a la ficha de Shuu. Caché
+// solo de positivos: si aún no se conoce, se reintenta en el
+// siguiente episodio. Sin total, el nombre va sin marca.
+async function fetchEpisodesTotal(ep) {
+  const conocido = Number(ep.episodesTotal)
+  if (conocido > 0) return conocido
+  const key = String(ep.animeId || '')
+  if (key && global.shuuTotalCache.has(key)) return global.shuuTotalCache.get(key)
+  let total = null
+  if (ep.animeId) {
+    try {
+      const data = await httpGet(`${SHUU_URL}/api/anime/${encodeURIComponent(ep.animeId)}`, {
+        headers: { accept: 'application/json' }, responseType: 'json', timeout: 10_000,
+      })
+      const ficha = data?.item || data
+      total = Number(ficha?.episodesTotal) || null
+    } catch (_) {}
+  }
+  if (total && key) global.shuuTotalCache.set(key, total)
+  return total
 }
 
 // Nombre del capítulo en español (orden de CID), como re-notify:
@@ -1524,7 +1556,8 @@ async function enviarEpisodio(recipients, ep, item = {}, opciones = {}) {
   const tmpDir = path.join(TEMP_VIDEOS_DIR, `shuu_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
   await fsp.mkdir(tmpDir, { recursive: true })
   try {
-    const fileName = buildFileName(ep.titulo, ep.epNum, ep.slug, ep.season)
+    const episodesTotal = await fetchEpisodesTotal(ep).catch(() => null)
+    const fileName = buildFileName(ep.titulo, ep.epNum, ep.slug, ep.season, episodesTotal)
     const videoPath = path.join(tmpDir, fileName)
     const { sizeBytes } = await descargarEpisodio(ep, videoPath)
     if (!sizeBytes || sizeBytes < MIN_VALID_BYTES) {
