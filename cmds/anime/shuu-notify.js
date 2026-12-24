@@ -107,6 +107,8 @@ global.shuuFormatCache = global.shuuFormatCache || new Map()
 global.shuuEpisodeTitleEsCache = global.shuuEpisodeTitleEsCache || new Map()
 global.shuuSynopsisEsCache = global.shuuSynopsisEsCache || new Map()
 global.shuuEstrenoCache = global.shuuEstrenoCache || new Map()
+global.shuuCrDubCache = global.shuuCrDubCache || new Map() // crunchyrollId -> {exp, value}
+global.shuuCrToken = global.shuuCrToken || { token: null, exp: 0 }
 
 // ─── Utilidades base ──────────────────────────────────────────────────────────
 
@@ -669,7 +671,14 @@ export function buildEstrenoCaption(ep, info = {}) {
   const english = info.titleEnglish && info.titleEnglish !== titulo ? info.titleEnglish : null
   const fecha = formatearFechaEstreno(info.startDate)
   const fechaLinea = [fecha, info.crunchyroll ? '*Crunchyroll*' : null].filter(Boolean).join(' | ')
-  const doblaje = `Latino 🇲🇽${audios.includes('latino') ? '✅' : ' ❌'} | Castellano 🇪🇸 ${audios.includes('castellano') ? '✅' : '❌'}`
+  // Doblaje confirmado: Crunchyroll manda (Shuu sube el latino/
+  // castellano después y marcaría ❌ falso, CID 2026-12-23); el
+  // audio real del archivo de Shuu también cuenta como prueba.
+  const cr = info.doblajeCr || {}
+  const tabla = info.doblajeTabla || {}
+  const hayLatino = Boolean(tabla.latino) || Boolean(cr.latino) || audios.includes('latino')
+  const hayCastellano = Boolean(tabla.castellano) || Boolean(cr.castellano) || audios.includes('castellano')
+  const doblaje = `Latino 🇲🇽${hayLatino ? '✅' : ' ❌'} | Castellano 🇪🇸 ${hayCastellano ? '✅' : '❌'}`
   const generos = (Array.isArray(info.genres) ? info.genres : [])
     .map((g) => GENERO_ES[g] || g).filter(Boolean)
   const sinopsis = info.sinopsisEs ? recortarSinopsis(info.sinopsisEs) : null
@@ -691,6 +700,243 @@ export function buildEstrenoCaption(ep, info = {}) {
   ].filter(Boolean).join('\n')
 }
 
+// ─── Doblajes oficiales de la temporada (JSON editable) ───────────────────
+// La tabla vive en src/database/cr-doblajes.json (orden de CID
+// 2026-12-23): { temporada, fuente, fecha, series: [{ titulo,
+// aliases, temporada, latino, castellano }] }. Hoy trae el anuncio
+// oficial de Crunchyroll del 15-dic-2026 para Invierno 2027: 13
+// series con latino, 4 también castellano. Lista PRELIMINAR:
+// Crunchyroll puede agregar más, por eso la tabla solo suma ✅
+// (nunca marca ❌ por sí sola) y detrás van la API de Crunchyroll
+// y los audios de Shuu. Actualizar cada temporada editando el JSON
+// (se recarga solo al cambiar el archivo, sin reiniciar el bot);
+// temporada: temporada anunciada (null = serie nueva/única); si el
+// título trae otra temporada, no calza. Si el JSON falta o está
+// roto, se sigue con API CR/Shuu sin fallar.
+const CR_DOBLAJES_FILE = path.join(DB_DIR, 'cr-doblajes.json')
+let crDoblajesCache = { mtimeMs: null, series: [] }
+
+function cargarDoblajesTemporada() {
+  let mtimeMs = null
+  try { mtimeMs = fs.statSync(CR_DOBLAJES_FILE).mtimeMs } catch {}
+  if (mtimeMs !== null && mtimeMs === crDoblajesCache.mtimeMs) return crDoblajesCache.series
+  let series = []
+  if (mtimeMs !== null) {
+    try {
+      const data = JSON.parse(fs.readFileSync(CR_DOBLAJES_FILE, 'utf8'))
+      if (Array.isArray(data?.series)) {
+        series = data.series.filter(e => e && (e.titulo || (Array.isArray(e.aliases) && e.aliases.length)))
+      }
+    } catch (e) {
+      console.warn('[shuu-notify] cr-doblajes.json ilegible, sigo con API CR/Shuu:', e.message)
+    }
+  }
+  crDoblajesCache = { mtimeMs, series }
+  return series
+}
+
+export function normalizarTituloDub(titulo) {
+  return String(titulo || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\b(?:season|temporada|part|cour)\s*\d+\b/g, ' ')
+    .replace(/\b(?:2nd|3rd|4th|5th|ii|iii|iv|v)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Busca el anime en la tabla oficial por cualquiera de sus títulos
+// (romaji/english/synonyms). Devuelve {latino, castellano} o null.
+export function doblajeDeTabla(titulos) {
+  const candidatos = (Array.isArray(titulos) ? titulos : [titulos]).filter(Boolean)
+  for (const titulo of candidatos) {
+    const norm = normalizarTituloDub(titulo)
+    if (!norm) continue
+    const seasonTitulo = getSeasonNumber(titulo)
+    for (const entry of cargarDoblajesTemporada()) {
+      if (entry.temporada && seasonTitulo > 1 && entry.temporada !== seasonTitulo) continue
+      for (const alias of [entry.titulo, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].filter(Boolean)) {
+        const aliasNorm = normalizarTituloDub(alias)
+        if (norm === aliasNorm || (aliasNorm.length >= 8 && norm.includes(aliasNorm)) || (norm.length >= 8 && aliasNorm.includes(norm))) {
+          return { latino: !!entry.latino, castellano: !!entry.castellano }
+        }
+      }
+    }
+  }
+  return null
+}
+
+// ─── Doblaje confirmado en Crunchyroll ─────────────────────────────────────
+// Shuu sube primero el subtitulado y el latino/castellano después:
+// confirmar ✅/❌ solo con el ep. 1 de Shuu da mala información
+// (CID, 2026-12-23). Si hay crunchyrollId (ID de serie, p. ej.
+// G79H23Z8P) se consulta Crunchyroll igual que cr-notify: impit,
+// www primero y beta-api de respaldo, token anónimo (probado
+// 2026-12-23: auth 200 y seasons/episodes 200 por beta-api; www
+// dio 403 Cloudflare desde la VM). El audio_locales de la temporada
+// solo trae ja-JP; los doblajes reales salen de versions[] de los
+// episodios de la temporada más reciente. Si el anónimo falla se
+// intenta el refresh_token de AniDL (config/cr_token.yml, el mismo
+// de cr-notify, nunca se imprime). Cualquier fallo → null y la
+// tarjeta cae a los audios del archivo de Shuu. Timeout corto y
+// caché por serie: nunca bloquea ni falla el envío.
+
+const CR_BASES = ['https://www.crunchyroll.com', 'https://beta-api.crunchyroll.com']
+const CR_UA = 'Crunchyroll/ANDROIDTV/3.81.0_22375 (Android 16; en-US; sdk_gphone64_x86_64)'
+// Credencial pública de cliente Android TV, la misma fallback de
+// crunchyroll-notify.js.
+const CR_BASIC_ANON = 'Basic c3pybGY4eHJsd2dlMjJteW0xemc6RzBJRHB6aFN3SUNiVFlEaVMyZEdNd2ljVHc4ZVVNSTA='
+const CR_DUB_TIMEOUT_MS = 6_000
+const CR_DUB_CACHE_MS = 12 * 60 * 60_000
+const CR_DUB_NEG_CACHE_MS = 60 * 60_000
+
+let shuuImpitPromise = null
+function getShuuImpit() {
+  if (!shuuImpitPromise) {
+    shuuImpitPromise = import('impit')
+      .then(({ Impit }) => new Impit({ browser: 'chrome' }))
+      .catch(() => null)
+  }
+  return shuuImpitPromise
+}
+
+async function crTlsFetch(url, options = {}) {
+  const impit = await getShuuImpit()
+  if (!impit) return fetch(url, options)
+  return impit.fetch(String(url), options)
+}
+
+function readCrRefreshToken() {
+  const dirs = [
+    process.env.ANIDL_DIR,
+    path.join(process.cwd(), 'multi-downloader-nx'),
+    path.join(process.cwd(), 'anidl'),
+  ].filter(Boolean)
+  for (const dir of dirs) {
+    try {
+      const content = fs.readFileSync(path.join(dir, 'config', 'cr_token.yml'), 'utf8')
+      const match = content.match(/^\s*refresh_token\s*:\s*['"]?([A-Za-z0-9._-]+)['"]?/m)
+      if (match?.[1]) return match[1].trim()
+    } catch (_) {}
+  }
+  return null
+}
+
+async function crPostToken(formParams) {
+  for (const base of [...CR_BASES].reverse()) { // beta primero en auth, como cr-notify
+    try {
+      const res = await crTlsFetch(`${base}/auth/v1/token`, {
+        method: 'POST',
+        headers: {
+          Authorization: CR_BASIC_ANON, Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'User-Agent': CR_UA,
+        },
+        body: new URLSearchParams(formParams).toString(),
+        signal: AbortSignal.timeout(CR_DUB_TIMEOUT_MS),
+      })
+      if (res.ok) return await res.json().catch(() => null)
+    } catch (_) {}
+  }
+  return null
+}
+
+async function getCrToken() {
+  const cached = global.shuuCrToken
+  if (cached.token && Date.now() < cached.exp - 30_000) return cached.token
+  const pair = Buffer.from(CR_BASIC_ANON.slice(6), 'base64').toString('utf8').split(':')
+  const deviceId = globalThis.crypto?.randomUUID?.() || `shuu-${Date.now()}`
+  let data = await crPostToken({
+    grant_type: 'client_id', scope: 'offline_access',
+    device_id: deviceId, device_name: 'emu64xa', device_type: 'ANDROIDTV',
+    client_id: pair[0], client_secret: pair[1],
+  })
+  if (!data?.access_token) {
+    const refreshToken = readCrRefreshToken()
+    if (refreshToken) {
+      data = await crPostToken({
+        grant_type: 'refresh_token', refresh_token: refreshToken,
+        scope: 'offline_access', client_id: pair[0], client_secret: pair[1],
+        device_id: deviceId, device_name: 'emu64xa', device_type: 'ANDROIDTV',
+      })
+    }
+  }
+  if (!data?.access_token) return null
+  cached.token = data.access_token
+  cached.exp = Date.now() + (Number(data.expires_in) || 3600) * 1000
+  return cached.token
+}
+
+async function crGetJson(token, pathAndQuery) {
+  for (const base of CR_BASES) { // www primero, beta-api respaldo
+    try {
+      const res = await crTlsFetch(`${base}${pathAndQuery}`, {
+        headers: { Authorization: `Bearer ${token}`, 'User-Agent': CR_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(CR_DUB_TIMEOUT_MS),
+      })
+      if (!res.ok) continue
+      const json = await res.json().catch(() => null)
+      const data = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.items) ? json.items : [])
+      if (data.length) return data
+    } catch (_) {}
+  }
+  return []
+}
+
+// Locales de audio de los episodios de una temporada (versions[]).
+export function crLocalesDeEpisodios(rows) {
+  const locales = new Set()
+  const norm = (c) => String(c || '').trim().replace(/_/g, '-').toLowerCase()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.audio_locale) locales.add(norm(row.audio_locale))
+    for (const v of Array.isArray(row?.versions) ? row.versions : []) {
+      if (v?.audio_locale) locales.add(norm(v.audio_locale))
+    }
+  }
+  return {
+    latino: locales.has('es-419') || locales.has('es-la'),
+    castellano: locales.has('es-es'),
+  }
+}
+
+export async function fetchCrDoblaje(crunchyrollId) {
+  const id = String(crunchyrollId || '').trim()
+  if (!/^[A-Za-z0-9]{6,}$/.test(id)) return null
+  const cached = global.shuuCrDubCache.get(id)
+  if (cached && Date.now() < cached.exp) return cached.value
+  let value = null
+  try {
+    const token = await getCrToken()
+    if (token) {
+      let seasons = await crGetJson(token, `/content/v2/cms/series/${id}/seasons?locale=es-419&preferred_audio_language=ja-JP`)
+      if (!seasons.length) {
+        seasons = await crGetJson(token, `/content/v2/cms/series/${id}/seasons?locale=en-US&preferred_audio_language=ja-JP`)
+      }
+      // Temporada más reciente con episodios (la del estreno); si la
+      // última aún no tiene, se prueba la anterior (máx. 3).
+      const ordenadas = [...seasons]
+        .filter((s) => s?.id)
+        .sort((a, b) => (Number(b.season_number) || 0) - (Number(a.season_number) || 0))
+        .slice(0, 3)
+      for (const season of ordenadas) {
+        let rows = await crGetJson(token, `/content/v2/cms/seasons/${season.id}/episodes?locale=es-419&preferred_audio_language=ja-JP`)
+        if (!rows.length) {
+          rows = await crGetJson(token, `/content/v2/cms/seasons/${season.id}/episodes?locale=en-US&preferred_audio_language=ja-JP`)
+        }
+        if (rows.length) { value = crLocalesDeEpisodios(rows); break }
+      }
+    }
+  } catch (_) { value = null }
+  if (global.shuuCrDubCache.size >= 300) global.shuuCrDubCache.delete(global.shuuCrDubCache.keys().next().value)
+  global.shuuCrDubCache.set(id, {
+    value,
+    exp: Date.now() + (value ? CR_DUB_CACHE_MS : CR_DUB_NEG_CACHE_MS),
+  })
+  return value
+}
+
 // Info de estreno: ficha Shuu (english, crunchyrollId, startDate,
 // episodesTotal, géneros, sinopsis) + AniList (english, synonyms,
 // source, estudio principal). Caché por anime; cualquier fallo
@@ -702,6 +948,9 @@ async function fetchEstrenoInfo(ep) {
     titleEnglish: ep.titleEnglish || null,
     titleSpanish: null,
     crunchyroll: Boolean(ep.crunchyrollId),
+    crunchyrollId: ep.crunchyrollId || null,
+    doblajeCr: null,
+    doblajeTabla: null,
     startDate: null,
     episodesTotal: null,
     genres: [],
@@ -721,6 +970,7 @@ async function fetchEstrenoInfo(ep) {
       if (ficha?.id) {
         info.titleEnglish = info.titleEnglish || ficha.titleEnglish || null
         info.crunchyroll = info.crunchyroll || Boolean(ficha.crunchyrollId)
+        info.crunchyrollId = info.crunchyrollId || ficha.crunchyrollId || null
         info.startDate = ficha.startDate || null
         info.episodesTotal = Number(ficha.episodesTotal) || null
         info.genres = Array.isArray(ficha.genres) ? ficha.genres : []
@@ -761,6 +1011,11 @@ async function fetchEstrenoInfo(ep) {
       }
     } catch (_) {}
   }
+  // Doblaje confirmado en Crunchyroll; si falla, null y la tarjeta
+  // usa los audios del archivo de Shuu.
+  if (info.crunchyrollId) info.doblajeCr = await fetchCrDoblaje(info.crunchyrollId).catch(() => null)
+  // Tabla oficial de la temporada (primera fuente, solo suma ✅).
+  info.doblajeTabla = doblajeDeTabla([ep.titulo, info.titleEnglish, ...synonyms])
   info.titleSpanish = tituloEspanolDe(synonyms, [ep.titulo, info.titleEnglish])
   if (description) info.sinopsisEs = await traducirSinopsis(description).catch(() => null)
   if (key) {

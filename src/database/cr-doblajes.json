@@ -1,0 +1,116 @@
+{
+  "fecha": "2026-12-15",
+  "fuente": "Anuncio oficial de Crunchyroll del lineup de Invierno 2027 (vía japan-pulse.com/noticias/crunchyroll-doblaje-latino-invierno-2027 y animetrending.com/news/2026/12/15/crunchyroll-unveils-winter-2027-anime-simulcast-lineup). Lista preliminar: Crunchyroll puede agregar más series.",
+  "series": [
+    {
+      "aliases": [
+        "Mairimashita! Iruma-kun: IruMafia Edition",
+        "Iruma-kun IruMafia"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": null,
+      "titulo": "Welcome to Demon School! Iruma-kun: IruMafia Edition"
+    },
+    {
+      "aliases": [
+        "Magical Buffs"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": null,
+      "titulo": "Magical Buffs: The Support Caster is Stronger Than He Realized!"
+    },
+    {
+      "aliases": [],
+      "castellano": false,
+      "latino": true,
+      "temporada": 2,
+      "titulo": "MARRIAGETOXIN"
+    },
+    {
+      "aliases": [],
+      "castellano": false,
+      "latino": true,
+      "temporada": null,
+      "titulo": "SSS-Class Revival Hunter"
+    },
+    {
+      "aliases": [
+        "Ki ni Natteru Hito ga Otoko ja Nakatta"
+      ],
+      "castellano": true,
+      "latino": true,
+      "temporada": null,
+      "titulo": "The Guy She Was Interested In Wasn't a Guy at All"
+    },
+    {
+      "aliases": [],
+      "castellano": false,
+      "latino": true,
+      "temporada": null,
+      "titulo": "Dengeki Daisy"
+    },
+    {
+      "aliases": [
+        "Mashle"
+      ],
+      "castellano": true,
+      "latino": true,
+      "temporada": 3,
+      "titulo": "MASHLE: MAGIC AND MUSCLES"
+    },
+    {
+      "aliases": [
+        "Isekai de Cheat Skill wo Te ni Shita Ore wa, Genjitsu Sekai wo mo Musou Suru"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": 2,
+      "titulo": "I Got a Cheat Skill in Another World"
+    },
+    {
+      "aliases": [],
+      "castellano": true,
+      "latino": true,
+      "temporada": 3,
+      "titulo": "Shangri-La Frontier"
+    },
+    {
+      "aliases": [
+        "Ookami to Koushinryou: MERCHANT MEETS THE WISE WOLF",
+        "Spice and Wolf"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": 2,
+      "titulo": "Spice and Wolf: MERCHANT MEETS THE WISE WOLF"
+    },
+    {
+      "aliases": [
+        "Sekai Saikou no Ansatsusha, Isekai Kizoku ni Tensei Suru"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": 2,
+      "titulo": "The World's Finest Assassin Gets Reincarnated in Another World as an Aristocrat"
+    },
+    {
+      "aliases": [
+        "Guimi Zhi Zhu"
+      ],
+      "castellano": false,
+      "latino": true,
+      "temporada": 2,
+      "titulo": "Lord of Mysteries"
+    },
+    {
+      "aliases": [],
+      "castellano": true,
+      "latino": true,
+      "temporada": null,
+      "titulo": "Sekiro: No Defeat"
+    }
+  ],
+  "temporada": "Invierno 2027"
+}
