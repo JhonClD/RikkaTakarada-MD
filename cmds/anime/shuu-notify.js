@@ -36,12 +36,12 @@
 //   nuevos no se toca). /shuu-all stop cancela, /shuu-all status
 //   muestra el avance. Solo manda la tarjeta inicial de temporada
 //   (con sinopsis) y luego los documentos, sin tarjeta por capítulo
-//   (orden de CID 2026-12-23). Desde el central va en modo «central
-//   primero, luego reenvía» (orden de CID 2026-12-23, tras probar el
-//   modo solo-chat): descarga y envía TODOS los capítulos al central
-//   primero guardando la referencia de cada documento, y al terminar
-//   reenvía portada + documentos a cada receptor sin volver a
-//   descargar. Fuera del central sigue solo a ese chat, sin reparto.
+//   (orden de CID 2026-12-23). Reparto desactivado por orden de CID
+//   (2026-12-23): solo al chat invocante, aunque sea el central. El
+//   modo «central primero, luego reenvía» queda tras la flag
+//   SHUU_ALL_REPARTIR (false): al activarla, desde el central descarga
+//   y envía TODOS los capítulos ahí primero y al terminar reenvía
+//   portada + documentos a cada receptor sin volver a descargar.
 //   El registro de enviados es por grupo, así re-ejecutar no duplica.
 
 import { generateForwardMessageContent, generateWAMessageFromContent, getDevice } from 'baileys'
@@ -1130,10 +1130,13 @@ async function procesarCola() {
 // cola, así un estreno no queda detrás de una temporada completa ni
 // se descarga en paralelo.
 
-// Reparto de /shuu-all activado por orden de CID (2026-12-23) solo
-// en modo «central primero, luego reenvía»: invocado en el central,
-// primero se carga la temporada completa ahí y después se reenvía a
-// los receptores. Fuera del central no hay reparto: solo ese chat.
+// Reparto de /shuu-all DESACTIVADO por orden de CID (2026-12-23,
+// «Y desactiva el envío a todos los grupos nuevamente»): envía SOLO
+// al chat donde se invoca, aunque sea el central. El modo «central
+// primero, luego reenvía» queda en el código tras esta flag; ponerla
+// en true lo reactiva (invocado en el central carga la temporada
+// completa ahí y después reenvía a los receptores).
+const SHUU_ALL_REPARTIR = false
 
 const ALL_DELAY_MS = 15_000
 
@@ -1264,7 +1267,11 @@ export async function traducirSinopsis(description) {
   return resultado
 }
 
-export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs = null, receptores = 0 } = {}) {
+// Caption inicial de /shuu-all en formato limpio (CID 2026-12-23):
+// con «>» al inicio, capítulos solo el número que se enviará a ese
+// grupo y sin líneas finales de reenvío/cancelación. Igual en
+// central y receptores.
+export function buildShuuAllCaption(anime, plan, { sinopsisEs = null } = {}) {
   const eventos = Array.isArray(plan?.eventos) ? plan.eventos : []
   const langs = new Set(eventos.flatMap((e) => e.langs || []))
   const audios = [
@@ -1290,16 +1297,14 @@ export function buildShuuAllCaption(anime, plan, { usedPrefix = '/', sinopsisEs 
   const sinopsis = sinopsisEs ? recortarSinopsis(sinopsisEs) : null
   return [
     `> ❀ ᴛíᴛᴜʟᴏ » ${anime.title}`,
-    `> ✰ ᴄᴀᴘíᴛᴜʟᴏs » *${eventos.length}* por enviar de ${plan.total}${plan.saltados ? ` (${plan.saltados} ya enviados, se saltan)` : ''}${plan.sinTipo?.length ? ` · ${plan.sinTipo.length} sin subs/doblaje` : ''}`,
+    `> ✰ ᴄᴀᴘíᴛᴜʟᴏs » ${eventos.length}`,
     tipoEstado ? `> ᗢ ᴛɪᴘᴏ » ${tipoEstado}` : null,
-    `> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » *${resolucion}*`,
+    `> ❒ ʀᴇsᴏʟᴜᴄɪóɴ » ${resolucion}`,
     audios.length ? `> ❍ ${audios.length > 1 ? 'ᴀᴜᴅɪᴏs' : 'ᴀᴜᴅɪᴏ'} » ${audios.join(' · ')}` : null,
     subs.length ? `> ⊞ ${subs.length > 1 ? 'sᴜʙs' : 'sᴜʙ'} » ${subs.join(' · ')}` : null,
     generos.length ? `> ✧ ɢéɴᴇʀᴏs » ${generos.join(' · ')}` : null,
     Number.isFinite(score) && score > 0 ? `> ✩ ᴘᴜɴᴛᴜᴀᴄɪóɴ » ${(score / 10).toFixed(1)}/10` : null,
     sinopsis ? `> ❖ sɪɴᴏᴘsɪs » ${sinopsis}` : null,
-    receptores > 0 ? `> ✦ Primero al central y luego reenvío a *${receptores}* grupo${receptores === 1 ? '' : 's'}.` : null,
-    `> ✦ En orden, de a uno. Cancela con *${usedPrefix}shuu-all stop*`,
   ].filter(Boolean).join('\n')
 }
 
@@ -1417,7 +1422,7 @@ async function procesarShuuAll(job) {
         // conteos de este grupo (lo que ya tenía se salta).
         const planGrupo = job.planesPorChat[chatId]
         const aviso = buildShuuAllCaption(anime, { ...planGrupo, eventos: pendientes }, {
-          usedPrefix: job.usedPrefix, sinopsisEs: job.sinopsisEs,
+          sinopsisEs: job.sinopsisEs,
         })
         global.shuuAllSending = true
         try {
@@ -1900,11 +1905,12 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if ([...global.shuuAllJobs.values()].some((j) => String(j.anime.id) === String(anime.id))) {
       return m.reply(`> ⏳ *${anime.title}* ya se está enviando en otra cola de shuu-all.`)
     }
-    // Modo «central primero, luego reenvía» (CID 2026-12-23): solo
-    // invocado en el central reparte; fuera del central, solo ese chat.
+    // Reparto desactivado (CID 2026-12-23): solo al chat invocante,
+    // aunque sea el central. Con SHUU_ALL_REPARTIR en true vuelve el
+    // modo «central primero, luego reenvía» a los receptores.
     const centralChatId = getCentralChatId()
     const esCentral = Boolean(centralChatId) && m.chat === centralChatId
-    const recipients = esCentral ? getRecipientChatIds() : [m.chat]
+    const recipients = SHUU_ALL_REPARTIR && esCentral ? getRecipientChatIds() : [m.chat]
     const receptores = recipients.slice(1)
     const seenIds = centralChatId ? new Set(seenDelCentral(centralChatId).ids) : new Set()
     const sentKeysPorChat = Object.fromEntries(
@@ -1929,7 +1935,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     global.shuuAllJobs.set(m.chat, job)
     const sinopsisEs = await traducirSinopsis(anime.description).catch(() => null)
     job.sinopsisEs = sinopsisEs
-    const aviso = buildShuuAllCaption(anime, plan, { usedPrefix, sinopsisEs, receptores: receptores.length })
+    const aviso = buildShuuAllCaption(anime, plan, { sinopsisEs })
     const cover = urlAbsolutaShuu(anime.coverImage || anime.cover_image)
     job.cover = cover
     if (cover) {
