@@ -21,15 +21,17 @@ const { File: MegaFile } = require('megajs')
 const veranimes = require('./veranimes.cjs')
 const latanime = require('./latanime.cjs')
 const monoschinos = require('./monoschinos.cjs')
+const cinecalidad = require('./cinecalidad.cjs')
 const createTerminalLogger = require('./terminal-log.cjs')
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const MAX_DOWNLOAD_BYTES = Math.min(2048, Math.max(20, Number(process.env.NIDL_MAX_DOWNLOAD_MB || process.env.ANIMEV1_MAX_DOWNLOAD_MB) || 2048)) * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.NIDL_DOWNLOAD_TIMEOUT_MS || process.env.ANIMEV1_DOWNLOAD_TIMEOUT_MS) || 15 * 60_000)
-const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', '1fichier', 'hexload', 'gofile', 'cloud', 'uqload', 'filemoon', 'mediafire', 'savefiles', 'lulustream', 'netu', 'hls']
+const PRIORITY = ['voe', 'byse', 'mp4upload', 'mixdrop', 'doodstream', 'streamwish', 'vidhide', 'mega', 'megaup', '1fichier', 'vimeos', 'hexload', 'gofile', 'cloud', 'uqload', 'filemoon', 'savefiles', 'lulustream', 'netu', 'hls', 'mediafire']
 const ENABLED_SERVERS = new Set(PRIORITY)
 const COMPATIBLE_VIDEO_SERVERS = new Set(['mp4upload', '1fichier', 'hls'])
 const DISABLED_SERVERS = ['yourupload', 'pixeldrain', 'pdrain', 'zilla']
+const MIN_VALID_BYTES = 256 * 1024
 const TEMP_DIR = path.resolve(process.env.NIDL_TEMP_DIR || process.env.ANIMEV1_TEMP_DIR || path.join(os.tmpdir(), 'rikka-nidl'))
 
 const downloadLog = createTerminalLogger('NIDL-DL')
@@ -45,6 +47,7 @@ function providerForUrl(episodeUrl) {
   if (host.endsWith('veranimes.net')) return { lib: veranimes, name: 'VerAnimes' }
   if (host.endsWith('latanime.org')) return { lib: latanime, name: 'LatAnime' }
   if (host.endsWith('monoschinos.st') || host.endsWith('monoschinos.net')) return { lib: monoschinos, name: 'MonosChinos' }
+  if (host.endsWith('cinecalidad.am') || host.endsWith('cinecalidad.ec')) return { lib: cinecalidad, name: 'CineCalidad' }
   return null
 }
 
@@ -86,6 +89,8 @@ function resolveServerToken(candidate) {
   if (/mixdrop|mxdrop|mixdrp|mixdroop/i.test(host)) return 'mixdrop'
   if (/mp4upload/i.test(host)) return 'mp4upload'
   if (/mega\.nz/i.test(host)) return 'mega'
+  if (/megaup/i.test(host)) return 'megaup'
+  if (/vimeos|vimeus/i.test(host)) return 'vimeos'
   if (/mediafire/i.test(host)) return 'mediafire'
   if (/1fichier/i.test(host)) return '1fichier'
   if (/filemoon/i.test(host)) return 'filemoon'
@@ -185,7 +190,7 @@ function isMegaCandidate(candidate, url) {
   return /mega(?:\.nz|\.co\.nz)/i.test(String(url || candidate?.url || '')) || /mega/i.test(String(candidate?.server || ''))
 }
 
-async function downloadMega(url, filePath, onStatus) {
+async function downloadMega(url, filePath, onStatus, maxBytes = MAX_DOWNLOAD_BYTES) {
   onStatus?.('Descargando desde Mega…')
   downloadLog('descarga Mega iniciada', { host: hostOf(url), salida: path.basename(filePath) })
   const file = MegaFile.fromURL(url)
@@ -194,8 +199,8 @@ async function downloadMega(url, filePath, onStatus) {
   const limiter = new Transform({
     transform(chunk, _encoding, callback) {
       downloadedBytes += chunk.length
-      if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-        callback(new Error(`El archivo de Mega supera el límite configurado de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`))
+      if (downloadedBytes > maxBytes) {
+        callback(new Error(`El archivo de Mega supera el límite configurado de ${Math.round(maxBytes / 1024 / 1024)} MB.`))
       } else {
         callback(null, chunk)
       }
@@ -505,7 +510,83 @@ async function readLimitedText(stream, maxBytes = 4 * 1024 * 1024) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-async function fetchWithExistingDownloader(candidate, url, basePath, onStatus) {
+
+// ─── Megaup y Vimeos (CineCalidad, verificado 2026-12-25) ───────────────────
+// Megaup: la página del archivo trae en un script el enlace final
+// download.megaup.net/?url=<token> y un temporizador corto (2 s). El
+// enlace final puede dar desafío Cloudflare según la IP de salida.
+// Vimeos: /d/<code> lista calidades (_x 1080p, _h 720p, _n 480p, _l 360p)
+// con tamaño; /d/<code>_<sufijo> trae un formulario POST (op=download_orig,
+// hash) protegido por Turnstile: sin token el POST devuelve la misma
+// página pidiendo verificación y el resolver falla con ese motivo.
+
+async function resolveMegaupUrl(url) {
+  const res = await axios.get(url, {
+    timeout: 30_000,
+    headers: { 'User-Agent': UA, Referer: 'https://www.cinecalidad.am/' },
+    proxy: false,
+    validateStatus: status => status >= 200 && status < 400,
+  })
+  const html = String(res.data ?? '')
+  const match = html.match(/https:\/\/download\.megaup\.net\/\?url=[^'"\s]+/)
+  if (!match) throw new Error('Megaup no trajo enlace de descarga en la página.')
+  const timerSec = Math.min(15, Number(html.match(/download-timer-seconds'\)\.html\((\d+)\)/)?.[1]) || 2)
+  if (timerSec > 0) await new Promise(resolve => setTimeout(resolve, timerSec * 1000))
+  return { url: match[0].replace(/&amp;/g, '&'), headers: { Referer: url } }
+}
+
+function parseVimeosQualities(html, baseUrl) {
+  const $ = cheerio.load(html)
+  const qualities = []
+  $('a[data-download-nav="quality"][href]').each((_, el) => {
+    const href = $(el).attr('href')
+    const label = $(el).attr('aria-label') || $(el).text()
+    const quality = label.match(/(\d{3,4}p)/i)?.[1] || null
+    const sizeText = $(el).text().match(/([\d.,]+)\s*(GB|MB)/i)
+    const sizeBytes = sizeText
+      ? Math.round(Number(sizeText[1].replace(',', '.')) * (sizeText[2].toUpperCase() === 'GB' ? 1024 ** 3 : 1024 ** 2))
+      : null
+    if (href) qualities.push({ url: new URL(href, baseUrl).href, quality, sizeBytes })
+  })
+  return qualities
+}
+
+async function resolveVimeosUrl(url, preferredQuality) {
+  const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.cinecalidad.am/' }
+  const page = await axios.get(url, { timeout: 30_000, headers, proxy: false, validateStatus: s => s >= 200 && s < 400 })
+  const qualities = parseVimeosQualities(String(page.data ?? ''), url)
+  if (!qualities.length) throw new Error('Vimeos no listó calidades de descarga.')
+  const wanted = String(preferredQuality || '').toLowerCase()
+  const chosen = qualities.find(q => wanted && q.quality?.toLowerCase() === wanted)
+    || qualities.find(q => q.quality === '720p')
+    || qualities.find(q => q.quality === '480p')
+    || qualities[qualities.length - 1]
+  const formPage = await axios.get(chosen.url, { timeout: 30_000, headers: { ...headers, Referer: url }, proxy: false, validateStatus: s => s >= 200 && s < 400 })
+  const $ = cheerio.load(String(formPage.data ?? ''))
+  const fields = {}
+  $('form[data-download-form] input[type="hidden"]').each((_, el) => { fields[$(el).attr('name')] = $(el).attr('value') || '' })
+  if (!fields.op || !fields.hash) throw new Error('Vimeos no trajo formulario de descarga.')
+  const post = await axios.post(chosen.url, new URLSearchParams(fields), {
+    timeout: 30_000,
+    headers: { ...headers, Referer: chosen.url, 'Content-Type': 'application/x-www-form-urlencoded' },
+    proxy: false,
+    maxRedirects: 0,
+    validateStatus: s => s >= 200 && s < 400,
+  }).catch(err => err.response || Promise.reject(err))
+  const location = post.headers?.location
+  if (location && /^https?:\/\//i.test(location)) {
+    return { url: location, sizeBytes: chosen.sizeBytes, quality: chosen.quality, headers: { Referer: chosen.url } }
+  }
+  const html = String(post.data ?? '')
+  const direct = html.match(/https?:\/\/[^'"\s]+\.(?:mp4|mkv)(?:\?[^'"\s]*)?/i)?.[0]
+  if (direct) return { url: direct.replace(/&amp;/g, '&'), sizeBytes: chosen.sizeBytes, quality: chosen.quality, headers: { Referer: chosen.url } }
+  if (/turnstile|verificación de seguridad/i.test(html)) {
+    throw new Error('Vimeos pide verificación Turnstile para descargar.')
+  }
+  throw new Error('Vimeos no entregó enlace directo.')
+}
+
+async function fetchWithExistingDownloader(candidate, url, basePath, onStatus, maxBytes = MAX_DOWNLOAD_BYTES) {
   const token = candidate.token || resolveServerToken(candidate)
   const outputPath = `${basePath}.mp4`
   if (token === 'voe') {
@@ -555,7 +636,7 @@ async function fetchWithExistingDownloader(candidate, url, basePath, onStatus) {
   if (token === '1fichier') {
     const plugin = await import('../../cmds/downloads/onefichier-dl.js')
     onStatus?.('Descargando con el plugin 1fichier…')
-    return plugin.downloadOneFichierFile(url, basePath, { maxBytes: MAX_DOWNLOAD_BYTES })
+    return plugin.downloadOneFichierFile(url, basePath, { maxBytes })
   }
   if (token === 'filemoon') {
     const plugin = await import('../../cmds/downloads/filemoon-dl.js')
@@ -597,6 +678,17 @@ async function fetchWithExistingDownloader(candidate, url, basePath, onStatus) {
     onStatus?.('Descargando con el plugin Cloud (1CloudFile)…')
     return plugin.downloadCloudfileFile(url, outputPath)
   }
+  if (token === 'megaup' || token === 'vimeos') {
+    onStatus?.(`Resolviendo ${token === 'megaup' ? 'Megaup' : 'Vimeos'}…`)
+    const direct = token === 'megaup'
+      ? await resolveMegaupUrl(url)
+      : await resolveVimeosUrl(url, candidate.quality)
+    downloadLog('enlace directo resuelto', { servidor: token, host: hostOf(direct.url), tamaño: direct.sizeBytes ? formatBytes(direct.sizeBytes) : 'desconocido' })
+    if (direct.sizeBytes && direct.sizeBytes > maxBytes) {
+      throw new Error(`El archivo de ${token} supera el límite (${formatBytes(direct.sizeBytes)}).`)
+    }
+    return fetchCandidate({ ...candidate, url: direct.url, headers: direct.headers, direct: true }, basePath, onStatus, maxBytes)
+  }
   if (token === 'mediafire') {
     const plugin = await import('../../cmds/downloads/downloader-mediafire.js')
     onStatus?.('Descargando con el plugin Mediafire…')
@@ -605,7 +697,7 @@ async function fetchWithExistingDownloader(candidate, url, basePath, onStatus) {
   return null
 }
 
-async function fetchCandidate(candidate, basePath, onStatus) {
+async function fetchCandidate(candidate, basePath, onStatus, maxBytes = MAX_DOWNLOAD_BYTES) {
   let url = normalizeCandidateUrl(candidate.url, candidate.server)
   if (!url) throw new Error('URL de servidor no válida.')
   downloadLog('abriendo candidato', {
@@ -625,11 +717,11 @@ async function fetchCandidate(candidate, basePath, onStatus) {
   } catch (_) {}
   let filePath = `${basePath}.mp4`
 
-  const pluginDownload = await fetchWithExistingDownloader(candidate, url, basePath, onStatus)
+  const pluginDownload = candidate.direct ? null : await fetchWithExistingDownloader(candidate, url, basePath, onStatus, maxBytes)
   if (pluginDownload) return pluginDownload
 
   if (isMegaCandidate(candidate, url)) {
-    return { filePath: await downloadMega(url, filePath, onStatus), extension: '.mp4', mimetype: 'video/mp4' }
+    return { filePath: await downloadMega(url, filePath, onStatus, maxBytes), extension: '.mp4', mimetype: 'video/mp4' }
   }
 
   if (isHlsUrl(url)) {
@@ -660,7 +752,7 @@ async function fetchCandidate(candidate, basePath, onStatus) {
     contentType: contentType || 'no indicado',
     tamañoEsperado: contentLength ? formatBytes(contentLength) : 'desconocido',
   })
-  if (contentLength > MAX_DOWNLOAD_BYTES) {
+  if (contentLength > maxBytes) {
     response.data.destroy()
     throw new Error(`El archivo supera el límite configurado de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`)
   }
@@ -678,11 +770,11 @@ async function fetchCandidate(candidate, basePath, onStatus) {
     const mediaUrl = extractMediaUrl(html, finalUrl)
     if (mediaUrl && mediaUrl !== finalUrl) {
       downloadLog('medio extraído de HTML', { servidor: candidate.server || 'servidor', host: hostOf(mediaUrl) })
-      return fetchCandidate({ ...candidate, url: mediaUrl }, basePath, onStatus)
+      return fetchCandidate({ ...candidate, url: mediaUrl }, basePath, onStatus, maxBytes)
     }
     const browserResult = await resolveWithBrowser(finalUrl, referer, onStatus)
     if (browserResult?.url && browserResult.url !== finalUrl) {
-      return fetchCandidate({ ...candidate, url: browserResult.url, headers: browserResult.headers }, basePath, onStatus)
+      return fetchCandidate({ ...candidate, url: browserResult.url, headers: browserResult.headers }, basePath, onStatus, maxBytes)
     }
     throw new Error(`No pude extraer un video directo de ${candidate.server}.`)
   }
@@ -695,8 +787,8 @@ async function fetchCandidate(candidate, basePath, onStatus) {
   const limiter = new Transform({
     transform(chunk, _encoding, callback) {
       downloadedBytes += chunk.length
-      if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-        callback(new Error(`El archivo supera el límite configurado de ${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)} MB.`))
+      if (downloadedBytes > maxBytes) {
+        callback(new Error(`El archivo supera el límite configurado de ${Math.round(maxBytes / 1024 / 1024)} MB.`))
       } else {
         if (downloadedBytes >= nextProgressAt) {
           const percent = contentLength ? Math.min(100, Math.round(downloadedBytes / contentLength * 100)) : null
@@ -756,6 +848,8 @@ function listCandidates(data, variant, preferredQuality = null) {
       return true
     })
     .sort((a, b) => {
+      const explicit = (Number(a.priority) || 0) - (Number(b.priority) || 0)
+      if (explicit) return explicit
       const serverPriority = item => {
         const index = PRIORITY.indexOf(item.token || resolveServerToken(item))
         return index < 0 ? PRIORITY.length : index
@@ -775,6 +869,7 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
   const normalizedEpisodeUrl = safeHttpUrl(episodeUrl)
   if (!normalizedEpisodeUrl) throw new Error('La URL del episodio no es válida.')
   const variant = String(options.variant || 'SUB').toUpperCase() === 'DUB' ? 'DUB' : 'SUB'
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : MAX_DOWNLOAD_BYTES
   const apiKeys = options.apiKeys || {}
   downloadLog('solicitando enlaces de episodio', {
     título: options.title || 'Anime',
@@ -782,12 +877,12 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
     variante: variant,
     calidadPreferida: options.quality || 'automática',
     host: hostOf(normalizedEpisodeUrl),
-    límite: formatBytes(MAX_DOWNLOAD_BYTES),
+    límite: formatBytes(maxBytes),
     tiempoLímiteMin: Math.round(DOWNLOAD_TIMEOUT_MS / 60_000),
     apiConfiguradas: Object.entries(apiKeys).filter(([, value]) => Boolean(value)).map(([name]) => name),
   })
   const provider = providerForUrl(normalizedEpisodeUrl)
-  if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime ni MonosChinos.')
+  if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime, MonosChinos ni CineCalidad.')
   const response = await provider.lib.getEpisodeLinks(normalizedEpisodeUrl, true)
   const candidates = listCandidates(response?.data, variant, options.quality)
   downloadLog('enlaces de episodio recibidos', {
@@ -808,12 +903,12 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
     })
     options.onStatus?.(`Probando ${candidate.server || 'servidor'} (${variant})…`)
     try {
-      const downloadedFile = await fetchCandidate(candidate, basePath, options.onStatus)
+      const downloadedFile = await fetchCandidate(candidate, basePath, options.onStatus, maxBytes)
       const file = needsWhatsAppCompatibility(candidate)
         ? await normalizeVideoForWhatsApp(downloadedFile.filePath, basePath, options.onStatus)
         : downloadedFile
       const stat = await fs.promises.stat(file.filePath)
-      if (stat.size < MIN_VALID_BYTES || stat.size >= MAX_DOWNLOAD_BYTES) {
+      if (stat.size < MIN_VALID_BYTES || stat.size > maxBytes) {
         await fs.promises.rm(file.filePath, { force: true })
         throw new Error('El archivo descargado no tiene un tamaño válido.')
       }
@@ -860,4 +955,7 @@ module.exports = {
   _providerForUrl: providerForUrl,
   _normalizeStreamWishUrl: normalizeStreamWishUrl,
   _listCandidates: listCandidates,
+  _resolveMegaupUrl: resolveMegaupUrl,
+  _resolveVimeosUrl: resolveVimeosUrl,
+  _parseVimeosQualities: parseVimeosQualities,
 }
