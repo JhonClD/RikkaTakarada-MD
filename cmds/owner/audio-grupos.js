@@ -2,7 +2,8 @@
  * audio-grupos.js — Rikka-TakaradaMD
  * Comando owner: /audio-grupos
  * Envía «Last Christmas» (Wham!) como nota de voz (ogg/opus, ptt)
- * a todos los grupos donde está el bot, con pausa entre envíos.
+ * a todos los grupos donde está el bot, con pausa entre envíos, y
+ * tras el audio la imagen de Navidad con su caption.
  */
 
 import fs from 'fs';
@@ -16,6 +17,8 @@ const AUDIO_URL = 'https://music.youtube.com/watch?v=4Hf_3b9_vi4';
 const CACHE_DIR = path.join(process.cwd(), 'tmp', 'audio-grupos');
 const CACHE_OGG = path.join(CACHE_DIR, '4Hf_3b9_vi4.ogg');
 const PAUSA_MS = 4000;
+const IMAGEN_NAVIDAD = path.join(process.cwd(), 'src', 'assets', 'navidad-2026.jpg');
+const CAPTION_NAVIDAD = '🎄𝑴𝒆𝒓𝒓𝒚 𝑪𝒉𝒓𝒊𝒔𝒕𝒎𝒂𝒔🎄';
 const FLAT_WAVEFORM = new Uint8Array(64).fill(0);
 
 let enviando = false;
@@ -46,6 +49,8 @@ async function enviarATodos(conn) {
   const seconds = await ffprobeDuration(CACHE_OGG).catch(() => undefined);
   const participating = await conn.groupFetchAllParticipating();
   const grupos = Object.keys(participating || {}).filter((id) => id.endsWith('@g.us'));
+  let imagen = null;
+  try { imagen = fs.readFileSync(IMAGEN_NAVIDAD); } catch (e) { console.error('[audio-grupos] Imagen Navidad:', e.message); }
   let enviados = 0;
   const fallidos = [];
   for (const chatId of grupos) {
@@ -58,6 +63,13 @@ async function enviarATodos(conn) {
         waveform: FLAT_WAVEFORM,
       });
       enviados += 1;
+      if (imagen) {
+        try {
+          await conn.sendMessage(chatId, { image: imagen, caption: CAPTION_NAVIDAD });
+        } catch (e) {
+          fallidos.push(`${participating[chatId]?.subject || chatId} (imagen): ${e.message}`);
+        }
+      }
     } catch (e) {
       fallidos.push(`${participating[chatId]?.subject || chatId}: ${e.message}`);
     }
