@@ -5,8 +5,9 @@
 // el doblaje; si falta un idioma en un capítulo se salta ese idioma y
 // se anota en el resumen, sin frenar la cola.
 //
-// - /nidl-all <anime> [T2] [sub|lat|cast|ambos]  (ambos = SUB+Latino)
-// - /nidl-all stop|status
+// - /ver-all <anime> [T2]  (SUB desde VerAnimes)
+// - /lat-all <anime> [T2]  (Latino desde LatAnime; cast|ambos opcional)
+// - /ver-all stop|status · /lat-all stop|status
 // - Portada inicial y documentos con caption limpia «>» en cada línea,
 //   sin emojis en la caption de descarga (estilo CID).
 // - Registro propio src/database/nidl_all_sent.json por
@@ -72,9 +73,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const zeroPad = (n) => String(Number(n) || 0).padStart(2, '0')
 
 // ─── Argumentos ───────────────────────────────────────────────────────────────
-// /nidl-all <anime> [T2] [sub|lat|cast|ambos]; temporada e idioma pueden
-// ir en cualquier orden al final, también pegados («T2lat»).
-export function parseNidlAllArgs(text) {
+// /ver-all y /lat-all <anime> [T2] [sub|lat|cast|ambos]; el comando
+// fija el idioma por defecto (ver-all=SUB, lat-all=Latino) y un token
+// de idioma al final lo puede cambiar. Temporada e idioma pueden ir
+// en cualquier orden al final, también pegados («T2lat»).
+export function parseNidlAllArgs(text, variantesDefault = ['sub']) {
   const raw = String(text || '').trim()
   if (/^(stop|parar|cancelar)$/i.test(raw)) return { accion: 'stop' }
   if (/^(status|estado)$/i.test(raw)) return { accion: 'status' }
@@ -104,7 +107,7 @@ export function parseNidlAllArgs(text) {
       changed = true
     }
   }
-  return { accion: 'enviar', query: tokens.join(' ').trim(), season, variantes: variantes || ['sub', 'lat'] }
+  return { accion: 'enviar', query: tokens.join(' ').trim(), season, variantes: variantes || variantesDefault }
 }
 
 // ─── Plan puro ────────────────────────────────────────────────────────────────
@@ -500,19 +503,20 @@ async function procesarNidlAll(job) {
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
-const handler = async (m, { conn, text = '', usedPrefix = '/' }) => {
+const handler = async (m, { conn, text = '', usedPrefix = '/', command = '' }) => {
   if (conn) global.nidlAllConn = conn
-  const parsed = parseNidlAllArgs(text)
+  const esLat = /^lat-all$/i.test(command)
+  const parsed = parseNidlAllArgs(text, esLat ? ['lat'] : ['sub'])
 
   if (parsed.accion === 'stop') {
     const job = global.nidlAllJobs.get(m.chat)
-    if (!job) return m.reply('> ℹ️ No hay cola de nidl-all en este chat.')
+    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all en este chat.')
     job.cancelado = true
     return m.reply('> 🛑 Cancelando… termina el archivo en curso y para.')
   }
   if (parsed.accion === 'status') {
     const job = global.nidlAllJobs.get(m.chat)
-    if (!job) return m.reply('> ℹ️ No hay cola de nidl-all en este chat.')
+    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all en este chat.')
     const fase = job.fase === 'reenvío'
       ? `reenvío a grupo *${job.receptores.indexOf(job.grupoActual) + 1}/${job.receptores.length}*, reenviados *${job.reenviados}/${job.totalReenvio}*`
       : `central, enviados *${job.enviados}/${job.planesPorChat[job.chat].tareas.length}*`
@@ -520,13 +524,13 @@ const handler = async (m, { conn, text = '', usedPrefix = '/' }) => {
     return m.reply(`> 📡 *${job.titulo}* T${job.temporada}: fase ${fase}, va por el capítulo *${actual}*, saltados *${job.saltados}*${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}${job.fallosReenvio.length ? `, fallaron reenvíos: ${job.fallosReenvio.join(', ')}` : ''}.`)
   }
   if (!parsed.query) {
-    return m.reply(`> Uso: *${usedPrefix}nidl-all <anime> [T2] [sub|lat|cast|ambos]*\n> Ejemplo: *${usedPrefix}nidl-all Solo Leveling T2* (SUB + Latino separados)`)
+    return m.reply(`> Uso: *${usedPrefix}ver-all <anime> [T2]* (SUB) · *${usedPrefix}lat-all <anime> [T2]* (Latino)\n> Ejemplo: *${usedPrefix}lat-all Solo Leveling T2*`)
   }
   if (global.nidlAllJobs.has(m.chat)) {
-    return m.reply(`> ⏳ Ya hay una cola de nidl-all en este chat. Cancela con *${usedPrefix}nidl-all stop*`)
+    return m.reply(`> ⏳ Ya hay una cola en este chat. Cancela con *${usedPrefix}${esLat ? 'lat-all' : 'ver-all'} stop*`)
   }
   if (global.nidlAllJobs.size) {
-    return m.reply('> ⏳ Ya hay una cola de nidl-all corriendo en otro chat; espera a que termine.')
+    return m.reply('> ⏳ Ya hay una cola de ver-all/lat-all corriendo en otro chat; espera a que termine.')
   }
 
   const { query, season: seasonWanted, variantes } = parsed
@@ -633,8 +637,8 @@ const handler = async (m, { conn, text = '', usedPrefix = '/' }) => {
 // Ganchos de prueba (no usados por el bot).
 export { buscarSub as _buscarSub, buscarDub as _buscarDub, claveObra as _claveObra }
 
-handler.help = ['nidl-all <anime> [T2] [sub|lat|cast|ambos]', 'nidl-all stop|status']
+handler.help = ['ver-all <anime> [T2]', 'lat-all <anime> [T2]', 'ver-all stop|status', 'lat-all stop|status']
 handler.tags = ['anime', 'downloader']
-handler.command = /^(?:nidl-all)$/i
+handler.command = /^(?:ver-all|lat-all)$/i
 
 export default handler
