@@ -166,8 +166,6 @@ export async function startBot() {
   });
 
   global.sock = sock;
-  global.conn = sock;
-  global.crConn = sock;
   sock.ev.on("creds.update", saveCreds);
   sock.sendText = (jid, text, quoted = "", options) => sock.sendMessage(jid, { text, ...options }, { quoted });
   sock.decodeJid = (jid) => {

@@ -2535,7 +2535,7 @@ function socketSirve(sock) {
 }
 
 function getConn(preferred = null) {
-  for (const candidate of [global.sock, global.conn, global.crConn, preferred, storedConn]) {
+  for (const candidate of [global.conn, global.crConn, preferred, storedConn]) {
     if (socketSirve(candidate)) return candidate
   }
   return null
