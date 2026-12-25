@@ -274,7 +274,7 @@ function socketSirve(sock) {
   return true
 }
 function getAutoDlConn() {
-  for (const candidate of [global.conn, global.crConn, runtime.connection]) {
+  for (const candidate of [global.sock, global.conn, global.crConn, runtime.connection]) {
     if (socketSirve(candidate)) return candidate
   }
   return null
