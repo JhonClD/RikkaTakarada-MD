@@ -14,6 +14,9 @@ import { ytDownload, ffprobeDuration } from '../../src/libraries/youtube-scraper
 
 const execFilePromise = promisify(execFile);
 const AUDIO_URL = 'https://music.youtube.com/watch?v=4Hf_3b9_vi4';
+// Ogg/opus ya convertido (enlace temporal, vence 2026-12-27): se intenta
+// primero porque YouTube bloqueó la descarga por anti-bot en el host.
+const OGG_URL = 'https://muse.ai/files/1486161631244107/1496876275102255/zvc934oslbbj8uzruucn1o08/last-christmas.ogg';
 const CACHE_DIR = path.join(process.cwd(), 'tmp', 'audio-grupos');
 const CACHE_OGG = path.join(CACHE_DIR, '4Hf_3b9_vi4.ogg');
 const PAUSA_MS = 4000;
@@ -29,6 +32,18 @@ async function obtenerOpus() {
     return fs.readFileSync(CACHE_OGG);
   }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
+  try {
+    const res = await fetch(OGG_URL);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const ogg = Buffer.from(await res.arrayBuffer());
+    if (!ogg.length) throw new Error('ogg vacío');
+    const tmpOgg = `${CACHE_OGG}.tmp-${Date.now()}`;
+    fs.writeFileSync(tmpOgg, ogg);
+    fs.renameSync(tmpOgg, CACHE_OGG);
+    return ogg;
+  } catch (e) {
+    console.error('[audio-grupos] Descarga ogg directo falló, usando ytDownload:', e.message);
+  }
   const tmpMp3 = path.join(CACHE_DIR, `descarga-${Date.now()}.mp3`);
   try {
     const { buffer } = await ytDownload(AUDIO_URL, 'audio');
