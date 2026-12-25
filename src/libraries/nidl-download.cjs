@@ -1,8 +1,10 @@
-// nidl-download.cjs — descargador generalizado de nidl (VerAnimes + LatAnime).
+// nidl-download.cjs — descargador generalizado de nidl (VerAnimes +
+// LatAnime + MonosChinos).
 // Copia la lógica de animev1-download.cjs (misma downloadEpisodeFile /
 // cleanupDownloadFile, mismo nombre de archivo y caption) pero el proveedor
 // se detecta por la URL del episodio: wwv.veranimes.net -> veranimes.cjs,
-// latanime.org -> latanime.cjs. Los enlaces de ambos sitios llegan como
+// latanime.org -> latanime.cjs, monoschinos.st -> monoschinos.cjs.
+// Los enlaces de los tres sitios llegan como
 // { server, url } y se resuelven con los plugins de
 // cmds/downloads/ o con la descarga directa genérica.
 const fs = require('node:fs')
@@ -18,6 +20,7 @@ const cheerio = require('cheerio')
 const { File: MegaFile } = require('megajs')
 const veranimes = require('./veranimes.cjs')
 const latanime = require('./latanime.cjs')
+const monoschinos = require('./monoschinos.cjs')
 const createTerminalLogger = require('./terminal-log.cjs')
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -41,6 +44,7 @@ function providerForUrl(episodeUrl) {
   try { host = new URL(episodeUrl).hostname.toLowerCase() } catch (_) {}
   if (host.endsWith('veranimes.net')) return { lib: veranimes, name: 'VerAnimes' }
   if (host.endsWith('latanime.org')) return { lib: latanime, name: 'LatAnime' }
+  if (host.endsWith('monoschinos.st') || host.endsWith('monoschinos.net')) return { lib: monoschinos, name: 'MonosChinos' }
   return null
 }
 
@@ -783,7 +787,7 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
     apiConfiguradas: Object.entries(apiKeys).filter(([, value]) => Boolean(value)).map(([name]) => name),
   })
   const provider = providerForUrl(normalizedEpisodeUrl)
-  if (!provider) throw new Error('La URL del episodio no es de VerAnimes ni de LatAnime.')
+  if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime ni MonosChinos.')
   const response = await provider.lib.getEpisodeLinks(normalizedEpisodeUrl, true)
   const candidates = listCandidates(response?.data, variant, options.quality)
   downloadLog('enlaces de episodio recibidos', {

@@ -7,7 +7,9 @@
 //
 // - /ver-all <anime> [T2]  (SUB desde VerAnimes)
 // - /lat-all <anime> [T2]  (Latino desde LatAnime; cast|ambos opcional)
-// - /ver-all stop|status · /lat-all stop|status
+// - /mono-all <anime> [T2] (SUB desde MonosChinos, catálogo viejo+nuevo;
+//   variante 'mono' en el registro, separada del 'sub' de VerAnimes)
+// - /ver-all stop|status · /lat-all stop|status · /mono-all stop|status
 // - Portada inicial y documentos con caption limpia «>» en cada línea,
 //   sin emojis en la caption de descarga (estilo CID).
 // - Registro propio src/database/nidl_all_sent.json por
@@ -31,6 +33,7 @@ import { loadEnv } from '../../src/funcion/env.js'
 import { DATA_DIR } from '../../src/funcion/paths.js'
 import veranimes from '../../src/libraries/veranimes.cjs'
 import latanime from '../../src/libraries/latanime.cjs'
+import monoschinos from '../../src/libraries/monoschinos.cjs'
 import nidlDownloader from '../../src/libraries/nidl-download.cjs'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
 import createTerminalLogger from '../../src/libraries/terminal-log.cjs'
@@ -57,6 +60,10 @@ const VARIANTES = {
     key: 'lat', etiqueta: 'Latino', audio: 'Español Latino', fuente: 'LatAnime',
     lib: latanime, downloadVariant: 'DUB', dubLang: 'latino', sufijoArchivo: 'Latino',
   },
+  mono: {
+    key: 'mono', etiqueta: 'SUB', audio: 'Japonés (SUB)', fuente: 'MonosChinos',
+    lib: monoschinos, downloadVariant: 'SUB', dubLang: null, sufijoArchivo: 'Mono',
+  },
   cast: {
     key: 'cast', etiqueta: 'Castellano', audio: 'Español Castellano', fuente: 'LatAnime',
     lib: latanime, downloadVariant: 'DUB', dubLang: 'castellano', sufijoArchivo: 'Castellano',
@@ -73,8 +80,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const zeroPad = (n) => String(Number(n) || 0).padStart(2, '0')
 
 // ─── Argumentos ───────────────────────────────────────────────────────────────
-// /ver-all y /lat-all <anime> [T2] [sub|lat|cast|ambos]; el comando
-// fija el idioma por defecto (ver-all=SUB, lat-all=Latino) y un token
+// /ver-all, /lat-all y /mono-all <anime> [T2] [sub|lat|cast|mono|ambos];
+// el comando fija el idioma por defecto (ver-all=SUB VerAnimes,
+// lat-all=Latino, mono-all=SUB MonosChinos) y un token
 // de idioma al final lo puede cambiar. Temporada e idioma pueden ir
 // en cualquier orden al final, también pegados («T2lat»).
 export function parseNidlAllArgs(text, variantesDefault = ['sub']) {
@@ -83,7 +91,7 @@ export function parseNidlAllArgs(text, variantesDefault = ['sub']) {
   if (/^(status|estado)$/i.test(raw)) return { accion: 'status' }
   const tokens = []
   for (const token of raw.split(/\s+/).filter(Boolean)) {
-    const pegado = token.match(/^([ts]\d+)(sub|lat|cast|ambos|latino|castellano|dub)$/i)
+    const pegado = token.match(/^([ts]\d+)(sub|lat|cast|mono|ambos|latino|castellano|dub)$/i)
     if (pegado) tokens.push(pegado[1], pegado[2])
     else tokens.push(token)
   }
@@ -93,10 +101,11 @@ export function parseNidlAllArgs(text, variantesDefault = ['sub']) {
   while (tokens.length && changed) {
     changed = false
     const token = tokens[tokens.length - 1].replace(/^\[|\]$/g, '').replace(/^\(|\)$/g, '')
-    if (variantes == null && /^(sub|lat|cast|ambos|latino|castellano|dub)$/i.test(token)) {
+    if (variantes == null && /^(sub|lat|cast|mono|ambos|latino|castellano|dub)$/i.test(token)) {
       const t = token.toLowerCase()
       variantes = t === 'ambos' ? ['sub', 'lat']
-        : t === 'sub' ? ['sub']
+        : t === 'mono' ? ['mono']
+          : t === 'sub' ? ['sub']
           : t === 'cast' || t === 'castellano' ? ['cast']
             : ['lat'] // lat / latino / dub
       tokens.pop()
@@ -162,7 +171,7 @@ export function buildDocCaption({ titulo, temporada, epNum, variante }) {
     `> ❀ ${titulo}`,
     `> ✰ capítulo » ${zeroPad(epNum)} · T${temporada}`,
     `> ❍ audio » ${v.audio}`,
-    variante === 'sub' ? '> ⊞ subs » Español' : null,
+    variante === 'sub' || variante === 'mono' ? '> ⊞ subs » Español' : null,
     `> ❒ fuente » ${v.fuente}`,
   ].filter(Boolean).join('\n')
 }
@@ -303,6 +312,33 @@ async function buscarSub(query, seasonWanted) {
   const { temporada, item, disponibles } = elegirTemporada(group, seasonWanted)
   if (!item) return { sinTemporada: true, temporada: seasonWanted, disponibles, titulo: clean(results[0].title) }
   const anime = await cargarSerie(item, veranimes)
+  return { temporada, item, anime, episodios: episodiosMap(anime) }
+}
+
+// SUB en MonosChinos: temporadas como entradas separadas con el
+// título «<obra> S2/S3» y slug -sub-espanol. Se agrupa por claveObra
+// (quita s2/s3 y sub/espanol) prefiriendo la entrada cuyo título es
+// exacto a la búsqueda, para que una película homónima listada
+// primero (Cowboy Bebop: Tengoku no Tobira) no se lleve la serie.
+async function buscarMono(query, seasonWanted) {
+  const result = await monoschinos.searchAnime(query)
+  const results = (result?.data?.results || [])
+    .filter((item) => item?.title && item?.url
+      && String(item.language || 'sub').toLowerCase() === 'sub'
+      && !languageFromText(item.title, item.slug))
+  if (!results.length) return null
+  const queryNorm = normalize(query)
+  const queryClave = claveObra(query)
+  const mejor = results.find((item) => normalize(item.title) === queryNorm)
+    || results.find((item) => claveObra(item.title, item.slug) === queryClave)
+    || results[0]
+  const clave = claveObra(mejor.title, mejor.slug)
+  let group = results.filter((item) => claveObra(item.title, item.slug) === clave)
+  if (!group.length) group = [mejor]
+  group = [...new Map(group.map((item) => [item.url, item])).values()]
+  const { temporada, item, disponibles } = elegirTemporada(group, seasonWanted)
+  if (!item) return { sinTemporada: true, temporada: seasonWanted, disponibles, titulo: clean(mejor.title) }
+  const anime = await cargarSerie(item, monoschinos)
   return { temporada, item, anime, episodios: episodiosMap(anime) }
 }
 
@@ -506,17 +542,19 @@ async function procesarNidlAll(job) {
 const handler = async (m, { conn, text = '', usedPrefix = '/', command = '' }) => {
   if (conn) global.nidlAllConn = conn
   const esLat = /^lat-all$/i.test(command)
-  const parsed = parseNidlAllArgs(text, esLat ? ['lat'] : ['sub'])
+  const esMono = /^mono-all$/i.test(command)
+  const nombreComando = esMono ? 'mono-all' : esLat ? 'lat-all' : 'ver-all'
+  const parsed = parseNidlAllArgs(text, esMono ? ['mono'] : esLat ? ['lat'] : ['sub'])
 
   if (parsed.accion === 'stop') {
     const job = global.nidlAllJobs.get(m.chat)
-    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all en este chat.')
+    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all/mono-all en este chat.')
     job.cancelado = true
     return m.reply('> 🛑 Cancelando… termina el archivo en curso y para.')
   }
   if (parsed.accion === 'status') {
     const job = global.nidlAllJobs.get(m.chat)
-    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all en este chat.')
+    if (!job) return m.reply('> ℹ️ No hay cola de ver-all/lat-all/mono-all en este chat.')
     const fase = job.fase === 'reenvío'
       ? `reenvío a grupo *${job.receptores.indexOf(job.grupoActual) + 1}/${job.receptores.length}*, reenviados *${job.reenviados}/${job.totalReenvio}*`
       : `central, enviados *${job.enviados}/${job.planesPorChat[job.chat].tareas.length}*`
@@ -524,13 +562,13 @@ const handler = async (m, { conn, text = '', usedPrefix = '/', command = '' }) =
     return m.reply(`> 📡 *${job.titulo}* T${job.temporada}: fase ${fase}, va por el capítulo *${actual}*, saltados *${job.saltados}*${job.fallos.length ? `, fallaron: ${job.fallos.join(', ')}` : ''}${job.fallosReenvio.length ? `, fallaron reenvíos: ${job.fallosReenvio.join(', ')}` : ''}.`)
   }
   if (!parsed.query) {
-    return m.reply(`> Uso: *${usedPrefix}ver-all <anime> [T2]* (SUB) · *${usedPrefix}lat-all <anime> [T2]* (Latino)\n> Ejemplo: *${usedPrefix}lat-all Solo Leveling T2*`)
+    return m.reply(`> Uso: *${usedPrefix}ver-all <anime> [T2]* (SUB VerAnimes) · *${usedPrefix}lat-all <anime> [T2]* (Latino) · *${usedPrefix}mono-all <anime> [T2]* (SUB MonosChinos)\n> Ejemplo: *${usedPrefix}mono-all Oshi no Ko T2*`)
   }
   if (global.nidlAllJobs.has(m.chat)) {
-    return m.reply(`> ⏳ Ya hay una cola en este chat. Cancela con *${usedPrefix}${esLat ? 'lat-all' : 'ver-all'} stop*`)
+    return m.reply(`> ⏳ Ya hay una cola en este chat. Cancela con *${usedPrefix}${nombreComando} stop*`)
   }
   if (global.nidlAllJobs.size) {
-    return m.reply('> ⏳ Ya hay una cola de ver-all/lat-all corriendo en otro chat; espera a que termine.')
+    return m.reply('> ⏳ Ya hay una cola de ver-all/lat-all/mono-all corriendo en otro chat; espera a que termine.')
   }
 
   const { query, season: seasonWanted, variantes } = parsed
@@ -550,12 +588,20 @@ const handler = async (m, { conn, text = '', usedPrefix = '/', command = '' }) =
         tituloRef = series.sub.anime?.title || series.sub.item?.title
       }
     }
-    for (const variante of variantes.filter((v) => v !== 'sub')) {
+    if (variantes.includes('mono')) {
+      series.mono = await buscarMono(query, seasonWanted).catch((err) => { errores.mono = err; return null })
+      if (series.mono && !series.mono.sinTemporada && !tituloRef) {
+        temporada = series.mono.temporada
+        tituloRef = series.mono.anime?.title || series.mono.item?.title
+      }
+    }
+    for (const variante of variantes.filter((v) => v !== 'sub' && v !== 'mono')) {
       const claves = new Set([
         claveObra(tituloRef || ''), claveObra(query),
         claveObra(series.sub?.item?.title || '', series.sub?.item?.slug || ''),
+        claveObra(series.mono?.item?.title || '', series.mono?.item?.slug || ''),
       ].filter(Boolean))
-      series[variante] = await buscarDub(variante, query, temporada ?? 1, variantes.includes('sub') ? claves : null)
+      series[variante] = await buscarDub(variante, query, temporada ?? 1, variantes.includes('sub') || variantes.includes('mono') ? claves : null)
         .catch((err) => { errores[variante] = err; return null })
       if (series[variante] && !series[variante].sinTemporada && !tituloRef) {
         temporada = series[variante].temporada
@@ -635,10 +681,10 @@ const handler = async (m, { conn, text = '', usedPrefix = '/', command = '' }) =
 }
 
 // Ganchos de prueba (no usados por el bot).
-export { buscarSub as _buscarSub, buscarDub as _buscarDub, claveObra as _claveObra }
+export { buscarSub as _buscarSub, buscarMono as _buscarMono, buscarDub as _buscarDub, claveObra as _claveObra }
 
-handler.help = ['ver-all <anime> [T2]', 'lat-all <anime> [T2]', 'ver-all stop|status', 'lat-all stop|status']
+handler.help = ['ver-all <anime> [T2]', 'lat-all <anime> [T2]', 'mono-all <anime> [T2]', 'ver-all stop|status', 'lat-all stop|status', 'mono-all stop|status']
 handler.tags = ['anime', 'downloader']
-handler.command = /^(?:ver-all|lat-all)$/i
+handler.command = /^(?:ver-all|lat-all|mono-all)$/i
 
 export default handler
