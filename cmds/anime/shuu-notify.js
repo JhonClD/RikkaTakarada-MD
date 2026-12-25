@@ -1695,6 +1695,10 @@ async function procesarCola() {
   }
 }
 
+// Gancho para /nidl-all: cede el turno a los estrenos entre archivo y
+// archivo y necesita poder disparar esta cola sin esperar al sondeo.
+global.shuuProcesarCola = procesarCola
+
 // ─── /shuu-all: todos los capítulos de un anime ───────────────────────────────
 // Cola separada de la del notificador: descarga/envía de a uno con el
 // mismo enviarEpisodio (tarjeta formato CID, MKV 1080p [[𝗖𝗜𝗗]],

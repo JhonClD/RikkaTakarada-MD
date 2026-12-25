@@ -647,5 +647,5 @@ handler.help = ['nidl <nombre> [episodio] [SUB|DUB] [T2]']
 handler.tags = ['anime', 'downloader']
 handler.command = /^(?:nidl)$/i
 
-export { parseCommand, parseOption, baseSeries, seasonNumber }
+export { parseCommand, parseOption, baseSeries, seasonNumber, seriesKey, languageFromText, normalize, clean }
 export default handler
