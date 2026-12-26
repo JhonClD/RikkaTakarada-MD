@@ -59,6 +59,8 @@ const VARIANTES = {
   lat: {
     key: 'lat', etiqueta: 'Latino', audio: 'Español Latino', fuente: 'LatAnime',
     lib: latanime, downloadVariant: 'DUB', dubLang: 'latino', sufijoArchivo: 'Latino',
+    // Orden de CID (2026-12-25): en /lat-all estos servidores primero.
+    serverPriority: ['mediafire', 'mega', 'gofile'],
   },
   mono: {
     key: 'mono', etiqueta: 'SUB', audio: 'Japonés (SUB)', fuente: 'MonosChinos',
@@ -397,6 +399,7 @@ async function enviarTarea(chatId, tarea, job) {
       title: `${job.titulo}-T${job.temporada}-${v.sufijoArchivo}`,
       episode: tarea.epNum,
       variant: v.downloadVariant,
+      serverPriority: v.serverPriority || null,
       quality: null,
       apiKeys: PROVIDER_API_KEYS,
       onStatus: (text) => terminalLog('estado', { mensaje: text }),

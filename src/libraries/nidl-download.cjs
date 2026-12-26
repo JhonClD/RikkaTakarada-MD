@@ -824,7 +824,12 @@ async function fetchCandidate(candidate, basePath, onStatus, maxBytes = MAX_DOWN
   return { filePath, extension, mimetype }
 }
 
-function listCandidates(data, variant, preferredQuality = null) {
+function listCandidates(data, variant, preferredQuality = null, serverPriority = null) {
+  // Prioridad por llamada (p. ej. /lat-all: mediafire, mega, gofile
+  // primero); sin ella manda la PRIORITY global de siempre.
+  const preferred = Array.isArray(serverPriority)
+    ? serverPriority.map(token => String(token || '').toLowerCase()).filter(Boolean)
+    : []
   const key = String(variant || 'SUB').toUpperCase() === 'DUB' ? 'DUB' : 'SUB'
   const stream = data?.streamLinks?.[key] || data?.servers?.[key.toLowerCase()] || []
   const downloads = data?.downloadLinks?.[key] || []
@@ -849,6 +854,14 @@ function listCandidates(data, variant, preferredQuality = null) {
       return true
     })
     .sort((a, b) => {
+      if (preferred.length) {
+        const preferredRank = item => {
+          const index = preferred.indexOf(item.token || resolveServerToken(item))
+          return index < 0 ? preferred.length : index
+        }
+        const preferredDifference = preferredRank(a) - preferredRank(b)
+        if (preferredDifference) return preferredDifference
+      }
       const explicit = (Number(a.priority) || 0) - (Number(b.priority) || 0)
       if (explicit) return explicit
       const serverPriority = item => {
@@ -885,7 +898,7 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
   const provider = providerForUrl(normalizedEpisodeUrl)
   if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime, MonosChinos ni PoseidonHD.')
   const response = await provider.lib.getEpisodeLinks(normalizedEpisodeUrl, true)
-  const candidates = listCandidates(response?.data, variant, options.quality)
+  const candidates = listCandidates(response?.data, variant, options.quality, options.serverPriority)
   downloadLog('enlaces de episodio recibidos', {
     variante: variant,
     cantidad: candidates.length,
