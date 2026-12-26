@@ -501,7 +501,8 @@ export async function downloadDoodStreamFile(inputUrl, outputPath, { signal } = 
         const html = await res1.text()
         if (isCaptchaGate(html, res1)) {
           lastErr = new Error(`DoodStream (${new URL(res1.url || candidate).hostname}) solicitó verificación CAPTCHA (Turnstile) desde esta IP y no se puede descargar automáticamente.`)
-          break
+          console.warn(`[doodstream] ${new URL(candidate).hostname}: Turnstile, probando siguiente mirror`)
+          continue
         }
         if (!res1.ok) {
           lastErr = new Error(`DoodStream devolvió HTTP ${res1.status}.`)
