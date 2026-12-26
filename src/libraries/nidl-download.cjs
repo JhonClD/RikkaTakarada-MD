@@ -21,7 +21,7 @@ const { File: MegaFile } = require('megajs')
 const veranimes = require('./veranimes.cjs')
 const latanime = require('./latanime.cjs')
 const monoschinos = require('./monoschinos.cjs')
-const cinecalidad = require('./cinecalidad.cjs')
+const poseidonhd = require('./poseidonhd.cjs')
 const createTerminalLogger = require('./terminal-log.cjs')
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -47,13 +47,14 @@ function providerForUrl(episodeUrl) {
   if (host.endsWith('veranimes.net')) return { lib: veranimes, name: 'VerAnimes' }
   if (host.endsWith('latanime.org')) return { lib: latanime, name: 'LatAnime' }
   if (host.endsWith('monoschinos.st') || host.endsWith('monoschinos.net')) return { lib: monoschinos, name: 'MonosChinos' }
-  if (host.endsWith('cinecalidad.am') || host.endsWith('cinecalidad.ec')) return { lib: cinecalidad, name: 'CineCalidad' }
+  if (host.endsWith('poseidonhd2.co')) return { lib: poseidonhd, name: 'PoseidonHD' }
   return null
 }
 
 // Alias de nombres de servidor tal como los declaran los sitios.
 const SERVER_ALIASES = {
   dsvplay: 'doodstream',
+  voesx: 'voe',
   dood: 'doodstream',
   filelions: 'vidhide',
   streamhide: 'vidhide',
@@ -511,7 +512,7 @@ async function readLimitedText(stream, maxBytes = 4 * 1024 * 1024) {
 }
 
 
-// ─── Megaup y Vimeos (CineCalidad, verificado 2026-12-25) ───────────────────
+// ─── Megaup y Vimeos (verificado 2026-12-25) ───────────────────────────────
 // Megaup: la página del archivo trae en un script el enlace final
 // download.megaup.net/?url=<token> y un temporizador corto (2 s). El
 // enlace final puede dar desafío Cloudflare según la IP de salida.
@@ -523,7 +524,7 @@ async function readLimitedText(stream, maxBytes = 4 * 1024 * 1024) {
 async function resolveMegaupUrl(url) {
   const res = await axios.get(url, {
     timeout: 30_000,
-    headers: { 'User-Agent': UA, Referer: 'https://www.cinecalidad.am/' },
+    headers: { 'User-Agent': UA, Referer: 'https://www.poseidonhd2.co/' },
     proxy: false,
     validateStatus: status => status >= 200 && status < 400,
   })
@@ -552,7 +553,7 @@ function parseVimeosQualities(html, baseUrl) {
 }
 
 async function resolveVimeosUrl(url, preferredQuality) {
-  const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.cinecalidad.am/' }
+  const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.poseidonhd2.co/' }
   const page = await axios.get(url, { timeout: 30_000, headers, proxy: false, validateStatus: s => s >= 200 && s < 400 })
   const qualities = parseVimeosQualities(String(page.data ?? ''), url)
   if (!qualities.length) throw new Error('Vimeos no listó calidades de descarga.')
@@ -882,7 +883,7 @@ async function downloadEpisodeFile(episodeUrl, options = {}) {
     apiConfiguradas: Object.entries(apiKeys).filter(([, value]) => Boolean(value)).map(([name]) => name),
   })
   const provider = providerForUrl(normalizedEpisodeUrl)
-  if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime, MonosChinos ni CineCalidad.')
+  if (!provider) throw new Error('La URL del episodio no es de VerAnimes, LatAnime, MonosChinos ni PoseidonHD.')
   const response = await provider.lib.getEpisodeLinks(normalizedEpisodeUrl, true)
   const candidates = listCandidates(response?.data, variant, options.quality)
   downloadLog('enlaces de episodio recibidos', {

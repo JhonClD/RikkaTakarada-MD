@@ -1,11 +1,12 @@
-// cmds/anime/cine-notify.js — Notificador de películas y series (CineCalidad)
+// cmds/anime/poseidon-notify.js — Notificador de películas y series (PoseidonHD)
 // Molde: re-notify.js / tioanime-notify.js (central dinámico + receptores,
 // tarjeta al central antes de descargar y a cada receptor antes de su
 // documento, cola 1 a la vez, vistos nunca antes de envío confirmado).
 //
-// CineCalidad (verificado 2026-12-25): portada sin fechas, novedades por
-// slug contra vistos; descarga Dual latino (Mega, Megaup, 1fichier,
-// Vimeos, Mediafire .rar contraseña cc) vía nidl-download.cjs.
+// PoseidonHD (verificado 2026-12-25): listados /peliculas + /episodios
+// sin fecha de publicación, novedades por slug contra vistos; servidores
+// Voe, DoodStream y 1fichier, preferencia latino > castellano >
+// subtitulado, vía nidl-download.cjs.
 // Películas 1080p pueden pasar 2 GB: se descarga hasta 3,8 GB y si el
 // archivo pasa 1,9 GB se comprime con dw4 (360p) antes de enviar.
 // Sondeo cada 30 min; base inicial registrada sin enviar.
@@ -14,14 +15,13 @@ import { generateForwardMessageContent, generateWAMessageFromContent } from 'bai
 import fs from 'node:fs'
 import path from 'node:path'
 import fsp from 'node:fs/promises'
-import { execFile } from 'node:child_process'
 import { DATA_DIR, TEMP_VIDEOS_DIR } from '../../src/funcion/paths.js'
 import jpegThumbnailLibrary from '../../src/libraries/jpeg-thumbnail.cjs'
-import cinecalidad from '../../src/libraries/cinecalidad.cjs'
+import poseidonhd from '../../src/libraries/poseidonhd.cjs'
 import nidlDownload from '../../src/libraries/nidl-download.cjs'
 import { compressDw4 } from '../../src/libraries/dw4-compress.js'
 
-const SOURCE_LABEL = 'CineCalidad'
+const SOURCE_LABEL = 'PoseidonHD'
 const OWNER_JID = '51925092348@s.whatsapp.net'
 const CHECK_INTERVAL_MIN = 30
 const QUEUE_DELAY_MS = 60_000
@@ -29,26 +29,26 @@ const MAX_SEEN = 500
 const MAX_SEND_BYTES = Math.floor(1.9 * 1024 ** 3)
 const MAX_MOVIE_DOWNLOAD_BYTES = Math.floor(3.8 * 1024 ** 3)
 const FAILED_TTL_MS = 6 * 60 * 60 * 1000
-const IS_TEST_RUN = process.env.CINE_NOTIFY_TEST === '1'
+const IS_TEST_RUN = process.env.POSEIDON_NOTIFY_TEST === '1'
 
 const DB_DIR = DATA_DIR
 if (!IS_TEST_RUN && !fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true })
-const SEEN_FILE = path.join(DB_DIR, 'cine_seen.json')
-const STATE_FILE = path.join(DB_DIR, 'cine_state.json')
+const SEEN_FILE = path.join(DB_DIR, 'poseidon_seen.json')
+const STATE_FILE = path.join(DB_DIR, 'poseidon_state.json')
 
-global.cineActiveChats = global.cineActiveChats || new Map()
-global.cineQueue = global.cineQueue || []
-global.cineQueueRunning = global.cineQueueRunning || false
-global.cineConn = global.cineConn || null
-global.cineQueuedIds = global.cineQueuedIds || new Set()
-global.cineChecking = global.cineChecking || false
-global.cineCentralTimer = global.cineCentralTimer || null
-global.cineCurrentJob = global.cineCurrentJob || null
-global.cineLastCheckAt = global.cineLastCheckAt || 0
-global.cineLastSent = global.cineLastSent || null
-global.cineLastError = global.cineLastError || null
-global.cineFailStreak = global.cineFailStreak || 0
-global.cineFailedItems = global.cineFailedItems || new Map()
+global.poseActiveChats = global.poseActiveChats || new Map()
+global.poseQueue = global.poseQueue || []
+global.poseQueueRunning = global.poseQueueRunning || false
+global.poseConn = global.poseConn || null
+global.poseQueuedIds = global.poseQueuedIds || new Set()
+global.poseChecking = global.poseChecking || false
+global.poseCentralTimer = global.poseCentralTimer || null
+global.poseCurrentJob = global.poseCurrentJob || null
+global.poseLastCheckAt = global.poseLastCheckAt || 0
+global.poseLastSent = global.poseLastSent || null
+global.poseLastError = global.poseLastError || null
+global.poseFailStreak = global.poseFailStreak || 0
+global.poseFailedItems = global.poseFailedItems || new Map()
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const zeroPad = (n) => String(Number(n) || 0).padStart(2, '0')
@@ -122,7 +122,7 @@ function socketSirve(sock) {
 
 function socketVivo() {
   if (socketSirve(global.conn)) return global.conn
-  if (socketSirve(global.cineConn)) return global.cineConn
+  if (socketSirve(global.poseConn)) return global.poseConn
   return null
 }
 
@@ -178,7 +178,7 @@ async function entregarParteA(centralChatId, chatId, contenido, estadoParte) {
         await reenviarConReintento(chatId, estadoParte.centralMsg)
       } catch (err) {
         if (ES_ERROR_CONEXION.test(err.message)) throw err
-        console.warn(`[cine-notify] Reenvío central no disponible para ${chatId}; envío directo: ${err.message}`)
+        console.warn(`[poseidon-notify] Reenvío central no disponible para ${chatId}; envío directo: ${err.message}`)
         await enviarConReintento(chatId, contenido)
       }
     } else {
@@ -229,74 +229,22 @@ function seenDelCentral(centralChatId) {
 }
 
 function falloReciente(id) {
-  const at = global.cineFailedItems.get(id)
+  const at = global.poseFailedItems.get(id)
   if (!at) return false
-  if (Date.now() - at >= FAILED_TTL_MS) { global.cineFailedItems.delete(id); return false }
+  if (Date.now() - at >= FAILED_TTL_MS) { global.poseFailedItems.delete(id); return false }
   return true
 }
 function registrarFallo(id) {
-  global.cineFailedItems.set(id, Date.now())
-  while (global.cineFailedItems.size > 500) {
-    global.cineFailedItems.delete(global.cineFailedItems.keys().next().value)
+  global.poseFailedItems.set(id, Date.now())
+  while (global.poseFailedItems.size > 500) {
+    global.poseFailedItems.delete(global.poseFailedItems.keys().next().value)
   }
 }
 
 // ─── Descarga ───────────────────────────────────────────────────────────────
 
-function run(cmd, args, timeout = 10 * 60_000) {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err) } else resolve(stdout)
-    })
-  })
-}
-
-async function esRar(filePath) {
-  const fh = await fsp.open(filePath, 'r')
-  try {
-    const buf = Buffer.alloc(8)
-    await fh.read(buf, 0, 8, 0)
-    return buf.subarray(0, 7).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]))
-      || buf.subarray(0, 8).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]))
-  } finally {
-    await fh.close()
-  }
-}
-
-// Mediafire viene en .rar con contraseña cc: descomprimir si el host
-// tiene unrar/7z; si no, error claro (ese servidor va último en prioridad).
-async function extraerRar(filePath, destDir, password = 'cc') {
-  const intentos = [
-    ['unrar', ['x', '-y', `-p${password}`, filePath, destDir + path.sep]],
-    ['7z', ['x', '-y', `-p${password}`, `-o${destDir}`, filePath]],
-    ['7zz', ['x', '-y', `-p${password}`, `-o${destDir}`, filePath]],
-  ]
-  let ultimoError = null
-  for (const [cmd, args] of intentos) {
-    try {
-      await run(cmd, args)
-      const files = []
-      const walk = async (dir) => {
-        for (const entry of await fsp.readdir(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name)
-          if (entry.isDirectory()) await walk(full)
-          else if (/\.(mkv|mp4|avi|mov|webm)$/i.test(entry.name)) files.push(full)
-        }
-      }
-      await walk(destDir)
-      if (files.length) return files.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0]
-      throw new Error('El .rar no trajo video')
-    } catch (err) {
-      ultimoError = err
-      if (err.code !== 'ENOENT') throw err
-    }
-  }
-  throw new Error(`Archivo .rar y no hay unrar/7z en el host (${ultimoError?.message || 'sin extractor'})`)
-}
-
 async function descargarItem(item) {
-  const url = await cinecalidad.resolveItemUrl(item)
-  if (!url) throw new Error(`No encontré el capítulo T${item.season}E${item.episode} en la ficha de ${item.titulo}`)
+  const url = item.url
   const downloaded = await nidlDownload.downloadEpisodeFile(url, {
     variant: 'SUB',
     title: item.titulo,
@@ -305,21 +253,14 @@ async function descargarItem(item) {
   })
   let filePath = downloaded.filePath
   let extension = downloaded.extension || path.extname(filePath) || '.mkv'
-  const tmpDir = path.join(TEMP_VIDEOS_DIR, `cine_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
+  const tmpDir = path.join(TEMP_VIDEOS_DIR, `pose_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
   await fsp.mkdir(tmpDir, { recursive: true })
   try {
-    if (await esRar(filePath)) {
-      const extraido = await extraerRar(filePath, tmpDir)
-      extension = path.extname(extraido) || '.mkv'
-      const destino = path.join(tmpDir, `video${extension}`)
-      if (extraido !== destino) await fsp.rename(extraido, destino)
-      filePath = destino
-    }
     let size = (await fsp.stat(filePath)).size
     if (size > MAX_SEND_BYTES) {
-      console.log(`[cine-notify] ${itemLabel(item)} pesa ${formatBytes(size)}; comprimiendo con dw4…`)
+      console.log(`[poseidon-notify] ${itemLabel(item)} pesa ${formatBytes(size)}; comprimiendo con dw4…`)
       const comprimido = path.join(tmpDir, 'dw4.mp4')
-      await compressDw4(filePath, comprimido, { label: 'CINE-DW4' })
+      await compressDw4(filePath, comprimido, { label: 'POSE-DW4' })
       filePath = comprimido
       extension = '.mp4'
       size = (await fsp.stat(filePath)).size
@@ -405,8 +346,8 @@ async function enviarItem(recipients, item, queueItem = {}) {
     const detalle = fallidos.map((f) => `${f.chatId}: ${f.err.message}`).join('; ')
     throw new Error(`Entrega parcial (${recipients.length - new Set(fallidos.map((f) => f.chatId)).size}/${recipients.length} grupos): ${detalle}`)
   }
-  global.cineLastSent = { titulo: itemLabel(item), at: Date.now(), sizeBytes: dl.sizeBytes, server: dl.server }
-  console.log(`[cine-notify] 🚀 Enviado: ${itemLabel(item)} (${formatBytes(dl.sizeBytes)}, ${dl.server}, grupos: ${recipients.length})`)
+  global.poseLastSent = { titulo: itemLabel(item), at: Date.now(), sizeBytes: dl.sizeBytes, server: dl.server }
+  console.log(`[poseidon-notify] 🚀 Enviado: ${itemLabel(item)} (${formatBytes(dl.sizeBytes)}, ${dl.server}, grupos: ${recipients.length})`)
 }
 
 // ─── Cola y chequeo ─────────────────────────────────────────────────────────
@@ -415,29 +356,29 @@ function queueKey(queueItem) {
   return queueItem.manual ? `${queueItem.chatId}:${queueItem.item.id}` : queueItem.item.id
 }
 function removeQueueItem(queueItem) {
-  const idx = global.cineQueue.indexOf(queueItem)
-  if (idx !== -1) global.cineQueue.splice(idx, 1)
-  global.cineQueuedIds.delete(queueKey(queueItem))
+  const idx = global.poseQueue.indexOf(queueItem)
+  if (idx !== -1) global.poseQueue.splice(idx, 1)
+  global.poseQueuedIds.delete(queueKey(queueItem))
 }
 
 async function procesarCola() {
-  if (global.cineQueueRunning || !global.cineQueue.length) return
-  global.cineQueueRunning = true
+  if (global.poseQueueRunning || !global.poseQueue.length) return
+  global.poseQueueRunning = true
   try {
-    while (global.cineQueue.length) {
+    while (global.poseQueue.length) {
       // Ceder turno a estrenos de shuu si está enviando.
       while (global.shuuQueueRunning || global.shuuAllSending) await sleep(15_000)
-      const queueItem = global.cineQueue[0]
+      const queueItem = global.poseQueue[0]
       const { item } = queueItem
       const recipients = queueItem.manual ? (queueItem.recipients ?? [queueItem.chatId]) : getRecipientChatIds()
       if (!recipients.length) { removeQueueItem(queueItem); continue }
       queueItem.chatId = recipients[0]
-      global.cineCurrentJob = { titulo: itemLabel(item), recipientsCount: recipients.length, startedAt: Date.now() }
+      global.poseCurrentJob = { titulo: itemLabel(item), recipientsCount: recipients.length, startedAt: Date.now() }
       try {
         if (!socketVivo()) throw new Error('Connection Closed')
         await enviarItem(recipients, item, queueItem)
         removeQueueItem(queueItem)
-        global.cineLastError = null
+        global.poseLastError = null
         if (!queueItem.manual) {
           const seenKey = getCentralChatId() || queueItem.chatId
           const { seen, ids } = seenDelCentral(seenKey)
@@ -446,46 +387,46 @@ async function procesarCola() {
           saveSeen(seen)
         }
       } catch (err) {
-        global.cineLastError = { message: err.message, at: Date.now() }
+        global.poseLastError = { message: err.message, at: Date.now() }
         removeQueueItem(queueItem)
         // Sin avanzar visto: reintento en el próximo sondeo tras el TTL.
         if (!queueItem.manual) registrarFallo(item.id)
-        console.warn(`[cine-notify] Falló ${itemLabel(item)}: ${err.message}`)
+        console.warn(`[poseidon-notify] Falló ${itemLabel(item)}: ${err.message}`)
         try {
           await enviarConReintento(recipients[0], {
             text: `❌ Error enviando *${itemLabel(item)}* [${SOURCE_LABEL}]:\n${err.message}`,
           })
         } catch (_) {}
       }
-      global.cineCurrentJob = null
-      if (global.cineQueue.length) await sleep(QUEUE_DELAY_MS)
+      global.poseCurrentJob = null
+      if (global.poseQueue.length) await sleep(QUEUE_DELAY_MS)
     }
   } finally {
-    global.cineCurrentJob = null
-    global.cineQueueRunning = false
+    global.poseCurrentJob = null
+    global.poseQueueRunning = false
   }
 }
 
 async function checkNuevos({ throwOnError = false } = {}) {
   const centralChatId = getCentralChatId()
   if (!centralChatId) return { skipped: true, queued: 0, noCentral: true }
-  if (global.cineChecking) return { skipped: true, queued: 0 }
-  global.cineChecking = true
+  if (global.poseChecking) return { skipped: true, queued: 0 }
+  global.poseChecking = true
   try {
     let lista = []
     try {
-      lista = await cinecalidad.fetchLatest()
-      global.cineLastCheckAt = Date.now()
-      global.cineLastError = null
-      global.cineFailStreak = 0
-      console.log(`[cine-notify] Revisión OK: ${lista.length} en portada (central: ${centralChatId})`)
+      lista = await poseidonhd.fetchLatest()
+      global.poseLastCheckAt = Date.now()
+      global.poseLastError = null
+      global.poseFailStreak = 0
+      console.log(`[poseidon-notify] Revisión OK: ${lista.length} en portada (central: ${centralChatId})`)
     } catch (err) {
-      global.cineLastCheckAt = Date.now()
-      global.cineLastError = { message: err.message, at: Date.now() }
-      global.cineFailStreak = (global.cineFailStreak || 0) + 1
-      console.warn(`[cine-notify] Chequeo falló (${global.cineFailStreak} seguidos): ${err.message}`)
-      if (global.cineFailStreak === 5 && socketVivo()) {
-        try { await socketVivo().sendMessage(OWNER_JID, { text: `⚠️ cine-notify lleva 5 revisiones fallando seguidas.\n> ${err.message}` }) } catch (_) {}
+      global.poseLastCheckAt = Date.now()
+      global.poseLastError = { message: err.message, at: Date.now() }
+      global.poseFailStreak = (global.poseFailStreak || 0) + 1
+      console.warn(`[poseidon-notify] Chequeo falló (${global.poseFailStreak} seguidos): ${err.message}`)
+      if (global.poseFailStreak === 5 && socketVivo()) {
+        try { await socketVivo().sendMessage(OWNER_JID, { text: `⚠️ poseidon-notify lleva 5 revisiones fallando seguidas.\n> ${err.message}` }) } catch (_) {}
       }
       if (throwOnError) throw err
       return { skipped: false, queued: 0 }
@@ -500,7 +441,7 @@ async function checkNuevos({ throwOnError = false } = {}) {
     }
     const seenSet = new Set(ids)
     const nuevos = lista
-      .filter((i) => !seenSet.has(i.id) && !global.cineQueuedIds.has(i.id) && !falloReciente(i.id))
+      .filter((i) => !seenSet.has(i.id) && !global.poseQueuedIds.has(i.id) && !falloReciente(i.id))
       .reverse()
     if (!nuevos.length) return { skipped: false, queued: 0 }
 
@@ -514,52 +455,52 @@ async function checkNuevos({ throwOnError = false } = {}) {
       } catch (_) {}
     }
     for (const item of nuevos) {
-      global.cineQueue.push({ chatId: centralChatId, item })
-      global.cineQueuedIds.add(item.id)
+      global.poseQueue.push({ chatId: centralChatId, item })
+      global.poseQueuedIds.add(item.id)
     }
     procesarCola().catch(() => {})
     return { skipped: false, queued: nuevos.length }
   } finally {
-    global.cineChecking = false
+    global.poseChecking = false
   }
 }
 
 // ─── Programador y restauración ─────────────────────────────────────────────
 
 function iniciarSondeoCentral(conn) {
-  if (conn) global.cineConn = conn
+  if (conn) global.poseConn = conn
   if (!getCentralChatId()) return
-  if (global.cineCentralTimer) return
+  if (global.poseCentralTimer) return
   const tick = () => {
     if (socketVivo()) checkNuevos().catch(() => {})
-    global.cineCentralTimer = setTimeout(tick, CHECK_INTERVAL_MIN * 60 * 1000)
-    global.cineCentralTimer.unref?.()
+    global.poseCentralTimer = setTimeout(tick, CHECK_INTERVAL_MIN * 60 * 1000)
+    global.poseCentralTimer.unref?.()
   }
-  global.cineCentralTimer = setTimeout(tick, CHECK_INTERVAL_MIN * 60 * 1000)
-  global.cineCentralTimer.unref?.()
+  global.poseCentralTimer = setTimeout(tick, CHECK_INTERVAL_MIN * 60 * 1000)
+  global.poseCentralTimer.unref?.()
 }
 
 function detenerSondeoCentral() {
-  if (global.cineCentralTimer) clearTimeout(global.cineCentralTimer)
-  global.cineCentralTimer = null
+  if (global.poseCentralTimer) clearTimeout(global.poseCentralTimer)
+  global.poseCentralTimer = null
 }
 
 function iniciarNotificador(chatId, conn) {
-  if (conn) global.cineConn = conn
+  if (conn) global.poseConn = conn
   const state = loadState()
   const startedAt = state[chatId]?.startedAt || Date.now()
   state[chatId] = { startedAt }
   saveState(state)
-  global.cineActiveChats.set(chatId, { startedAt })
+  global.poseActiveChats.set(chatId, { startedAt })
   iniciarSondeoCentral(conn)
 }
 
 function detenerNotificador(chatId) {
-  global.cineActiveChats.delete(chatId)
+  global.poseActiveChats.delete(chatId)
   const state = loadState()
   delete state[chatId]
   saveState(state)
-  for (const queueItem of [...global.cineQueue]) {
+  for (const queueItem of [...global.poseQueue]) {
     if (queueItem.manual && queueItem.chatId === chatId) removeQueueItem(queueItem)
     else if (Array.isArray(queueItem.recipients)) {
       queueItem.recipients = queueItem.recipients.filter((id) => id !== chatId)
@@ -572,17 +513,17 @@ function restaurarNotificadores(conn) {
   if (!conn) return
   const state = loadState()
   for (const chatId of getRecipientChatIds(state)) {
-    if (!global.cineActiveChats.has(chatId)) {
-      global.cineActiveChats.set(chatId, { startedAt: state[chatId]?.startedAt || Date.now() })
+    if (!global.poseActiveChats.has(chatId)) {
+      global.poseActiveChats.set(chatId, { startedAt: state[chatId]?.startedAt || Date.now() })
     }
   }
   iniciarSondeoCentral(conn)
 }
 
 if (!IS_TEST_RUN) {
-  if (global.cineWatchdog) clearInterval(global.cineWatchdog)
-  global.cineWatchdog = setInterval(() => restaurarNotificadores(global.cineConn), 2 * 60 * 1000)
-  global.cineWatchdog.unref?.()
+  if (global.poseWatchdog) clearInterval(global.poseWatchdog)
+  global.poseWatchdog = setInterval(() => restaurarNotificadores(global.poseConn), 2 * 60 * 1000)
+  global.poseWatchdog.unref?.()
 }
 
 // ─── Handler de comandos (owner) ────────────────────────────────────────────
@@ -597,9 +538,9 @@ function parseGroupTargetId(rawToken) {
 }
 
 const handler = async (m, { conn, text, usedPrefix, command }) => {
-  if (conn) global.cineConn = conn
+  if (conn) global.poseConn = conn
 
-  if (command === 'cinestart') {
+  if (command === 'posestart') {
     const rawArg = String(text || '').trim()
     const targetGroupId = rawArg ? parseGroupTargetId(rawArg) : null
     if (rawArg && !targetGroupId) {
@@ -607,7 +548,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     const targetChat = targetGroupId || m.chat
     if (!targetChat.endsWith('@g.us')) {
-      return m.reply(`⚠️ Usa *${usedPrefix}cinestart* en un grupo o con el JID del grupo.\nEl primer grupo activado es el central.`)
+      return m.reply(`⚠️ Usa *${usedPrefix}posestart* en un grupo o con el JID del grupo.\nEl primer grupo activado es el central.`)
     }
     iniciarNotificador(targetChat, conn)
     const centralChatId = getCentralChatId()
@@ -615,7 +556,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     let baseLine = ''
     if (centralChatId && !loadSeen()[centralChatId]) {
       try {
-        const lista = await cinecalidad.fetchLatest()
+        const lista = await poseidonhd.fetchLatest()
         const { seen, ids } = seenDelCentral(centralChatId)
         const seenSet = new Set(ids)
         for (const item of lista) {
@@ -623,19 +564,19 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
         }
         seen[centralChatId] = ids.slice(-MAX_SEEN)
         saveSeen(seen)
-        baseLine = `\n📋 *${lista.length}* novedades de CineCalidad registradas como base.\n> Solo las nuevas se enviarán.`
+        baseLine = `\n📋 *${lista.length}* novedades de PoseidonHD registradas como base.\n> Solo las nuevas se enviarán.`
       } catch (err) {
         baseLine = `\n⚠️ Chequeo inicial falló: ${err.message}`
       }
     }
     const responseChatId = targetGroupId ? (centralChatId || m.chat) : m.chat
     await conn.sendMessage(responseChatId, {
-      text: `✅ *Notificador CineCalidad activado*\n\n┃ ⏱️ Intervalo: *${CHECK_INTERVAL_MIN} min*\n┃ 🎬 Películas y series en latino\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada novedad.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}${baseLine}\n\n_Usa ${usedPrefix}cinestop para detener._`,
+      text: `✅ *Notificador PoseidonHD activado*\n\n┃ ⏱️ Intervalo: *${CHECK_INTERVAL_MIN} min*\n┃ 🎬 Películas y series latino/castellano/sub\n┃ ${esCentral ? '🎯 *Este grupo es el central: aquí se publica primero cada novedad.*' : '📨 Ese grupo recibirá reenviado lo que se publique en el central.'}${baseLine}\n\n_Usa ${usedPrefix}posestop para detener._`,
     }, responseChatId === m.chat ? { quoted: m } : {})
     return
   }
 
-  if (command === 'cinestop') {
+  if (command === 'posestop') {
     const rawArg = String(text || '').trim()
     const targetGroupId = rawArg ? parseGroupTargetId(rawArg) : null
     if (rawArg && !targetGroupId) return m.reply(`❌ ID de grupo no válido: \`${rawArg}\``)
@@ -648,46 +589,46 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     const nuevoCentral = getCentralChatId()
     const responseChatId = targetGroupId ? (nuevoCentral || m.chat) : m.chat
     await conn.sendMessage(responseChatId, {
-      text: `🛑 *Notificador CineCalidad detenido en ${targetChat === responseChatId ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}`,
+      text: `🛑 *Notificador PoseidonHD detenido en ${targetChat === responseChatId ? 'este grupo' : `\`${targetChat}\``}.*${eraCentral && nuevoCentral ? `\n🎯 El grupo central ahora es \`${nuevoCentral}\`.` : eraCentral ? '\n🎯 Ya no queda ningún grupo central activo.' : ''}`,
     }, responseChatId === m.chat ? { quoted: m } : {})
     return
   }
 
-  if (command === 'cinestatus') {
+  if (command === 'posestatus') {
     const recipients = getRecipientChatIds()
     const centralChatId = recipients[0] || null
     const active = recipients.includes(m.chat)
     const vistos = centralChatId ? seenDelCentral(centralChatId).ids.length : 0
-    const job = global.cineCurrentJob
+    const job = global.poseCurrentJob
     const lines = [
-      '📡 *Estado CineCalidad*',
+      '📡 *Estado PoseidonHD*',
       '',
       active
         ? `✅ *Activo* — cada ${CHECK_INTERVAL_MIN} min${m.chat === centralChatId ? ' · 🎯 *este grupo es el central*' : ' · 📨 recibe reenviado del central'}`
         : '🔴 *Inactivo en este grupo*',
       centralChatId ? `🎯 Central: \`${centralChatId}\`` : '🎯 Central: *ninguno*',
       `👥 Grupos activados: *${recipients.length}*`,
-      `📋 Cola: *${global.cineQueue.length}* pendiente(s)`,
-      `🔵 Procesando: *${global.cineQueueRunning ? 'Sí' : 'No'}*${job ? ` (${job.titulo})` : ''}`,
+      `📋 Cola: *${global.poseQueue.length}* pendiente(s)`,
+      `🔵 Procesando: *${global.poseQueueRunning ? 'Sí' : 'No'}*${job ? ` (${job.titulo})` : ''}`,
       `👁️ Vistos (central): *${vistos}*`,
-      global.cineLastCheckAt ? `🕒 Último chequeo: *${formatClock(global.cineLastCheckAt)}*` : null,
-      global.cineLastSent ? `🚀 Último envío: *${global.cineLastSent.titulo}* (${formatBytes(global.cineLastSent.sizeBytes)}, ${global.cineLastSent.server})` : null,
-      global.cineLastError ? `⚠️ Último error: _${global.cineLastError.message.slice(0, 180)}_` : null,
+      global.poseLastCheckAt ? `🕒 Último chequeo: *${formatClock(global.poseLastCheckAt)}*` : null,
+      global.poseLastSent ? `🚀 Último envío: *${global.poseLastSent.titulo}* (${formatBytes(global.poseLastSent.sizeBytes)}, ${global.poseLastSent.server})` : null,
+      global.poseLastError ? `⚠️ Último error: _${global.poseLastError.message.slice(0, 180)}_` : null,
     ].filter((line) => line !== null)
     return m.reply(lines.join('\n'))
   }
 
-  if (command === 'cinequeue') {
-    if (!global.cineQueue.length) return m.reply('✅ Cola vacía.')
-    const lines = global.cineQueue.map((queueItem, idx) =>
+  if (command === 'posequeue') {
+    if (!global.poseQueue.length) return m.reply('✅ Cola vacía.')
+    const lines = global.poseQueue.map((queueItem, idx) =>
       `${idx + 1}. *${itemLabel(queueItem.item)}*${queueItem.manual ? ' (manual)' : ''}`)
-    return m.reply(`📋 *Cola (${global.cineQueue.length}):*\n\n${lines.join('\n')}`)
+    return m.reply(`📋 *Cola (${global.poseQueue.length}):*\n\n${lines.join('\n')}`)
   }
 
-  if (command === 'cineflush') {
+  if (command === 'poseflush') {
     // Descartar de verdad: vacía la cola y marca vistos para que el
     // próximo sondeo no los vuelva a detectar.
-    const removed = global.cineQueue.filter((q) => !q.manual || q.chatId === m.chat)
+    const removed = global.poseQueue.filter((q) => !q.manual || q.chatId === m.chat)
     const centralChatId = getCentralChatId()
     if (centralChatId && removed.length) {
       const { seen, ids } = seenDelCentral(centralChatId)
@@ -701,11 +642,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     return m.reply(`🗑️ *${removed.length}* novedad(es) descartada(s) y marcada(s) vista(s).`)
   }
 
-  if (command === 'cineexample') {
+  if (command === 'poseexample') {
     const raw = String(text || '').trim()
     let lista
     try {
-      lista = await cinecalidad.fetchLatest()
+      lista = await poseidonhd.fetchLatest()
     } catch (err) {
       return m.reply(`❌ Error: ${err.message}`)
     }
@@ -713,9 +654,9 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     if (!raw) {
       const top = lista.slice(0, 10)
       return m.reply(
-        `📋 *${top.length} novedades más recientes (CineCalidad):*\n\n`
+        `📋 *${top.length} novedades más recientes (PoseidonHD):*\n\n`
         + top.map((i, n) => `${n + 1}. *${itemLabel(i)}*${i.calidad ? ` · ${i.calidad}` : ''}`).join('\n')
-        + `\n\n👉 Para enviar una, usa *${usedPrefix}cineexample <número>*`,
+        + `\n\n👉 Para enviar una, usa *${usedPrefix}poseexample <número>*`,
       )
     }
     const num = Number.parseInt(raw, 10)
@@ -724,34 +665,34 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
     const item = lista[num - 1]
     const key = `${m.chat}:${item.id}`
-    if (global.cineQueuedIds.has(key)) return m.reply(`⏳ *${itemLabel(item)}* ya está en cola.`)
+    if (global.poseQueuedIds.has(key)) return m.reply(`⏳ *${itemLabel(item)}* ya está en cola.`)
     const recipients = m.chat === getCentralChatId() ? getRecipientChatIds() : [m.chat]
-    global.cineQueue.push({ chatId: m.chat, item, manual: true, recipients })
-    global.cineQueuedIds.add(key)
+    global.poseQueue.push({ chatId: m.chat, item, manual: true, recipients })
+    global.poseQueuedIds.add(key)
     await m.reply(`📤 Enviando *${itemLabel(item)}*...`)
-    procesarCola().catch((e) => console.error(`[cine-notify] Error en cineexample: ${e.message}`))
+    procesarCola().catch((e) => console.error(`[poseidon-notify] Error en poseexample: ${e.message}`))
     return
   }
 }
 
-handler.command = /^(cinestart|cinestop|cinestatus|cineexample|cinequeue|cineflush)$/i
+handler.command = /^(posestart|posestop|posestatus|poseexample|posequeue|poseflush)$/i
 handler.tags = ['anime', 'notificaciones']
 handler.help = [
-  'cinestart [JID grupo]',
-  'cinestop [JID grupo]',
-  'cinestatus',
-  'cineexample [N]',
-  'cinequeue',
-  'cineflush',
+  'posestart [JID grupo]',
+  'posestop [JID grupo]',
+  'posestatus',
+  'poseexample [N]',
+  'posequeue',
+  'poseflush',
 ]
 handler.owner = true
 handler.before = async (_m, { conn }) => {
-  if (conn) global.cineConn = conn
+  if (conn) global.poseConn = conn
   restaurarNotificadores(conn)
 }
 
 if (global.conn) {
-  global.cineConn = global.conn
+  global.poseConn = global.conn
   restaurarNotificadores(global.conn)
 }
 
