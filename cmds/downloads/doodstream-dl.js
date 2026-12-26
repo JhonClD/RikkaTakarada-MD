@@ -26,8 +26,8 @@ const MAX_CHUNK_RETRIES = 3
 const MAX_SEQ_RETRIES = 5
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
-const DOOD_HOST_RE = /(?:^|\.)(?:dood(?:stream)?\.|ds2play\.|ds2video\.|dsvplay\.|d000d\.|d0000d\.|do0od\.|dooood\.|doostream\.|d-s\.io|myvidplay\.|vide0\.net|vidply\.|playmogo\.|doply\.|do7go\.)/i
-const ACTIVE_MIRRORS = ['myvidplay.com', 'playmogo.com', 'd000d.com', 'ds2play.com']
+const DOOD_HOST_RE = /(?:^|\.)(?:dood(?:stream)?\.|ds2play\.|ds2video\.|dsvplay\.|d000d\.|d0000d\.|do0od\.|dooood\.|doostream\.|d-s\.io|myvidplay\.|my3cloud\.|vide0\.net|vidply\.|playmogo\.|doply\.|do7go\.)/i
+const ACTIVE_MIRRORS = ['myvidplay.com', 'playmogo.com', 'd000d.com', 'ds2play.com', 'my3cloud.com']
 
 let wreqPromise = null
 let wreqUnavailable = false
